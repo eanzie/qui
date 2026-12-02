@@ -4,9 +4,9 @@
  */
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import type { ReactNode } from "react"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const mocks = vi.hoisted(() => ({
   settings: {
@@ -25,11 +25,16 @@ const mocks = vi.hoisted(() => ({
     rssAutomationTags: ["rss"],
   },
   patchSettings: vi.fn(),
+  listRuns: vi.fn(),
 }))
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal<typeof import("react-i18next")>(),
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({
+    t: (key: string, options?: unknown) =>
+      options && typeof options === "object" ? `${key}:${Object.values(options).join(",")}` : key,
+    i18n: { language: "en" },
+  }),
 }))
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 vi.mock("@/components/ui/field-help", () => ({
@@ -44,22 +49,177 @@ vi.mock("@/hooks/useDateTimeFormatters", () => ({
 vi.mock("@/lib/api", () => ({
   api: {
     getInstances: () => Promise.resolve([]),
-    listSeasonPackRuns: () => Promise.resolve([]),
+    listSeasonPackRuns: mocks.listRuns,
     patchCrossSeedSettings: mocks.patchSettings,
   },
 }))
 
-import type { CrossSeedAutomationSettings } from "@/types"
+import type { CrossSeedAutomationSettings, SeasonPackRun } from "@/types"
+import { TooltipProvider } from "@/components/ui/tooltip"
+import { _resetClientSettingsForTests, applyServerSettings, seedAndMarkReady } from "@/lib/client-settings"
 import { SeasonPacksTab } from "../SeasonPacksTab"
+
+beforeEach(() => {
+  _resetClientSettingsForTests()
+  seedAndMarkReady({})
+})
 
 afterEach(() => {
   cleanup()
   vi.clearAllMocks()
+  vi.unstubAllGlobals()
+  localStorage.clear()
+})
+
+function renderTab() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  return render(
+    <QueryClientProvider client={client}>
+      <TooltipProvider>
+        <SeasonPacksTab settings={mocks.settings as unknown as CrossSeedAutomationSettings} />
+      </TooltipProvider>
+    </QueryClientProvider>
+  )
+}
+
+function makeRun(id: number, status: SeasonPackRun["status"]): SeasonPackRun {
+  return {
+    id,
+    torrentName: `Pack.${status}.${id}`,
+    phase: status === "applied" || status === "failed" ? "apply" : "check",
+    status,
+    reason: "",
+    message: "",
+    matchedEpisodes: 0,
+    totalEpisodes: 0,
+    coverage: 0,
+    createdAt: "2026-10-31T12:00:00Z",
+  }
+}
+
+async function openRunsPanel() {
+  fireEvent.click(await screen.findByText("seasonPackRuns.title"))
+}
+
+function tab(name: RegExp) {
+  return screen.getByRole("tab", { name })
+}
+
+const pick = (name: RegExp) => fireEvent.mouseDown(tab(name), { button: 0 })
+const pickedTab = () => screen.getByRole("tab", { selected: true }).textContent
+const tabNames = () => screen.getAllByRole("tab").map(element => element.textContent)
+
+describe("SeasonPacksTab season pack runs", () => {
+  it("opens on All with a count on each status, and one click on Failed shows only the failed runs", async () => {
+    mocks.listRuns.mockResolvedValue([
+      makeRun(1, "applied"),
+      makeRun(2, "failed"),
+      makeRun(3, "failed"),
+      makeRun(4, "skipped"),
+      makeRun(5, "ready_no_threshold"),
+    ])
+    renderTab()
+    await openRunsPanel()
+
+    await screen.findByText("Pack.failed.2")
+    expect(mocks.listRuns).toHaveBeenCalledWith({ limit: 400 })
+    expect(screen.getByRole("tablist", { name: "seasonPackRuns.statusFilter" })).toBeTruthy()
+    expect(tabNames()).toEqual([
+      "listFilter.all 5",
+      "seasonPackRuns.statusLabels.applied 1",
+      "seasonPackRuns.statusLabels.ready 1",
+      "seasonPackRuns.statusLabels.skipped 1",
+      "seasonPackRuns.statusLabels.failed 2",
+    ])
+    expect(pickedTab()).toBe("listFilter.all 5")
+    for (const name of ["Pack.applied.1", "Pack.failed.3", "Pack.skipped.4", "Pack.ready_no_threshold.5"]) {
+      expect(screen.getByText(name)).not.toBeNull()
+    }
+
+    pick(/^seasonPackRuns\.statusLabels\.failed/)
+    expect(pickedTab()).toBe("seasonPackRuns.statusLabels.failed 2")
+    expect(screen.getByText("Pack.failed.2")).not.toBeNull()
+    expect(screen.getByText("Pack.failed.3")).not.toBeNull()
+    expect(screen.queryByText("Pack.applied.1")).toBeNull()
+    expect(screen.queryByText("Pack.skipped.4")).toBeNull()
+
+    pick(/^seasonPackRuns\.statusLabels\.ready/)
+    expect(screen.getByText("Pack.ready_no_threshold.5")).not.toBeNull()
+    expect(screen.queryByText("Pack.failed.2")).toBeNull()
+  })
+
+  it("counts only the runs that match the name search", async () => {
+    mocks.listRuns.mockResolvedValue([makeRun(1, "failed"), makeRun(2, "failed"), makeRun(3, "skipped"), makeRun(4, "applied")])
+    renderTab()
+    await openRunsPanel()
+    await screen.findByText("Pack.failed.1")
+
+    fireEvent.change(screen.getByPlaceholderText("seasonPackRuns.filterByName"), { target: { value: "failed" } })
+
+    expect(tabNames()).toEqual([
+      "listFilter.all 2",
+      "seasonPackRuns.statusLabels.applied 0",
+      "seasonPackRuns.statusLabels.ready 0",
+      "seasonPackRuns.statusLabels.skipped 0",
+      "seasonPackRuns.statusLabels.failed 2",
+    ])
+    expect(screen.queryByText("Pack.skipped.3")).toBeNull()
+  })
+
+  it("offers to show all the runs that match the search when the pick shows none", async () => {
+    mocks.listRuns.mockResolvedValue([makeRun(1, "failed"), makeRun(2, "failed"), makeRun(3, "skipped")])
+    renderTab()
+    await openRunsPanel()
+    await screen.findByText("Pack.failed.1")
+
+    pick(/^seasonPackRuns\.statusLabels\.skipped/)
+    fireEvent.change(screen.getByPlaceholderText("seasonPackRuns.filterByName"), { target: { value: "failed" } })
+
+    await screen.findByText(/seasonPackRuns\.noMatches/)
+    fireEvent.click(screen.getByRole("button", { name: "seasonPackRuns.showAll:2" }))
+
+    expect(pickedTab()).toBe("listFilter.all 2")
+    expect(screen.getByText("Pack.failed.1")).not.toBeNull()
+    expect(screen.getByText("Pack.failed.2")).not.toBeNull()
+  })
+
+  it("takes no click on Show all before the saved settings have loaded, so the pick from the server still shows", async () => {
+    _resetClientSettingsForTests()
+    localStorage.setItem("qui-list-filter:season-pack-runs", JSON.stringify("skipped"))
+    mocks.listRuns.mockResolvedValue([makeRun(1, "failed")])
+    renderTab()
+    await openRunsPanel()
+    await screen.findByText(/seasonPackRuns\.noMatches/)
+
+    fireEvent.click(screen.getByRole("button", { name: "seasonPackRuns.showAll:1" }))
+    expect(pickedTab()).toBe("seasonPackRuns.statusLabels.skipped 0")
+
+    const server = { "qui-list-filter:season-pack-runs": JSON.stringify("failed") }
+    act(() => {
+      applyServerSettings(server)
+      seedAndMarkReady(server)
+    })
+    expect(pickedTab()).toBe("seasonPackRuns.statusLabels.failed 1")
+    expect(screen.getByText("Pack.failed.1")).not.toBeNull()
+  })
+
+  it("offers no link when no run matches the search", async () => {
+    mocks.listRuns.mockResolvedValue([makeRun(1, "failed")])
+    renderTab()
+    await openRunsPanel()
+    await screen.findByText("Pack.failed.1")
+
+    fireEvent.change(screen.getByPlaceholderText("seasonPackRuns.filterByName"), { target: { value: "nothing" } })
+
+    await screen.findByText(/seasonPackRuns\.noMatches/)
+    expect(screen.queryByRole("button", { name: /seasonPackRuns\.showAll/ })).toBeNull()
+  })
 })
 
 describe("SeasonPacksTab save", () => {
   it("sends every season pack field and nothing else", async () => {
     mocks.patchSettings.mockResolvedValue(mocks.settings)
+    mocks.listRuns.mockResolvedValue([])
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     const { container } = render(
       <QueryClientProvider client={client}>

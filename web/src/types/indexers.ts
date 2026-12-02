@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import type { TorrentName } from "./sensitive"
+
 export interface TorznabIndexer {
   id: number
   name: string
@@ -22,7 +24,6 @@ export interface TorznabIndexer {
   updated_at: string
 }
 
-/** Response from create/update indexer endpoints, may include warnings for partial failures */
 export interface IndexerResponse extends TorznabIndexer {
   warnings?: string[]
 }
@@ -69,7 +70,6 @@ export interface TorznabIndexerHealth {
   last_measured_at?: string
 }
 
-// Activity/Scheduler types
 export interface SchedulerTaskStatus {
   jobId: number
   taskId: number
@@ -95,11 +95,19 @@ export interface SchedulerStatus {
   workersInUse: number
 }
 
+export type IndexerWaitKind = "rate_limit" | "prowlarr_unavailable" | "prowlarr_query_limit"
+
+export interface IndexerWait {
+  kind: IndexerWaitKind
+  until: string
+}
+
 export interface IndexerCooldownStatus {
   indexerId: number
   indexerName: string
   cooldownEnd: string
-  reason?: string
+  kind: IndexerWaitKind
+  scopes: ("query" | "grab")[]
 }
 
 export interface IndexerActivityStatus {
@@ -126,7 +134,7 @@ export interface SearchHistoryEntry {
   completedAt: string
   durationMs: number
   errorMessage?: string
-  // Cross-seed outcome tracking
+  wait?: IndexerWait
   outcome?: "added" | "failed" | "no_match" | ""
   addedCount?: number
 }
@@ -189,6 +197,7 @@ export interface TorznabSearchResponse {
   results: TorznabSearchResult[]
   total: number
   cache?: TorznabSearchCacheMetadata
+  partial?: boolean
 }
 
 export interface TorznabSearchCacheMetadata {
@@ -227,7 +236,7 @@ export interface TorznabRecentSearch {
 export interface TorznabSearchResult {
   indexer: string
   indexerId: number
-  title: string
+  title: TorrentName
   downloadUrl: string
   infoUrl?: string
   size: number

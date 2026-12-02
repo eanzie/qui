@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-// How qui reaches an instance's torrent data. Remote is SSH with a confirmed host key.
+import type { SitePick } from "./crossseed"
+import type { SavePath, TorrentCategory, TorrentHash, TorrentName, TorrentTags, TrackerAddress } from "./sensitive"
+
 export type FilesystemMode = "none" | "local" | "remote"
 
 export interface Instance {
@@ -17,20 +19,55 @@ export interface Instance {
   hasLocalFilesystemAccess: boolean
   capabilities: FilesystemCapabilities
   filesystemMode: FilesystemMode
-  // Hardlink mode settings (per-instance)
+  sshHost?: string
+  sshPort?: number
+  sshUsername?: string
+  sshHostKeyPinned?: boolean
+  sshTier?: SSHTier
+  sshHardlink?: boolean
   useHardlinks: boolean
   hardlinkBaseDir: string
   hardlinkDirPreset: "flat" | "by-tracker" | "by-instance"
-  // Reflink mode (copy-on-write) - mutually exclusive with hardlink mode
   useReflinks: boolean
-  // Fallback to regular mode when reflink/hardlink fails
   fallbackToRegularMode: boolean
   sortOrder: number
   isActive: boolean
   reannounceSettings: InstanceReannounceSettings
+  publicPeerAddress?: string
+  resolvedPublicPeerAddress?: string
 }
 
-// What qui can do with an instance's files, from models.FilesystemCapabilitiesOf.
+export type SSHTier = "sftp" | "exec"
+
+export interface SSHCredentials {
+  host: string
+  port: number
+  username: string
+  privateKey: string
+}
+
+export type SSHTestStatus = "unpinned" | "pinned" | "mismatch" | "pin_unreadable" | "error"
+
+export interface SSHTestResponse {
+  status: SSHTestStatus
+  hostKey?: string
+  fingerprint?: string
+  keyType?: string
+  pinnedFingerprint?: string
+  pinnedKeyType?: string
+  capabilities?: SSHProbe
+  error?: string
+}
+
+export interface SSHProbe {
+  sftp: boolean
+  statvfs: boolean
+  hardlink: boolean
+  limits: boolean
+  exec: boolean
+  gnuUserland: boolean
+}
+
 export interface FilesystemCapabilities {
   read: boolean
   identity: boolean
@@ -49,15 +86,13 @@ export interface InstanceFormData {
   basicPassword?: string
   tlsSkipVerify: boolean
   hasLocalFilesystemAccess: boolean
-  // Hardlink mode settings (per-instance)
   useHardlinks?: boolean
   hardlinkBaseDir?: string
   hardlinkDirPreset?: "flat" | "by-tracker" | "by-instance"
-  // Reflink mode (copy-on-write) - mutually exclusive with hardlink mode
   useReflinks?: boolean
-  // Fallback to regular mode when reflink/hardlink fails
   fallbackToRegularMode?: boolean
   reannounceSettings: InstanceReannounceSettings
+  publicPeerAddress?: string
 }
 
 export interface InstanceReannounceSettings {
@@ -76,7 +111,6 @@ export interface InstanceReannounceSettings {
   trackers: string[]
 }
 
-// Reannounce settings constraints - shared across components
 export const REANNOUNCE_CONSTRAINTS = {
   MIN_INITIAL_WAIT: 5,
   MIN_INTERVAL: 5,
@@ -86,43 +120,45 @@ export const REANNOUNCE_CONSTRAINTS = {
   DEFAULT_MAX_RETRIES: 50,
 } as const
 
-export interface InstanceCrossSeedCompletionSettings {
+export interface InstanceCrossSeedCompletionSettings extends SitePick {
   instanceId: number
   enabled: boolean
   categories: string[]
   tags: string[]
   excludeCategories: string[]
   excludeTags: string[]
-  indexerIds: number[]
   bypassTorznabCache: boolean
   delaySeconds: number
 }
 
-/**
- * A torrent match found by the backend using proper release metadata parsing (rls library).
- */
 export interface LocalCrossSeedMatch {
   instanceId: number
   instanceName: string
-  hash: string
-  name: string
+  hash: TorrentHash
+  name: TorrentName
   size: number
   progress: number
-  savePath: string
-  contentPath: string
-  category: string
-  tags: string
+  savePath: SavePath
+  contentPath: SavePath
+  category: TorrentCategory
+  tags: TorrentTags
   state: string
-  tracker: string
+  tracker: TrackerAddress
   trackerHealth?: string
   matchType: "content_path" | "hardlink" | "reflink" | "name" | "release"
 }
 
+export interface UncheckedInstance {
+  instanceId: number
+  instanceName: string
+  reason: "offline" | "disabled"
+}
+
 export interface InstanceReannounceActivity {
   instanceId: number
-  hash: string
-  torrentName?: string
-  trackers?: string
+  hash: TorrentHash
+  torrentName?: TorrentName
+  trackers?: TrackerAddress
   outcome: "skipped" | "failed" | "succeeded" | "started"
   reason?: string
   timestamp: string
@@ -130,12 +166,12 @@ export interface InstanceReannounceActivity {
 
 export interface InstanceReannounceCandidate {
   instanceId: number
-  hash: string
-  torrentName?: string
-  trackers?: string
+  hash: TorrentHash
+  torrentName?: TorrentName
+  trackers?: TrackerAddress
   timeActiveSeconds?: number
-  category?: string
-  tags?: string
+  category?: TorrentCategory
+  tags?: TorrentTags
   state: "watching" | "reannouncing" | "cooldown"
   hasTrackerProblem: boolean
   waitingForInitial: boolean
@@ -176,5 +212,9 @@ export interface InstanceCapabilities {
   supportsSetRSSFeedURL: boolean
   supportsShareLimitsAction: boolean
   supportsShareLimitsMode?: boolean
+  supportsFreeSpaceAtPath?: boolean
+  supportsLiveReannounce: boolean
+  supportsListFieldsV5: boolean
+  supportsListCreatedBy: boolean
   webAPIVersion?: string
 }

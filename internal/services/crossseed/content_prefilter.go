@@ -6,20 +6,23 @@ package crossseed
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	qbt "github.com/autobrr/go-qbittorrent"
 	"github.com/autobrr/rls"
 	"github.com/rs/zerolog/log"
 
 	internalqb "github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/pkg/infohash"
 	"github.com/autobrr/qui/pkg/stringutils"
 )
 
-const contentPrefilterSizeTolerancePercent = 0.0
+var contentPrefilterPolicy = matchPolicy{SizeTolerancePercent: 0, SkipSizeCheck: true}
 
 type contentPrefilterCandidate struct {
-	view    internalqb.CrossInstanceTorrentView
-	release *rls.Release
+	view internalqb.CrossInstanceTorrentView
+	read namedRelease
 }
 
 type contentPrefilterMatchedTorrent struct {
@@ -42,31 +45,37 @@ func (s *Service) findLayoutAwareContentPrefilterMatches(
 	sourceTorrent *qbt.Torrent,
 	sourceRelease *rls.Release,
 	instanceTorrents []internalqb.CrossInstanceTorrentView,
-) ([]contentPrefilterMatchedTorrent, []string, map[string]contentPrefilterRejectedTorrent, error) {
+) ([]contentPrefilterMatchedTorrent, []string, map[infohash.Hash]contentPrefilterRejectedTorrent, error) {
 	sourceFiles, err := s.getTorrentFilesCached(ctx, instanceID, sourceHash)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to load source torrent files for content filtering: %w", err)
 	}
 
+	sourceRead := namedRelease{release: sourceRelease, rawName: sourceTorrent.Name}
+	if nameNeedsFiles(sourceRelease) {
+		sourceRead, _ = s.readSearchSource(ctx, sourceTorrent, sourceFiles)
+	}
+	reads := s.readLocalTorrents(ctx, instanceID, viewTorrents(instanceTorrents))
+
 	normalizer := normalizerForService(s)
 	sourceLayout := contentPrefilterLayoutSummary(sourceFiles, normalizer)
-	candidates := s.collectContentPrefilterCandidates(instanceID, sourceHash, sourceTorrent, sourceRelease, sourceFiles, instanceTorrents)
+	candidates := s.collectContentPrefilterCandidates(instanceID, sourceHash, sourceTorrent, sourceRead, sourceFiles, instanceTorrents, reads)
 	if len(candidates) == 0 {
 		return nil, nil, nil, nil
 	}
 
-	candidateTorrents := make([]qbt.Torrent, 0, len(candidates))
+	candidateTorrents := make([]*qbt.Torrent, 0, len(candidates))
 	for _, candidate := range candidates {
-		candidateTorrents = append(candidateTorrents, *candidate.view.Torrent)
+		candidateTorrents = append(candidateTorrents, candidate.view.Torrent)
 	}
-	filesByHash := s.batchLoadCandidateFiles(ctx, instanceID, candidateTorrents)
+	filesByHash := s.batchLoadCandidateFiles(ctx, instanceID, candidateTorrents, internalqb.FileListRead{})
 
 	matchedContent := make([]contentPrefilterMatchedTorrent, 0, len(candidates))
 	contentMatches := make([]string, 0, len(candidates))
-	rejectedContent := make(map[string]contentPrefilterRejectedTorrent)
+	rejectedContent := make(map[infohash.Hash]contentPrefilterRejectedTorrent)
+	var partialContent []string
 	for _, candidate := range candidates {
-		hashKey := normalizeHash(candidate.view.Hash)
-		candidateFiles, ok := filesByHash[hashKey]
+		candidateFiles, ok := filesByHash[candidate.view.Hash]
 		if !ok || len(candidateFiles) == 0 {
 			log.Debug().
 				Str("sourceHash", sourceHash).
@@ -78,8 +87,12 @@ func (s *Service) findLayoutAwareContentPrefilterMatches(
 			continue
 		}
 
-		matchResult := s.matcher().getMatchTypeWithReason(sourceRelease, candidate.release, sourceFiles, candidateFiles, contentPrefilterSizeTolerancePercent)
+		matchResult := s.matcher().getMatchTypeWithReason(sourceRead.release, candidate.read.release, sourceFiles, candidateFiles, contentPrefilterPolicy.SizeTolerancePercent)
 		candidateLayout := contentPrefilterLayoutSummary(candidateFiles, normalizer)
+		if contentPrefilterAcceptsMatchType(matchResult.MatchType) && !holdsEveryUsableFile(candidateFiles, sourceFiles, normalizer) {
+			partialContent = append(partialContent, fmt.Sprintf("%s (%s)", candidate.view.Name, strings.Join(s.extractTrackerDomainsFromTorrent(candidate.view.Torrent), ", ")))
+			continue
+		}
 		if !contentPrefilterAcceptsMatchType(matchResult.MatchType) {
 			trackerDomains := s.extractTrackerDomainsFromTorrent(candidate.view.Torrent)
 			rejection := contentPrefilterRejectedTorrent{
@@ -124,6 +137,15 @@ func (s *Service) findLayoutAwareContentPrefilterMatches(
 			Msg("crossseed: accepted existing content prefilter candidate after file-level matching")
 	}
 
+	if len(partialContent) > 0 {
+		log.Trace().
+			Str("sourceHash", sourceHash).
+			Str("sourceName", sourceTorrent.Name).
+			Str("sourceLayout", sourceLayout).
+			Strs("partialTorrents", partialContent).
+			Msg("crossseed: existing torrents hold only part of the source, so they do not count toward Seeded trackers")
+	}
+
 	if len(rejectedContent) == 0 {
 		rejectedContent = nil
 	}
@@ -135,9 +157,10 @@ func (s *Service) collectContentPrefilterCandidates(
 	instanceID int,
 	sourceHash string,
 	sourceTorrent *qbt.Torrent,
-	sourceRelease *rls.Release,
+	sourceRead namedRelease,
 	sourceFiles qbt.TorrentFiles,
 	instanceTorrents []internalqb.CrossInstanceTorrentView,
+	reads localReads,
 ) []contentPrefilterCandidate {
 	candidates := make([]contentPrefilterCandidate, 0)
 	for _, crossTorrent := range instanceTorrents {
@@ -148,22 +171,24 @@ func (s *Service) collectContentPrefilterCandidates(
 			continue
 		}
 
-		existingRelease := s.releaseCache.Parse(crossTorrent.Name)
-		if !s.contentPrefilterReleasesMatch(sourceRelease, sourceTorrent.Name, sourceFiles, existingRelease, crossTorrent.Name) {
+		existing := reads.read(s.matcher(), crossTorrent.InstanceID, crossTorrent.Torrent)
+		if !s.contentPrefilterReleasesMatch(sourceRead, sourceFiles, existing, searchSourceSize(crossTorrent.Torrent)) {
 			continue
 		}
 
 		candidates = append(candidates, contentPrefilterCandidate{
-			view:    crossTorrent,
-			release: existingRelease,
+			view: crossTorrent,
+			read: existing,
 		})
 	}
 
 	return candidates
 }
 
-func (s *Service) contentPrefilterReleasesMatch(sourceRelease *rls.Release, sourceName string, sourceFiles qbt.TorrentFiles, candidateRelease *rls.Release, candidateName string) bool {
-	if matched, _ := s.matcher().releasesMatchWithReasonAndNames(sourceRelease, candidateRelease, sourceName, candidateName, false); matched {
+func (s *Service) contentPrefilterReleasesMatch(source namedRelease, sourceFiles qbt.TorrentFiles, candidate namedRelease, candidateSize int64) bool {
+	m := s.matcher()
+	evidence := matchEvidence{SourceFiles: sourceFiles, CandidateSize: candidateSize}
+	if m.matchVerdict(source, candidate, evidence, contentPrefilterPolicy).Matched {
 		return true
 	}
 
@@ -172,57 +197,58 @@ func (s *Service) contentPrefilterReleasesMatch(sourceRelease *rls.Release, sour
 		return false
 	}
 
-	sourceFileRelease := s.matcher().parseFileRelease(fileBaseName(sourceFileName))
-	matched, _ := s.matcher().releasesMatchWithReasonAndNames(sourceFileRelease, candidateRelease, fileBaseName(sourceFileName), candidateName, false)
-	return matched
+	sourceFile := namedRelease{release: m.parseFileRelease(fileBaseName(sourceFileName)), rawName: fileBaseName(sourceFileName)}
+	return m.matchVerdict(sourceFile, candidate, evidence, contentPrefilterPolicy).Matched
 }
 
 func contentPrefilterSameTorrent(sourceHash string, sourceTorrent, candidateTorrent *qbt.Torrent) bool {
-	sourceHashes := []string{sourceHash}
+	sourceHashes := [4]string{sourceHash}
 	if sourceTorrent != nil {
-		sourceHashes = append(sourceHashes, sourceTorrent.Hash, sourceTorrent.InfohashV1, sourceTorrent.InfohashV2)
+		sourceHashes = [4]string{sourceHash, sourceTorrent.Hash, sourceTorrent.InfohashV1, sourceTorrent.InfohashV2}
 	}
-	candidateHashes := []string{candidateTorrent.Hash, candidateTorrent.InfohashV1, candidateTorrent.InfohashV2}
+	candidateHashes := [3]string{candidateTorrent.Hash, candidateTorrent.InfohashV1, candidateTorrent.InfohashV2}
 
 	for _, source := range sourceHashes {
-		normalizedSource := normalizeHash(source)
-		if normalizedSource == "" {
+		hash := parseHash(source)
+		if hash.IsZero() {
 			continue
 		}
-		for _, candidate := range candidateHashes {
-			if normalizedSource == normalizeHash(candidate) {
-				return true
-			}
+		if slices.ContainsFunc(candidateHashes[:], hash.Is) {
+			return true
 		}
 	}
 
 	return false
 }
 
-func contentPrefilterHashKeys(view internalqb.CrossInstanceTorrentView) []string {
+func contentPrefilterHashKeys(view internalqb.CrossInstanceTorrentView) []infohash.Hash {
 	if view.TorrentView == nil || view.Torrent == nil {
 		return nil
 	}
-	values := []string{view.Hash, view.InfohashV1, view.InfohashV2}
-
-	seen := make(map[string]struct{}, len(values))
-	keys := make([]string, 0, len(values))
-	for _, value := range values {
-		key := normalizeHash(value)
-		if key == "" {
-			continue
-		}
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		keys = append(keys, key)
-	}
-	return keys
+	return parseHashes(view.Hash, view.InfohashV1, view.InfohashV2)
 }
 
 func contentPrefilterAcceptsMatchType(matchType string) bool {
 	return matchTypePriority(matchType) > 0
+}
+
+func holdsEveryUsableFile(holder, files qbt.TorrentFiles, normalizer *stringutils.Normalizer[string, string]) bool {
+	heldSizes := make(map[int64]int, len(holder))
+	for _, file := range holder {
+		if !shouldIgnoreFile(file.Name, normalizer) {
+			heldSizes[file.Size]++
+		}
+	}
+	for _, file := range files {
+		if shouldIgnoreFile(file.Name, normalizer) {
+			continue
+		}
+		if heldSizes[file.Size] == 0 {
+			return false
+		}
+		heldSizes[file.Size]--
+	}
+	return true
 }
 
 func contentPrefilterLargestUsableFileName(files qbt.TorrentFiles, normalizer *stringutils.Normalizer[string, string]) string {

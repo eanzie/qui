@@ -9,8 +9,10 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -22,11 +24,13 @@ var ErrAPIKeyNotFound = errors.New("api key not found")
 var ErrInvalidAPIKey = errors.New("invalid api key")
 
 type APIKey struct {
-	ID         int        `json:"id"`
-	KeyHash    string     `json:"-"`
-	Name       string     `json:"name"`
-	CreatedAt  time.Time  `json:"createdAt"`
-	LastUsedAt *time.Time `json:"lastUsedAt,omitempty"`
+	ID          int          `json:"id"`
+	KeyHash     string       `json:"-"`
+	Name        string       `json:"name"`
+	CreatedAt   time.Time    `json:"createdAt"`
+	LastUsedAt  *time.Time   `json:"lastUsedAt,omitempty"`
+	Permissions []Permission `json:"permissions"`
+	InstanceIDs []int        `json:"instanceIds"`
 }
 
 type APIKeyStore struct {
@@ -37,7 +41,6 @@ func NewAPIKeyStore(db dbinterface.Querier) *APIKeyStore {
 	return &APIKeyStore{db: db}
 }
 
-// GenerateAPIKey generates a new API key
 func GenerateAPIKey() (string, error) {
 	bytes := make([]byte, 32)
 	if _, err := rand.Read(bytes); err != nil {
@@ -46,43 +49,45 @@ func GenerateAPIKey() (string, error) {
 	return hex.EncodeToString(bytes), nil
 }
 
-// HashAPIKey creates a SHA256 hash of the API key
 func HashAPIKey(key string) string {
 	hash := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(hash[:])
 }
 
-func (s *APIKeyStore) Create(ctx context.Context, name string) (string, *APIKey, error) {
-	// Generate new API key
+func (s *APIKeyStore) Create(ctx context.Context, name string, permissions []Permission, instanceIDs []int) (string, *APIKey, error) {
 	rawKey, err := GenerateAPIKey()
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to generate API key: %w", err)
 	}
 
-	// Hash the key for storage
 	keyHash := HashAPIKey(rawKey)
 
-	// Start a transaction
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Intern the name
 	ids, err := dbinterface.InternStringNullable(ctx, tx, &name)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to intern name: %w", err)
 	}
 
-	// Insert the API key
-	apiKey := &APIKey{}
+	if instanceIDs == nil {
+		instanceIDs = []int{}
+	}
+	permissionsJSON, instanceIDsJSON, err := encodeAPIKeyAccess(permissions, instanceIDs)
+	if err != nil {
+		return "", nil, err
+	}
+
+	apiKey := &APIKey{Permissions: permissions, InstanceIDs: instanceIDs}
 	var createdAt, lastUsedAt sql.NullTime
 	err = tx.QueryRowContext(ctx, `
-		INSERT INTO api_keys (key_hash, name_id) 
-		VALUES (?, ?)
+		INSERT INTO api_keys (key_hash, name_id, permissions, instance_ids) 
+		VALUES (?, ?, ?, ?)
 		RETURNING id, key_hash, created_at, last_used_at
-	`, keyHash, ids[0]).Scan(
+	`, keyHash, ids[0], permissionsJSON, instanceIDsJSON).Scan(
 		&apiKey.ID,
 		&apiKey.KeyHash,
 		&createdAt,
@@ -103,19 +108,18 @@ func (s *APIKeyStore) Create(ctx context.Context, name string) (string, *APIKey,
 		apiKey.LastUsedAt = &lastUsedAt.Time
 	}
 
-	// Return both the raw key (to show user once) and the model
 	return rawKey, apiKey, nil
 }
 
 func (s *APIKeyStore) GetByHash(ctx context.Context, keyHash string) (*APIKey, error) {
 	query := `
-		SELECT id, key_hash, name, created_at, last_used_at 
+		SELECT id, key_hash, name, created_at, last_used_at, permissions, instance_ids 
 		FROM api_keys_view 
 		WHERE key_hash = ?
 	`
 
 	var id int
-	var keyHashResult, name string
+	var keyHashResult, name, permissionsJSON, instanceIDsJSON string
 	var createdAt sql.NullTime
 	var lastUsedAt sql.NullTime
 
@@ -125,6 +129,8 @@ func (s *APIKeyStore) GetByHash(ctx context.Context, keyHash string) (*APIKey, e
 		&name,
 		&createdAt,
 		&lastUsedAt,
+		&permissionsJSON,
+		&instanceIDsJSON,
 	)
 
 	if err != nil {
@@ -145,13 +151,16 @@ func (s *APIKeyStore) GetByHash(ctx context.Context, keyHash string) (*APIKey, e
 	if lastUsedAt.Valid {
 		apiKey.LastUsedAt = &lastUsedAt.Time
 	}
+	if err := apiKey.decodeAccess(permissionsJSON, instanceIDsJSON); err != nil {
+		return nil, err
+	}
 
 	return apiKey, nil
 }
 
 func (s *APIKeyStore) List(ctx context.Context) ([]*APIKey, error) {
 	query := `
-		SELECT id, key_hash, name, created_at, last_used_at 
+		SELECT id, key_hash, name, created_at, last_used_at, permissions, instance_ids 
 		FROM api_keys_view 
 		ORDER BY created_at DESC
 	`
@@ -165,7 +174,7 @@ func (s *APIKeyStore) List(ctx context.Context) ([]*APIKey, error) {
 	keys := make([]*APIKey, 0)
 	for rows.Next() {
 		var id int
-		var keyHash, name string
+		var keyHash, name, permissionsJSON, instanceIDsJSON string
 		var createdAt sql.NullTime
 		var lastUsedAt sql.NullTime
 
@@ -175,6 +184,8 @@ func (s *APIKeyStore) List(ctx context.Context) ([]*APIKey, error) {
 			&name,
 			&createdAt,
 			&lastUsedAt,
+			&permissionsJSON,
+			&instanceIDsJSON,
 		)
 		if err != nil {
 			return nil, err
@@ -190,6 +201,9 @@ func (s *APIKeyStore) List(ctx context.Context) ([]*APIKey, error) {
 		if lastUsedAt.Valid {
 			apiKey.LastUsedAt = &lastUsedAt.Time
 		}
+		if err := apiKey.decodeAccess(permissionsJSON, instanceIDsJSON); err != nil {
+			return nil, err
+		}
 
 		keys = append(keys, apiKey)
 	}
@@ -199,6 +213,84 @@ func (s *APIKeyStore) List(ctx context.Context) ([]*APIKey, error) {
 	}
 
 	return keys, nil
+}
+
+func (s *APIKeyStore) Update(ctx context.Context, id int, name string, permissions []Permission, instanceIDs []int) (*APIKey, error) {
+	if instanceIDs == nil {
+		instanceIDs = []int{}
+	}
+	permissionsJSON, instanceIDsJSON, err := encodeAPIKeyAccess(permissions, instanceIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	ids, err := dbinterface.InternStringNullable(ctx, tx, &name)
+	if err != nil {
+		return nil, fmt.Errorf("failed to intern name: %w", err)
+	}
+
+	apiKey := &APIKey{ID: id, Name: name, Permissions: permissions, InstanceIDs: instanceIDs}
+	var createdAt, lastUsedAt sql.NullTime
+	err = tx.QueryRowContext(ctx, `
+		UPDATE api_keys SET name_id = ?, permissions = ?, instance_ids = ?
+		WHERE id = ?
+		RETURNING key_hash, created_at, last_used_at
+	`, ids[0], permissionsJSON, instanceIDsJSON, id).Scan(&apiKey.KeyHash, &createdAt, &lastUsedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAPIKeyNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if err = tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+
+	apiKey.CreatedAt = createdAt.Time
+	if lastUsedAt.Valid {
+		apiKey.LastUsedAt = &lastUsedAt.Time
+	}
+	return apiKey, nil
+}
+
+func encodeAPIKeyAccess(permissions []Permission, instanceIDs []int) (string, string, error) {
+	permissionsJSON, err := json.Marshal(permissions)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to encode permissions: %w", err)
+	}
+	instanceIDsJSON, err := json.Marshal(instanceIDs)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to encode instance limit: %w", err)
+	}
+	return string(permissionsJSON), string(instanceIDsJSON), nil
+}
+
+var decodedPermissions sync.Map
+
+func (k *APIKey) decodeAccess(permissionsJSON, instanceIDsJSON string) error {
+	if cached, ok := decodedPermissions.Load(permissionsJSON); ok {
+		k.Permissions = cached.([]Permission)
+	} else {
+		if err := json.Unmarshal([]byte(permissionsJSON), &k.Permissions); err != nil {
+			return fmt.Errorf("failed to decode permissions of API key %d: %w", k.ID, err)
+		}
+		decodedPermissions.Store(permissionsJSON, k.Permissions)
+	}
+	if instanceIDsJSON == "[]" {
+		k.InstanceIDs = []int{}
+		return nil
+	}
+	if err := json.Unmarshal([]byte(instanceIDsJSON), &k.InstanceIDs); err != nil {
+		return fmt.Errorf("failed to decode instance limit of API key %d: %w", k.ID, err)
+	}
+	return nil
 }
 
 func (s *APIKeyStore) UpdateLastUsed(ctx context.Context, id int) error {
@@ -214,7 +306,6 @@ func (s *APIKeyStore) UpdateLastUsed(ctx context.Context, id int) error {
 		WHERE id = ?
 	`
 
-	// Bind UTC: CURRENT_TIMESTAMP would be the Postgres session's local time, and the column has no zone.
 	result, err := tx.ExecContext(ctx, query, time.Now().UTC(), id)
 	if err != nil {
 		return err
@@ -266,7 +357,6 @@ func (s *APIKeyStore) Delete(ctx context.Context, id int) error {
 	return nil
 }
 
-// ValidateAPIKey validates a raw API key and returns the associated APIKey if valid
 func (s *APIKeyStore) ValidateAPIKey(ctx context.Context, rawKey string) (*APIKey, error) {
 	keyHash := HashAPIKey(rawKey)
 
@@ -278,10 +368,6 @@ func (s *APIKeyStore) ValidateAPIKey(ctx context.Context, rawKey string) (*APIKe
 		return nil, err
 	}
 
-	// autobrr sends API key requests often, so the write happens at most once a
-	// minute, and it outlives the request that triggered it. Concurrent requests
-	// that all see an old time each write once. A negative age is a row that older
-	// qui wrote as local time on a Postgres session east of UTC; write then.
 	age := time.Duration(-1)
 	if apiKey.LastUsedAt != nil {
 		age = time.Since(*apiKey.LastUsedAt)

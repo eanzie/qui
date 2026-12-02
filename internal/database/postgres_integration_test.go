@@ -20,6 +20,11 @@ import (
 	"github.com/autobrr/qui/internal/services/filesmanager"
 )
 
+const (
+	keepHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	dropHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
 func TestCleanupUnusedStringsPostgresIntegration(t *testing.T) {
 	t.Parallel()
 
@@ -30,8 +35,6 @@ func TestCleanupUnusedStringsPostgresIntegration(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM migrations").Scan(&count))
 	require.Positive(t, count)
 
-	// Through the DB wrapper, not db.Conn(): the raw handle skips the ?-to-$n
-	// rebinding, so every placeholder below would reach Postgres verbatim.
 	var referencedID, orphanID int64
 	require.NoError(t, db.QueryRowContext(ctx, "INSERT INTO string_pool (value) VALUES (?) RETURNING id", "pg_referenced").Scan(&referencedID))
 	require.NoError(t, db.QueryRowContext(ctx, "INSERT INTO string_pool (value) VALUES (?) RETURNING id", "pg_orphan").Scan(&orphanID))
@@ -62,14 +65,11 @@ func TestMigratedSQLiteFilesmanagerCleanupPostgresIntegration(t *testing.T) {
 
 	_, testDSN := openPostgresTestSchema(t)
 
-	// This test runs both migration chains plus a data copy, and under -race on
-	// a shared CI runner the SQLite chain alone has crossed the 30s default
-	// since this package gained a second migrated-SQLite test running beside it.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	t.Cleanup(cancel)
 
 	sqlitePath := filepath.Join(t.TempDir(), "fixture.db")
-	sqliteDB, err := New(sqlitePath)
+	sqliteDB, err := New(sqlitePath, "")
 	require.NoError(t, err)
 
 	var (
@@ -85,8 +85,8 @@ func TestMigratedSQLiteFilesmanagerCleanupPostgresIntegration(t *testing.T) {
 	require.NoError(t, conn.QueryRowContext(ctx, "INSERT INTO string_pool (value) VALUES (?) RETURNING id", "instance-name").Scan(&instanceNameID))
 	require.NoError(t, conn.QueryRowContext(ctx, "INSERT INTO string_pool (value) VALUES (?) RETURNING id", "instance-host").Scan(&hostID))
 	require.NoError(t, conn.QueryRowContext(ctx, "INSERT INTO string_pool (value) VALUES (?) RETURNING id", "instance-user").Scan(&usernameID))
-	require.NoError(t, conn.QueryRowContext(ctx, "INSERT INTO string_pool (value) VALUES (?) RETURNING id", "keep-hash").Scan(&keepHashID))
-	require.NoError(t, conn.QueryRowContext(ctx, "INSERT INTO string_pool (value) VALUES (?) RETURNING id", "drop-hash").Scan(&dropHashID))
+	require.NoError(t, conn.QueryRowContext(ctx, "INSERT INTO string_pool (value) VALUES (?) RETURNING id", keepHash).Scan(&keepHashID))
+	require.NoError(t, conn.QueryRowContext(ctx, "INSERT INTO string_pool (value) VALUES (?) RETURNING id", dropHash).Scan(&dropHashID))
 	require.NoError(t, conn.QueryRowContext(ctx, "INSERT INTO string_pool (value) VALUES (?) RETURNING id", "file.mkv").Scan(&fileNameID))
 
 	_, err = conn.ExecContext(ctx, `
@@ -129,9 +129,10 @@ func TestMigratedSQLiteFilesmanagerCleanupPostgresIntegration(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, report.Applied)
 
-	pgDB, err := Open(OpenOptions{
+	pgDB, _, err := Open(OpenOptions{
 		Engine:      string(DialectPostgres),
 		PostgresDSN: testDSN,
+		Migrations:  EmbeddedMigrations(),
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -139,16 +140,16 @@ func TestMigratedSQLiteFilesmanagerCleanupPostgresIntegration(t *testing.T) {
 	})
 
 	repo := filesmanager.NewRepository(pgDB)
-	deleted, err := repo.DeleteCacheForRemovedTorrents(ctx, 1, []string{"keep-hash"})
+	deleted, err := repo.DeleteCacheForRemovedTorrents(ctx, 1, []string{keepHash})
 	require.NoError(t, err)
 	require.Equal(t, 1, deleted)
 
 	var count int
-	require.NoError(t, pgDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM torrent_files_cache_view WHERE instance_id = ? AND torrent_hash = ?", 1, "keep-hash").Scan(&count))
+	require.NoError(t, pgDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM torrent_files_cache_view WHERE instance_id = ? AND torrent_hash = ?", 1, keepHash).Scan(&count))
 	require.Equal(t, 1, count)
-	require.NoError(t, pgDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM torrent_files_cache_view WHERE instance_id = ? AND torrent_hash = ?", 1, "drop-hash").Scan(&count))
+	require.NoError(t, pgDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM torrent_files_cache_view WHERE instance_id = ? AND torrent_hash = ?", 1, dropHash).Scan(&count))
 	require.Zero(t, count)
-	require.NoError(t, pgDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM torrent_files_sync_view WHERE instance_id = ? AND torrent_hash = ?", 1, "drop-hash").Scan(&count))
+	require.NoError(t, pgDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM torrent_files_sync_view WHERE instance_id = ? AND torrent_hash = ?", 1, dropHash).Scan(&count))
 	require.Zero(t, count)
 }
 
@@ -156,9 +157,10 @@ func openPostgresTestDB(t *testing.T) (*DB, context.Context) {
 	t.Helper()
 
 	ctx, testDSN := openPostgresTestSchema(t)
-	db, err := Open(OpenOptions{
+	db, _, err := Open(OpenOptions{
 		Engine:      string(DialectPostgres),
 		PostgresDSN: testDSN,
+		Migrations:  EmbeddedMigrations(),
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -168,7 +170,6 @@ func openPostgresTestDB(t *testing.T) (*DB, context.Context) {
 	return db, ctx
 }
 
-// testSchemaSeq keeps parallel tests from claiming the same schema name.
 var testSchemaSeq atomic.Int64
 
 func openPostgresTestSchema(t *testing.T) (context.Context, string) {
@@ -179,8 +180,6 @@ func openPostgresTestSchema(t *testing.T) (context.Context, string) {
 		t.Skip("QUI_TEST_POSTGRES_DSN not set")
 	}
 
-	// One migration chain on a shared CI runner. A test that does more than
-	// that brings its own context.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 
@@ -188,8 +187,6 @@ func openPostgresTestSchema(t *testing.T) (context.Context, string) {
 	require.NoError(t, err)
 	t.Cleanup(adminPool.Close)
 
-	// UnixNano alone collides: the clock is coarse enough that two tests
-	// starting together get the same value, and these all run in parallel.
 	schemaName := fmt.Sprintf("qui_test_%d_%d", time.Now().UnixNano(), testSchemaSeq.Add(1))
 	_, err = adminPool.Exec(ctx, "CREATE SCHEMA "+quoteIdent(schemaName))
 	require.NoError(t, err)
@@ -202,23 +199,22 @@ func openPostgresTestSchema(t *testing.T) (context.Context, string) {
 
 func dsnWithSearchPath(t *testing.T, dsn string, schema string) string {
 	t.Helper()
+	return dsnWithParam(t, dsn, "search_path", schema)
+}
+
+func dsnWithParam(t *testing.T, dsn string, key string, value string) string {
+	t.Helper()
 
 	parsed, err := url.Parse(dsn)
 	if err != nil {
 		t.Fatalf("parse postgres dsn: %v", err)
 	}
 	query := parsed.Query()
-	query.Set("search_path", schema)
+	query.Set(key, value)
 	parsed.RawQuery = query.Encode()
 	return parsed.String()
 }
 
-// TestImportForeignKeysIgnoreOtherSchemasPostgresIntegration pins both catalog queries to
-// the active schema. A foreign key referencing another schema's same-named
-// table used to survive: regclass text output qualifies only what search_path
-// cannot reach, and stripping that qualifier turned the reference into a local
-// one. That invents an import dependency (here a cycle, which fails the order)
-// and hands the row filter a parent table that is not the one being referenced.
 func TestImportForeignKeysIgnoreOtherSchemasPostgresIntegration(t *testing.T) {
 	t.Parallel()
 
@@ -236,8 +232,6 @@ func TestImportForeignKeysIgnoreOtherSchemasPostgresIntegration(t *testing.T) {
 		_, _ = pool.Exec(context.Background(), fmt.Sprintf("DROP SCHEMA %s CASCADE", quoteIdent(decoySchema)))
 	})
 
-	// The decoy holds a table whose name collides with one in the active schema,
-	// so a stripped qualifier lands on the local table of the same name.
 	_, err = pool.Exec(ctx, fmt.Sprintf(`
 		CREATE TABLE %s.orphan_target (id integer PRIMARY KEY);
 		CREATE TABLE orphan_target (id integer PRIMARY KEY, linker_id integer);
@@ -250,8 +244,6 @@ func TestImportForeignKeysIgnoreOtherSchemasPostgresIntegration(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
 
-	// linker -> decoy.orphan_target is the cross-schema edge. Read as local it
-	// pairs with orphan_target -> linker into a cycle and the sort fails.
 	ordered, err := orderPostgresImportTables(ctx, tx, []string{"linker", "orphan_target"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"linker", "orphan_target"}, ordered)
@@ -259,4 +251,43 @@ func TestImportForeignKeysIgnoreOtherSchemasPostgresIntegration(t *testing.T) {
 	fks, err := postgresForeignKeysForTable(ctx, tx, "linker")
 	require.NoError(t, err)
 	require.Empty(t, fks, "a foreign key into another schema must not filter the copy against a local table")
+}
+
+func TestVersionRecordPostgresIntegration(t *testing.T) {
+	t.Parallel()
+
+	ctx, dsn := openPostgresTestSchema(t)
+	open := func(version string, extra ...string) PreMigrationCopy {
+		t.Helper()
+		set := migrationSetWithExtras(t, EmbeddedMigrations().Postgres, extra...)
+		db, copied, err := Open(OpenOptions{Engine: string(DialectPostgres), PostgresDSN: dsn, Version: version, Migrations: Migrations{Postgres: set}})
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+		return copied
+	}
+	record := func() (string, *string) {
+		t.Helper()
+		pool, err := pgxpool.New(ctx, dsn)
+		require.NoError(t, err)
+		defer pool.Close()
+		var opened string
+		var stable *string
+		require.NoError(t, pool.QueryRow(ctx, "SELECT last_opened, last_stable FROM database_version WHERE id = 1").Scan(&opened, &stable))
+		return opened, stable
+	}
+
+	require.Zero(t, open("v1.38.0"))
+	opened, stable := record()
+	require.Equal(t, "1.38.0", opened)
+	require.Equal(t, new("1.38.0"), stable)
+
+	require.Zero(t, open("v1.39.0-nightly.20261201"))
+	opened, stable = record()
+	require.Equal(t, "1.39.0-nightly.20261201", opened)
+	require.Equal(t, new("1.38.0"), stable)
+
+	require.Zero(t, open("v1.39.0-nightly.20261202", "a"))
+	opened, stable = record()
+	require.Equal(t, "1.39.0-nightly.20261202", opened)
+	require.Nil(t, stable)
 }

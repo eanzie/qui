@@ -7,9 +7,9 @@ import (
 	"slices"
 
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/services/crossseed/gazellemusic"
 )
 
-// trigger is how a cross-seed was found.
 type trigger int
 
 const (
@@ -20,16 +20,6 @@ const (
 	triggerInteractiveApply
 )
 
-// sourceFilter limits which local torrents a cross-seed can match.
-type sourceFilter struct {
-	categories        []string
-	tags              []string
-	excludeCategories []string
-	excludeTags       []string
-}
-
-// triggerDefaults holds the cross-seed settings for one trigger. Callers put
-// their own overrides on top.
 type triggerDefaults struct {
 	addTags                      []string
 	skipAutoResume               bool
@@ -38,12 +28,9 @@ type triggerDefaults struct {
 	skipRecheck                  bool
 	skipPieceBoundarySafetyCheck bool
 	findIndividualEpisodes       bool
+	waitsOutSeasonPackCooldown   bool
 }
 
-// defaultsFor returns the settings for one trigger. Tags, auto-resume, and
-// source filters are per trigger; the rest are shared. Seeded search and
-// completion take source filters from their run options, and interactive apply
-// has none because the user picked the torrent.
 func defaultsFor(t trigger, settings *models.CrossSeedAutomationSettings) triggerDefaults {
 	d := triggerDefaults{
 		inheritSourceTags:            settings.InheritSourceTags,
@@ -60,6 +47,7 @@ func defaultsFor(t trigger, settings *models.CrossSeedAutomationSettings) trigge
 			settings.RSSSourceCategories, settings.RSSSourceTags,
 			settings.RSSSourceExcludeCategories, settings.RSSSourceExcludeTags,
 		}
+		d.waitsOutSeasonPackCooldown = true
 	case triggerWebhook:
 		d.addTags = settings.WebhookTags
 		d.skipAutoResume = settings.SkipAutoResumeWebhook
@@ -70,30 +58,38 @@ func defaultsFor(t trigger, settings *models.CrossSeedAutomationSettings) trigge
 	case triggerSeededSearch:
 		d.addTags = settings.SeededSearchTags
 		d.skipAutoResume = settings.SkipAutoResumeSeededSearch
+		d.waitsOutSeasonPackCooldown = true
 	case triggerCompletion:
 		d.addTags = settings.CompletionSearchTags
 		d.skipAutoResume = settings.SkipAutoResumeCompletion
+		d.waitsOutSeasonPackCooldown = true
 	case triggerInteractiveApply:
 		d.skipAutoResume = settings.SkipAutoResumeSeededSearch
 	}
 	return d
 }
 
-// request builds the CrossSeedRequest these defaults describe.
 func (d triggerDefaults) request(torrentData, indexer string) *CrossSeedRequest {
 	return &CrossSeedRequest{
-		TorrentData:                   torrentData,
-		Tags:                          slices.Clone(d.addTags),
-		StartPaused:                   new(true),
-		InheritSourceTags:             d.inheritSourceTags,
-		IndexerName:                   indexer,
-		FindIndividualEpisodes:        d.findIndividualEpisodes,
-		SkipAutoResume:                d.skipAutoResume,
-		SkipRecheck:                   d.skipRecheck,
-		SkipPieceBoundarySafetyCheck:  d.skipPieceBoundarySafetyCheck,
-		SourceFilterCategories:        slices.Clone(d.sourceFilter.categories),
-		SourceFilterTags:              slices.Clone(d.sourceFilter.tags),
-		SourceFilterExcludeCategories: slices.Clone(d.sourceFilter.excludeCategories),
-		SourceFilterExcludeTags:       slices.Clone(d.sourceFilter.excludeTags),
+		TorrentData:                  torrentData,
+		Tags:                         slices.Clone(d.addTags),
+		StartPaused:                  new(true),
+		InheritSourceTags:            d.inheritSourceTags,
+		IndexerName:                  placementIndexerName(indexer),
+		FindIndividualEpisodes:       d.findIndividualEpisodes,
+		SkipAutoResume:               d.skipAutoResume,
+		SkipRecheck:                  d.skipRecheck,
+		SkipPieceBoundarySafetyCheck: d.skipPieceBoundarySafetyCheck,
+		sourceFilter:                 d.sourceFilter,
+		waitsOutSeasonPackCooldown:   d.waitsOutSeasonPackCooldown,
 	}
+}
+
+func placementIndexerName(indexer string) string {
+	for _, site := range gazellemusic.Sites() {
+		if site.DisplayName == indexer {
+			return site.PlacementName
+		}
+	}
+	return indexer
 }

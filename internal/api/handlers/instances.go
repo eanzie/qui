@@ -7,19 +7,26 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	qbt "github.com/autobrr/go-qbittorrent"
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog/log"
 
+	"github.com/autobrr/qui/internal/api/middleware"
 	"github.com/autobrr/qui/internal/domain"
+	"github.com/autobrr/qui/internal/fsops"
 	"github.com/autobrr/qui/internal/models"
 	internalqbittorrent "github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/internal/services/crossseedroute"
+	"github.com/autobrr/qui/internal/services/orphanscan"
+	"github.com/autobrr/qui/internal/services/peeraddress"
 	"github.com/autobrr/qui/internal/services/reannounce"
 	"github.com/autobrr/qui/internal/sshpool"
 )
@@ -32,13 +39,56 @@ type InstancesHandler struct {
 	syncManager     *internalqbittorrent.SyncManager
 	reannounceSvc   *reannounce.Service
 	sshDialer       *sshpool.Dialer
-	// sshPool is told when what a connection depends on changes; sshDialer
-	// stays separate so ssh-test never consults the pool's memo.
-	sshPool *sshpool.Pool
+	sshPool         *sshpool.Pool
+	orphanScan      orphanScanGuard
+	routes          *crossseedroute.Service
+	peers           *peeraddress.Resolver
+	filesystem      *fsops.Pool
+	connectionTests sync.WaitGroup
+}
+
+type orphanScanGuard interface {
+	ChangeSSH(ctx context.Context, instanceID int, change func() error) error
+}
+
+func (h *InstancesHandler) SetOrphanScan(s *orphanscan.Service) {
+	if s != nil {
+		h.orphanScan = s
+	}
+}
+
+func (h *InstancesHandler) SetCrossSeedRoutes(routes *crossseedroute.Service) {
+	h.routes = routes
+}
+
+func (h *InstancesHandler) refuseRouteBreak(w http.ResponseWriter, r *http.Request, before, after *models.Instance) bool {
+	if h.routes == nil {
+		return false
+	}
+	err := h.routes.CheckInstanceChange(r.Context(), before, after)
+	if err == nil {
+		return false
+	}
+	if ruleErr, ok := errors.AsType[*crossseedroute.RuleError](err); ok {
+		RespondError(w, http.StatusBadRequest, ruleErr.Message)
+		return true
+	}
+	log.Error().Err(err).Int("instanceID", after.ID).Msg("Failed to check cross-seed routes")
+	RespondError(w, http.StatusInternalServerError, "Failed to check cross-seed routes")
+	return true
+}
+
+const sshChangeDuringDeletionMessage = "An orphan scan is deleting files on this instance. Wait for it to finish before changing its SSH settings."
+
+func (h *InstancesHandler) changeSSH(ctx context.Context, instanceID int, change func() error) error {
+	if h.orphanScan == nil {
+		return change()
+	}
+	return h.orphanScan.ChangeSSH(ctx, instanceID, change)
 }
 
 func NewInstancesHandler(instanceStore *models.InstanceStore, reannounceStore *models.InstanceReannounceStore, reannounceCache *reannounce.SettingsCache, clientPool *internalqbittorrent.ClientPool, syncManager *internalqbittorrent.SyncManager, svc *reannounce.Service, sshDialer *sshpool.Dialer, sshPool *sshpool.Pool) *InstancesHandler {
-	return &InstancesHandler{
+	h := &InstancesHandler{
 		instanceStore:   instanceStore,
 		reannounceStore: reannounceStore,
 		reannounceCache: reannounceCache,
@@ -48,9 +98,12 @@ func NewInstancesHandler(instanceStore *models.InstanceStore, reannounceStore *m
 		sshDialer:       sshDialer,
 		sshPool:         sshPool,
 	}
+	if syncManager != nil {
+		h.peers = peeraddress.New(instanceStore, syncManager)
+	}
+	return h
 }
 
-// GetInstanceCapabilities returns lightweight capability metadata for an instance.
 func (h *InstancesHandler) GetInstanceCapabilities(w http.ResponseWriter, r *http.Request) {
 	instanceID, err := strconv.Atoi(chi.URLParam(r, "instanceID"))
 	if err != nil {
@@ -74,17 +127,15 @@ func (h *InstancesHandler) GetInstanceCapabilities(w http.ResponseWriter, r *htt
 		}
 	}
 
-	if client.GetWebAPIVersion() == "" {
-		if err := client.RefreshCapabilities(ctx); err != nil {
-			log.Error().
-				Err(err).
-				Int("instanceID", instanceID).
-				Msg("Unable to refresh qBittorrent capabilities during request")
-		}
+	if err := client.EnsureCapabilities(ctx); err != nil {
+		log.Error().
+			Err(err).
+			Int("instanceID", instanceID).
+			Msg("Unable to refresh qBittorrent capabilities during request")
 	}
 
 	capabilities := NewInstanceCapabilitiesResponse(client)
-	RespondJSON(w, http.StatusOK, capabilities)
+	RespondJSON(w, r, http.StatusOK, capabilities)
 }
 
 func instanceCapabilitiesClientErrorMessage(err error) string {
@@ -94,7 +145,6 @@ func instanceCapabilitiesClientErrorMessage(err error) string {
 	return "Failed to load instance capabilities"
 }
 
-// GetReannounceActivity returns recent reannounce events for an instance.
 func (h *InstancesHandler) GetReannounceActivity(w http.ResponseWriter, r *http.Request) {
 	instanceID, err := strconv.Atoi(chi.URLParam(r, "instanceID"))
 	if err != nil {
@@ -102,7 +152,7 @@ func (h *InstancesHandler) GetReannounceActivity(w http.ResponseWriter, r *http.
 		return
 	}
 	if h.reannounceSvc == nil {
-		RespondJSON(w, http.StatusOK, []reannounce.ActivityEvent{})
+		RespondJSON(w, r, http.StatusOK, []reannounce.ActivityEvent{})
 		return
 	}
 	limitParam := strings.TrimSpace(r.URL.Query().Get("limit"))
@@ -116,17 +166,9 @@ func (h *InstancesHandler) GetReannounceActivity(w http.ResponseWriter, r *http.
 	if events == nil {
 		events = []reannounce.ActivityEvent{}
 	}
-	normalized := make([]reannounce.ActivityEvent, len(events))
-	for i, event := range events {
-		event.Hash = strings.ToLower(event.Hash)
-		normalized[i] = event
-	}
-	RespondJSON(w, http.StatusOK, normalized)
+	RespondJSON(w, r, http.StatusOK, events)
 }
 
-// GetReannounceCandidates returns torrents that currently fall within the
-// reannounce monitoring scope and either have tracker problems or are still
-// waiting for their initial tracker contact.
 func (h *InstancesHandler) GetReannounceCandidates(w http.ResponseWriter, r *http.Request) {
 	instanceID, err := strconv.Atoi(chi.URLParam(r, "instanceID"))
 	if err != nil {
@@ -134,7 +176,7 @@ func (h *InstancesHandler) GetReannounceCandidates(w http.ResponseWriter, r *htt
 		return
 	}
 	if h.reannounceSvc == nil {
-		RespondJSON(w, http.StatusOK, []reannounce.MonitoredTorrent{})
+		RespondJSON(w, r, http.StatusOK, []reannounce.MonitoredTorrent{})
 		return
 	}
 
@@ -146,27 +188,15 @@ func (h *InstancesHandler) GetReannounceCandidates(w http.ResponseWriter, r *htt
 		candidates = []reannounce.MonitoredTorrent{}
 	}
 
-	normalized := make([]reannounce.MonitoredTorrent, len(candidates))
-	for i, candidate := range candidates {
-		candidate.Hash = strings.ToLower(candidate.Hash)
-		normalized[i] = candidate
-	}
-
-	RespondJSON(w, http.StatusOK, normalized)
+	RespondJSON(w, r, http.StatusOK, candidates)
 }
 
-// transferInfoResponse adds qBittorrent's all-time totals, which only
-// /sync/maindata carries, to the /transfer/info statistics. The totals are
-// pointers so the fallback path omits them instead of reporting zero.
 type transferInfoResponse struct {
 	qbt.TransferInfo
 	AlltimeDl *int64 `json:"alltime_dl,omitempty"`
 	AlltimeUl *int64 `json:"alltime_ul,omitempty"`
 }
 
-// newTransferInfoResponse exposes only the transfer fields and the totals: the
-// rest of the server state belongs to the dashboard payload, not to a stats
-// endpoint clients poll every few seconds.
 func newTransferInfoResponse(state *qbt.ServerState) transferInfoResponse {
 	return transferInfoResponse{
 		ConnectionStatus: qbt.ConnectionStatus(state.ConnectionStatus),
@@ -182,7 +212,6 @@ func newTransferInfoResponse(state *qbt.ServerState) transferInfoResponse {
 	}
 }
 
-// GetTransferInfo returns lightweight transfer stats for an instance.
 func (h *InstancesHandler) GetTransferInfo(w http.ResponseWriter, r *http.Request) {
 	instanceID, err := strconv.Atoi(chi.URLParam(r, "instanceID"))
 	if err != nil {
@@ -203,32 +232,63 @@ func (h *InstancesHandler) GetTransferInfo(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Prefer the synced server state: one maindata sync answers this endpoint and
-	// the all-time totals, sparing clients a full torrent-list request for the
-	// totals alone. The cache only advances on a completed sync, so instances
-	// nobody is streaming need this explicit one to report live speeds. Sync with
-	// the request context rather than the library's checked accessor, which syncs
-	// on context.Background() and would outlive this handler's deadline against a
-	// saturated WebUI. A failed sync still leaves the last good state to serve.
-	if syncManager := client.GetSyncManager(); syncManager != nil {
+	if syncManager := client.SyncOwner(); syncManager != nil {
 		if err := syncManager.Sync(ctx); err != nil {
 			log.Debug().Err(err).Int("instanceID", instanceID).Msg("Failed to sync before reading server state; serving cached state")
 		}
 
 		if state := client.GetCachedServerState(); state != nil {
-			RespondJSON(w, http.StatusOK, newTransferInfoResponse(state))
+			RespondJSON(w, r, http.StatusOK, newTransferInfoResponse(state))
 			return
 		}
 	}
 
-	info, err := client.GetTransferInfoCtx(ctx)
+	info, err := h.syncManager.GetTransferInfo(ctx, instanceID)
 	if err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("Failed to get transfer info")
 		RespondError(w, http.StatusInternalServerError, "Failed to get transfer info")
 		return
 	}
 
-	RespondJSON(w, http.StatusOK, transferInfoResponse{TransferInfo: *info})
+	RespondJSON(w, r, http.StatusOK, transferInfoResponse{TransferInfo: *info})
+}
+
+type InstanceFreeSpaceResponse struct {
+	Path  string `json:"path"`
+	Bytes *int64 `json:"bytes"`
+}
+
+func (h *InstancesHandler) GetFreeSpaceAtPath(w http.ResponseWriter, r *http.Request) {
+	instanceID, err := strconv.Atoi(chi.URLParam(r, "instanceID"))
+	if err != nil {
+		RespondError(w, http.StatusBadRequest, "Invalid instance ID")
+		return
+	}
+
+	path := strings.TrimSpace(r.URL.Query().Get("path"))
+	if path == "" {
+		RespondError(w, http.StatusBadRequest, "Path is required")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	freeSpace, err := h.syncManager.GetFreeSpaceAtPath(ctx, instanceID, path)
+	switch {
+	case errors.Is(err, internalqbittorrent.ErrFreeSpaceAtPathUnsupported):
+		RespondError(w, http.StatusNotImplemented, "This qBittorrent instance does not support free space at a path")
+		return
+	case err != nil:
+		if respondIfInstanceDisabled(w, err, instanceID, "instances:getFreeSpaceAtPath") {
+			return
+		}
+		log.Debug().Err(err).Int("instanceID", instanceID).Msg("Failed to get free space at path")
+		RespondJSON(w, r, http.StatusOK, InstanceFreeSpaceResponse{Path: path})
+		return
+	}
+
+	RespondJSON(w, r, http.StatusOK, InstanceFreeSpaceResponse{Path: path, Bytes: &freeSpace})
 }
 
 func (h *InstancesHandler) buildInstanceResponsesParallel(ctx context.Context, instances []*models.Instance) []InstanceResponse {
@@ -255,7 +315,6 @@ func (h *InstancesHandler) buildInstanceResponsesParallel(ctx context.Context, i
 		case res := <-resultCh:
 			responses[res.index] = res.response
 		case <-ctx.Done():
-			// Handle context cancellation gracefully
 			responses[i] = InstanceResponse{
 				ID:                       instances[i].ID,
 				Name:                     instances[i].Name,
@@ -277,6 +336,8 @@ func (h *InstancesHandler) buildInstanceResponsesParallel(ctx context.Context, i
 				SSHPort:                  instances[i].SSHPort,
 				SSHUsername:              instances[i].SSHUsername,
 				SSHHostKeyPinned:         instances[i].SSHHostKeyEncrypted != "",
+				SSHTier:                  sshTierField(instances[i]),
+				SSHHardlink:              instances[i].SSHHardlink,
 				FilesystemMode:           string(models.FilesystemAccessMode(instances[i])),
 				Capabilities:             models.FilesystemCapabilitiesOf(instances[i]),
 				ReannounceSettings:       payloadFromModel(models.DefaultInstanceReannounceSettings(instances[i].ID)),
@@ -293,9 +354,7 @@ func (h *InstancesHandler) buildInstanceResponsesParallel(ctx context.Context, i
 	return responses
 }
 
-// buildInstanceResponse creates a consistent response for an instance
 func (h *InstancesHandler) buildInstanceResponse(ctx context.Context, instance *models.Instance) InstanceResponse {
-	// Use cached connection status only, do not test connection synchronously
 	client, _ := h.clientPool.GetClientOffline(ctx, instance.ID)
 	healthy := client != nil && client.IsHealthy() && instance.IsActive
 
@@ -312,34 +371,37 @@ func (h *InstancesHandler) buildInstanceResponse(ctx context.Context, instance *
 	hasDecryptionError := slices.Contains(decryptionErrorInstances, instance.ID)
 
 	response := InstanceResponse{
-		ID:                       instance.ID,
-		Name:                     instance.Name,
-		Host:                     instance.Host,
-		Username:                 instance.Username,
-		HasAPIKey:                instance.APIKeyEncrypted != "",
-		BasicUsername:            instance.BasicUsername,
-		TLSSkipVerify:            instance.TLSSkipVerify,
-		HasLocalFilesystemAccess: instance.HasLocalFilesystemAccess,
-		UseHardlinks:             instance.UseHardlinks,
-		HardlinkBaseDir:          instance.HardlinkBaseDir,
-		HardlinkDirPreset:        instance.HardlinkDirPreset,
-		UseReflinks:              instance.UseReflinks,
-		FallbackToRegularMode:    instance.FallbackToRegularMode,
-		Connected:                healthy,
-		HasDecryptionError:       hasDecryptionError,
-		ConnectionStatus:         connectionStatus,
-		SortOrder:                instance.SortOrder,
-		IsActive:                 instance.IsActive,
-		SSHHost:                  instance.SSHHost,
-		SSHPort:                  instance.SSHPort,
-		SSHUsername:              instance.SSHUsername,
-		SSHHostKeyPinned:         instance.SSHHostKeyEncrypted != "",
-		FilesystemMode:           string(models.FilesystemAccessMode(instance)),
-		Capabilities:             models.FilesystemCapabilitiesOf(instance),
+		ID:                        instance.ID,
+		Name:                      instance.Name,
+		Host:                      instance.Host,
+		Username:                  instance.Username,
+		HasAPIKey:                 instance.APIKeyEncrypted != "",
+		BasicUsername:             instance.BasicUsername,
+		TLSSkipVerify:             instance.TLSSkipVerify,
+		HasLocalFilesystemAccess:  instance.HasLocalFilesystemAccess,
+		UseHardlinks:              instance.UseHardlinks,
+		HardlinkBaseDir:           instance.HardlinkBaseDir,
+		HardlinkDirPreset:         instance.HardlinkDirPreset,
+		UseReflinks:               instance.UseReflinks,
+		FallbackToRegularMode:     instance.FallbackToRegularMode,
+		Connected:                 healthy,
+		HasDecryptionError:        hasDecryptionError,
+		ConnectionStatus:          connectionStatus,
+		SortOrder:                 instance.SortOrder,
+		IsActive:                  instance.IsActive,
+		SSHHost:                   instance.SSHHost,
+		SSHPort:                   instance.SSHPort,
+		SSHUsername:               instance.SSHUsername,
+		SSHHostKeyPinned:          instance.SSHHostKeyEncrypted != "",
+		SSHTier:                   sshTierField(instance),
+		SSHHardlink:               instance.SSHHardlink,
+		FilesystemMode:            string(models.FilesystemAccessMode(instance)),
+		Capabilities:              models.FilesystemCapabilitiesOf(instance),
+		PublicPeerAddress:         instance.PublicPeerAddress,
+		ResolvedPublicPeerAddress: h.resolvedPublicPeerAddress(ctx, instance, healthy),
 
 		ReannounceSettings: h.getReannounceSettingsPayload(ctx, instance.ID)}
 
-	// Fetch recent errors for disconnected instances
 	if instance.IsActive && !healthy {
 		errorStore := h.clientPool.GetErrorStore()
 		recentErrors, err := errorStore.GetRecentErrors(ctx, instance.ID, 5)
@@ -353,7 +415,6 @@ func (h *InstancesHandler) buildInstanceResponse(ctx context.Context, instance *
 	return response
 }
 
-// buildQuickInstanceResponse creates a response without testing connection
 func (h *InstancesHandler) buildQuickInstanceResponse(instance *models.Instance) InstanceResponse {
 	connectionStatus := ""
 	if !instance.IsActive {
@@ -373,7 +434,7 @@ func (h *InstancesHandler) buildQuickInstanceResponse(instance *models.Instance)
 		HardlinkDirPreset:        instance.HardlinkDirPreset,
 		UseReflinks:              instance.UseReflinks,
 		FallbackToRegularMode:    instance.FallbackToRegularMode,
-		Connected:                false, // Will be updated asynchronously
+		Connected:                false,
 		HasDecryptionError:       false,
 		SortOrder:                instance.SortOrder,
 		IsActive:                 instance.IsActive,
@@ -382,12 +443,44 @@ func (h *InstancesHandler) buildQuickInstanceResponse(instance *models.Instance)
 		SSHPort:                  instance.SSHPort,
 		SSHUsername:              instance.SSHUsername,
 		SSHHostKeyPinned:         instance.SSHHostKeyEncrypted != "",
+		SSHTier:                  sshTierField(instance),
+		SSHHardlink:              instance.SSHHardlink,
 		FilesystemMode:           string(models.FilesystemAccessMode(instance)),
 		Capabilities:             models.FilesystemCapabilitiesOf(instance),
+		PublicPeerAddress:        instance.PublicPeerAddress,
 	}
 }
 
-// testConnectionAsync tests connection in background and updates cache
+const resolvePeerAddressTimeout = 3 * time.Second
+
+func (h *InstancesHandler) resolvedPublicPeerAddress(ctx context.Context, instance *models.Instance, connected bool) string {
+	if instance.PublicPeerAddress != "" {
+		return instance.PublicPeerAddress
+	}
+	if h.peers == nil || !connected {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, resolvePeerAddressTimeout)
+	defer cancel()
+	address, err := h.peers.LastPublicPeerAddress(ctx, instance.ID)
+	if err != nil && !errors.Is(err, peeraddress.ErrNoAddress) {
+		log.Debug().Err(err).Int("instanceID", instance.ID).Msg("Failed to work out the public peer address")
+	}
+	return address
+}
+
+func validPublicPeerAddress(address string) bool {
+	if address == "" {
+		return true
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || host == "" {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
 func (h *InstancesHandler) testConnectionAsync(instanceID int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -448,7 +541,6 @@ func (h *InstancesHandler) persistReannounceSettings(ctx context.Context, instan
 	return saved, nil
 }
 
-// CreateInstanceRequest represents a request to create a new instance
 type CreateInstanceRequest struct {
 	Name                     string                             `json:"name"`
 	Host                     string                             `json:"host"`
@@ -462,12 +554,11 @@ type CreateInstanceRequest struct {
 	ReannounceSettings       *InstanceReannounceSettingsPayload `json:"reannounceSettings,omitempty"`
 }
 
-// UpdateInstanceRequest represents a request to update an instance
 type UpdateInstanceRequest struct {
 	Name                     string                             `json:"name"`
 	Host                     string                             `json:"host"`
 	Username                 string                             `json:"username"`
-	Password                 string                             `json:"password,omitempty"` // Optional for updates
+	Password                 string                             `json:"password,omitempty"`
 	APIKey                   *string                            `json:"apiKey,omitempty"`
 	BasicUsername            *string                            `json:"basicUsername,omitempty"`
 	BasicPassword            *string                            `json:"basicPassword,omitempty"`
@@ -479,43 +570,53 @@ type UpdateInstanceRequest struct {
 	UseReflinks              *bool                              `json:"useReflinks,omitempty"`
 	FallbackToRegularMode    *bool                              `json:"fallbackToRegularMode,omitempty"`
 	ReannounceSettings       *InstanceReannounceSettingsPayload `json:"reannounceSettings,omitempty"`
+	PublicPeerAddress        *string                            `json:"publicPeerAddress,omitempty"`
 }
 
 type UpdateInstanceStatusRequest struct {
 	IsActive bool `json:"isActive"`
 }
 
-// InstanceResponse represents an instance in API responses
 type InstanceResponse struct {
-	ID                       int                               `json:"id"`
-	Name                     string                            `json:"name"`
-	Host                     string                            `json:"host"`
-	Username                 string                            `json:"username"`
-	HasAPIKey                bool                              `json:"hasApiKey"`
-	BasicUsername            *string                           `json:"basicUsername,omitempty"`
-	TLSSkipVerify            bool                              `json:"tlsSkipVerify"`
-	HasLocalFilesystemAccess bool                              `json:"hasLocalFilesystemAccess"`
-	UseHardlinks             bool                              `json:"useHardlinks"`
-	HardlinkBaseDir          string                            `json:"hardlinkBaseDir"`
-	HardlinkDirPreset        string                            `json:"hardlinkDirPreset"`
-	UseReflinks              bool                              `json:"useReflinks"`
-	FallbackToRegularMode    bool                              `json:"fallbackToRegularMode"`
-	Connected                bool                              `json:"connected"`
-	HasDecryptionError       bool                              `json:"hasDecryptionError"`
-	RecentErrors             []models.InstanceError            `json:"recentErrors,omitempty"`
-	ConnectionStatus         string                            `json:"connectionStatus,omitempty"`
-	SortOrder                int                               `json:"sortOrder"`
-	IsActive                 bool                              `json:"isActive"`
-	SSHHost                  string                            `json:"sshHost,omitempty"`
-	SSHPort                  int                               `json:"sshPort,omitempty"`
-	SSHUsername              string                            `json:"sshUsername,omitempty"`
-	SSHHostKeyPinned         bool                              `json:"sshHostKeyPinned"`
-	FilesystemMode           string                            `json:"filesystemMode"`
-	Capabilities             models.FilesystemCapabilities     `json:"capabilities"`
-	ReannounceSettings       InstanceReannounceSettingsPayload `json:"reannounceSettings"`
+	ID                        int                               `json:"id"`
+	Name                      string                            `json:"name"`
+	Host                      string                            `json:"host"`
+	Username                  string                            `json:"username"`
+	HasAPIKey                 bool                              `json:"hasApiKey"`
+	BasicUsername             *string                           `json:"basicUsername,omitempty"`
+	TLSSkipVerify             bool                              `json:"tlsSkipVerify"`
+	HasLocalFilesystemAccess  bool                              `json:"hasLocalFilesystemAccess"`
+	UseHardlinks              bool                              `json:"useHardlinks"`
+	HardlinkBaseDir           string                            `json:"hardlinkBaseDir"`
+	HardlinkDirPreset         string                            `json:"hardlinkDirPreset"`
+	UseReflinks               bool                              `json:"useReflinks"`
+	FallbackToRegularMode     bool                              `json:"fallbackToRegularMode"`
+	Connected                 bool                              `json:"connected"`
+	HasDecryptionError        bool                              `json:"hasDecryptionError"`
+	RecentErrors              []models.InstanceError            `json:"recentErrors,omitempty"`
+	ConnectionStatus          string                            `json:"connectionStatus,omitempty"`
+	SortOrder                 int                               `json:"sortOrder"`
+	IsActive                  bool                              `json:"isActive"`
+	SSHHost                   string                            `json:"sshHost,omitempty"`
+	SSHPort                   int                               `json:"sshPort,omitempty"`
+	SSHUsername               string                            `json:"sshUsername,omitempty"`
+	SSHHostKeyPinned          bool                              `json:"sshHostKeyPinned"`
+	SSHTier                   string                            `json:"sshTier,omitempty"`
+	SSHHardlink               *bool                             `json:"sshHardlink,omitempty"`
+	FilesystemMode            string                            `json:"filesystemMode"`
+	Capabilities              models.FilesystemCapabilities     `json:"capabilities"`
+	ReannounceSettings        InstanceReannounceSettingsPayload `json:"reannounceSettings"`
+	PublicPeerAddress         string                            `json:"publicPeerAddress"`
+	ResolvedPublicPeerAddress string                            `json:"resolvedPublicPeerAddress"`
 }
 
-// InstanceReannounceSettingsPayload carries tracker monitoring config.
+func sshTierField(instance *models.Instance) string {
+	if instance.SSHKeyEncrypted == "" {
+		return ""
+	}
+	return string(instance.SSHTier)
+}
+
 type InstanceReannounceSettingsPayload struct {
 	Enabled                   bool     `json:"enabled"`
 	InitialWaitSeconds        int      `json:"initialWaitSeconds"`
@@ -532,7 +633,6 @@ type InstanceReannounceSettingsPayload struct {
 	Trackers                  []string `json:"trackers"`
 }
 
-// TestConnectionResponse represents connection test results
 type TestConnectionResponse struct {
 	Connected bool   `json:"connected"`
 	Message   string `json:"message,omitempty"`
@@ -589,12 +689,10 @@ func payloadFromModel(settings *models.InstanceReannounceSettings) InstanceReann
 	}
 }
 
-// DeleteInstanceResponse represents delete operation result
 type DeleteInstanceResponse struct {
 	Message string `json:"message"`
 }
 
-// ListInstances returns all instances
 func (h *InstancesHandler) ListInstances(w http.ResponseWriter, r *http.Request) {
 	instances, err := h.instanceStore.List(r.Context())
 	if err != nil {
@@ -602,13 +700,13 @@ func (h *InstancesHandler) ListInstances(w http.ResponseWriter, r *http.Request)
 		RespondError(w, http.StatusInternalServerError, "Failed to list instances")
 		return
 	}
+	instances = slices.DeleteFunc(instances, func(inst *models.Instance) bool { return !middleware.ReachesInstance(r, inst.ID) })
 
 	response := h.buildInstanceResponsesParallel(r.Context(), instances)
 
-	RespondJSON(w, http.StatusOK, response)
+	RespondJSON(w, r, http.StatusOK, response)
 }
 
-// UpdateInstanceOrder updates the display order for all instances
 func (h *InstancesHandler) UpdateInstanceOrder(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		InstanceIDs []int `json:"instanceIds"`
@@ -668,10 +766,9 @@ func (h *InstancesHandler) UpdateInstanceOrder(w http.ResponseWriter, r *http.Re
 	}
 
 	response := h.buildInstanceResponsesParallel(r.Context(), updatedInstances)
-	RespondJSON(w, http.StatusOK, response)
+	RespondJSON(w, r, http.StatusOK, response)
 }
 
-// CreateInstance creates a new instance
 func (h *InstancesHandler) CreateInstance(w http.ResponseWriter, r *http.Request) {
 	var req CreateInstanceRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -679,13 +776,11 @@ func (h *InstancesHandler) CreateInstance(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Validate input
 	if req.Name == "" || req.Host == "" {
 		RespondError(w, http.StatusBadRequest, "Name and host are required")
 		return
 	}
 
-	// Create instance
 	instance, err := h.instanceStore.Create(r.Context(), req.Name, req.Host, req.Username, req.Password, req.BasicUsername, req.BasicPassword, req.TLSSkipVerify, req.HasLocalFilesystemAccess, req.APIKey)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to create instance")
@@ -699,19 +794,15 @@ func (h *InstancesHandler) CreateInstance(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Return quickly without testing connection
 	response := h.buildQuickInstanceResponse(instance)
 	response.ReannounceSettings = payloadFromModel(settings)
 
-	// Test connection asynchronously
-	go h.testConnectionAsync(instance.ID) //nolint:gosec // G118: connectivity test must outlive the request that triggered it
+	h.connectionTests.Go(func() { h.testConnectionAsync(instance.ID) })
 
-	RespondJSON(w, http.StatusCreated, response)
+	RespondJSON(w, r, http.StatusCreated, response)
 }
 
-// UpdateInstance updates an existing instance
 func (h *InstancesHandler) UpdateInstance(w http.ResponseWriter, r *http.Request) {
-	// Get instance ID from URL
 	instanceID, err := strconv.Atoi(chi.URLParam(r, "instanceID"))
 	if err != nil {
 		RespondError(w, http.StatusBadRequest, "Invalid instance ID")
@@ -724,13 +815,16 @@ func (h *InstancesHandler) UpdateInstance(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Validate input
 	if req.Name == "" || req.Host == "" {
 		RespondError(w, http.StatusBadRequest, "Name and host are required")
 		return
 	}
 
-	// Fetch existing instance to handle redacted values
+	if req.PublicPeerAddress != nil && !validPublicPeerAddress(*req.PublicPeerAddress) {
+		RespondError(w, http.StatusBadRequest, "The public peer address must be a host and a port, such as 203.0.113.7:51413")
+		return
+	}
+
 	existingInstance, err := h.instanceStore.Get(r.Context(), instanceID)
 	if err != nil {
 		if errors.Is(err, models.ErrInstanceNotFound) {
@@ -742,72 +836,24 @@ func (h *InstancesHandler) UpdateInstance(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Handle redacted password - if redacted, use existing password
-	if req.Password != "" && domain.IsRedactedString(req.Password) {
-		req.Password = existingInstance.PasswordEncrypted
-	}
+	req.restoreRedactedSecrets(existingInstance)
 
-	// Handle redacted basic password - if redacted, use existing basic password
-	if req.BasicPassword != nil && *req.BasicPassword != "" && domain.IsRedactedString(*req.BasicPassword) {
-		req.BasicPassword = existingInstance.BasicPasswordEncrypted
-	}
+	effective := req.applyLinkSettings(existingInstance)
 
-	// Handle redacted API key - if redacted, preserve the existing API key
-	if req.APIKey != nil && domain.IsRedactedString(*req.APIKey) {
-		req.APIKey = nil
-	}
-
-	// Validate hardlink/reflink settings
-	effective := *existingInstance
-	if req.HasLocalFilesystemAccess != nil {
-		effective.HasLocalFilesystemAccess = *req.HasLocalFilesystemAccess
-	}
-	canWrite := models.FilesystemCapabilitiesOf(&effective).Write
-	// No backend reflinks over sftp, so reflink mode stays a local-only choice
-	// even though a remote instance has Write (#2942).
-	canReflink := canWrite && models.FilesystemAccessMode(&effective) == models.FilesystemModeLocal
-	effectiveUseHardlinks := existingInstance.UseHardlinks
-	if req.UseHardlinks != nil {
-		effectiveUseHardlinks = *req.UseHardlinks
-	}
-	effectiveUseReflinks := existingInstance.UseReflinks
-	if req.UseReflinks != nil {
-		effectiveUseReflinks = *req.UseReflinks
-	}
-	effectiveHardlinkBaseDir := existingInstance.HardlinkBaseDir
-	if req.HardlinkBaseDir != nil {
-		effectiveHardlinkBaseDir = *req.HardlinkBaseDir
-	}
-
-	// Mutual exclusivity: cannot enable both hardlink and reflink modes
-	if effectiveUseHardlinks && effectiveUseReflinks {
+	if effective.UseHardlinks && effective.UseReflinks {
 		RespondError(w, http.StatusBadRequest, "Cannot enable both hardlink and reflink modes - they are mutually exclusive")
 		return
 	}
 
-	if effectiveUseHardlinks {
-		if !canWrite {
-			RespondError(w, http.StatusBadRequest, "Cannot enable hardlink mode without local filesystem access")
-			return
-		}
-		if effectiveHardlinkBaseDir == "" {
-			RespondError(w, http.StatusBadRequest, "Cannot enable hardlink mode without a base directory")
-			return
-		}
+	if h.refuseRouteBreak(w, r, existingInstance, &effective) {
+		return
 	}
 
-	if effectiveUseReflinks {
-		if !canReflink {
-			RespondError(w, http.StatusBadRequest, "Cannot enable reflink mode without local filesystem access")
-			return
-		}
-		if effectiveHardlinkBaseDir == "" {
-			RespondError(w, http.StatusBadRequest, "Cannot enable reflink mode without a base directory")
-			return
-		}
+	if msg := linkModeError(&effective); msg != "" {
+		RespondError(w, http.StatusBadRequest, msg)
+		return
 	}
 
-	// Update instance
 	updateParams := &models.InstanceUpdateParams{
 		TLSSkipVerify:            req.TLSSkipVerify,
 		HasLocalFilesystemAccess: req.HasLocalFilesystemAccess,
@@ -816,6 +862,7 @@ func (h *InstancesHandler) UpdateInstance(w http.ResponseWriter, r *http.Request
 		HardlinkDirPreset:        req.HardlinkDirPreset,
 		UseReflinks:              req.UseReflinks,
 		FallbackToRegularMode:    req.FallbackToRegularMode,
+		PublicPeerAddress:        req.PublicPeerAddress,
 	}
 	instance, err := h.instanceStore.Update(r.Context(), instanceID, req.Name, req.Host, req.Username, req.Password, req.BasicUsername, req.BasicPassword, updateParams, req.APIKey)
 	if err != nil {
@@ -828,13 +875,15 @@ func (h *InstancesHandler) UpdateInstance(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Remove old client from pool to force reconnection
 	h.clientPool.RemoveClient(instanceID)
-	// The local access flag decides whether the instance is in remote mode,
-	// and the ssh pool only rereads the row when it dials. Any other edit
-	// leaves the session alone, since Invalidate cuts reads in flight.
+	h.clientPool.ResetFailureTracking(instanceID) //nolint:contextcheck // the error clear has its own timeout and must outlive a cancelled request
 	if models.FilesystemAccessMode(existingInstance) != models.FilesystemAccessMode(instance) {
 		h.sshPool.Invalidate(instanceID)
+	}
+	if h.routes != nil {
+		if err := h.routes.DropRemovedBaseDirs(r.Context(), instanceID); err != nil {
+			log.Error().Err(err).Int("instanceID", instanceID).Msg("Failed to drop the cross-seed route rows of removed base folders")
+		}
 	}
 
 	var settings *models.InstanceReannounceSettings
@@ -849,26 +898,76 @@ func (h *InstancesHandler) UpdateInstance(w http.ResponseWriter, r *http.Request
 		settings = h.loadReannounceSettings(r.Context(), instanceID)
 	}
 
-	// Return quickly without testing connection
 	response := h.buildQuickInstanceResponse(instance)
 	response.ReannounceSettings = payloadFromModel(settings)
 
-	// Test connection asynchronously
-	go h.testConnectionAsync(instance.ID) //nolint:gosec // G118: connectivity test must outlive the request that triggered it
+	h.connectionTests.Go(func() { h.testConnectionAsync(instance.ID) })
 
-	RespondJSON(w, http.StatusOK, response)
+	RespondJSON(w, r, http.StatusOK, response)
 }
 
-// DeleteInstance deletes an instance
+func (req *UpdateInstanceRequest) restoreRedactedSecrets(existing *models.Instance) {
+	if req.Password != "" && domain.IsRedactedString(req.Password) {
+		req.Password = existing.PasswordEncrypted
+	}
+
+	if req.BasicPassword != nil && *req.BasicPassword != "" && domain.IsRedactedString(*req.BasicPassword) {
+		req.BasicPassword = existing.BasicPasswordEncrypted
+	}
+
+	if req.APIKey != nil && domain.IsRedactedString(*req.APIKey) {
+		req.APIKey = nil
+	}
+}
+
+func (req *UpdateInstanceRequest) applyLinkSettings(existing *models.Instance) models.Instance {
+	effective := *existing
+	if req.HasLocalFilesystemAccess != nil {
+		effective.HasLocalFilesystemAccess = *req.HasLocalFilesystemAccess
+	}
+	if req.UseHardlinks != nil {
+		effective.UseHardlinks = *req.UseHardlinks
+	}
+	if req.UseReflinks != nil {
+		effective.UseReflinks = *req.UseReflinks
+	}
+	if req.HardlinkBaseDir != nil {
+		effective.HardlinkBaseDir = *req.HardlinkBaseDir
+	}
+	return effective
+}
+
+func linkModeError(effective *models.Instance) string {
+	canWrite := models.FilesystemCapabilitiesOf(effective).Write
+	canReflink := canWrite && models.FilesystemAccessMode(effective) == models.FilesystemModeLocal
+
+	if effective.UseHardlinks {
+		if !canWrite {
+			return "Cannot enable hardlink mode without filesystem write access. Enable Local Filesystem Access, or set up SSH access, in instance settings first."
+		}
+		if effective.HardlinkBaseDir == "" {
+			return "Cannot enable hardlink mode without a base directory"
+		}
+	}
+
+	if effective.UseReflinks {
+		if !canReflink {
+			return "Cannot enable reflink mode without local filesystem access"
+		}
+		if effective.HardlinkBaseDir == "" {
+			return "Cannot enable reflink mode without a base directory"
+		}
+	}
+	return ""
+}
+
 func (h *InstancesHandler) DeleteInstance(w http.ResponseWriter, r *http.Request) {
-	// Get instance ID from URL
 	instanceID, err := strconv.Atoi(chi.URLParam(r, "instanceID"))
 	if err != nil {
 		RespondError(w, http.StatusBadRequest, "Invalid instance ID")
 		return
 	}
 
-	// Delete instance
 	if err := h.instanceStore.Delete(r.Context(), instanceID); err != nil {
 		if errors.Is(err, models.ErrInstanceNotFound) {
 			RespondError(w, http.StatusNotFound, "Instance not found")
@@ -879,17 +978,15 @@ func (h *InstancesHandler) DeleteInstance(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Remove client from pool
 	h.clientPool.RemoveClient(instanceID)
 	h.sshPool.Remove(instanceID)
 
 	response := DeleteInstanceResponse{
 		Message: "Instance deleted successfully",
 	}
-	RespondJSON(w, http.StatusOK, response)
+	RespondJSON(w, r, http.StatusOK, response)
 }
 
-// UpdateInstanceStatus toggles whether an instance should be actively polled
 func (h *InstancesHandler) UpdateInstanceStatus(w http.ResponseWriter, r *http.Request) {
 	instanceID, err := strconv.Atoi(chi.URLParam(r, "instanceID"))
 	if err != nil {
@@ -917,26 +1014,22 @@ func (h *InstancesHandler) UpdateInstanceStatus(w http.ResponseWriter, r *http.R
 	if !req.IsActive {
 		h.clientPool.RemoveClient(instanceID)
 	} else {
-		// Clear backoff state and errors when re-enabling instance
 		h.clientPool.ResetFailureTracking(instanceID)
-		go h.testConnectionAsync(instanceID) //nolint:gosec // G118: connectivity test must outlive the request that triggered it
+		h.connectionTests.Go(func() { h.testConnectionAsync(instanceID) })
 	}
 
 	response := h.buildQuickInstanceResponse(instance)
 	response.ReannounceSettings = h.getReannounceSettingsPayload(r.Context(), instanceID)
-	RespondJSON(w, http.StatusOK, response)
+	RespondJSON(w, r, http.StatusOK, response)
 }
 
-// TestConnection tests the connection to an instance
 func (h *InstancesHandler) TestConnection(w http.ResponseWriter, r *http.Request) {
-	// Get instance ID from URL
 	instanceID, err := strconv.Atoi(chi.URLParam(r, "instanceID"))
 	if err != nil {
 		RespondError(w, http.StatusBadRequest, "Invalid instance ID")
 		return
 	}
 
-	// Try to get client (this will create connection if needed)
 	client, err := h.clientPool.GetClient(r.Context(), instanceID)
 	if err != nil {
 		if errors.Is(err, internalqbittorrent.ErrInstanceDisabled) {
@@ -945,24 +1038,23 @@ func (h *InstancesHandler) TestConnection(w http.ResponseWriter, r *http.Request
 				Message:   "Instance is disabled",
 				Error:     err.Error(),
 			}
-			RespondJSON(w, http.StatusOK, response)
+			RespondJSON(w, r, http.StatusOK, response)
 			return
 		}
 		response := TestConnectionResponse{
 			Connected: false,
 			Error:     err.Error(),
 		}
-		RespondJSON(w, http.StatusOK, response)
+		RespondJSON(w, r, http.StatusOK, response)
 		return
 	}
 
-	// Perform health check
 	if err := client.HealthCheck(r.Context()); err != nil {
 		response := TestConnectionResponse{
 			Connected: false,
 			Error:     err.Error(),
 		}
-		RespondJSON(w, http.StatusOK, response)
+		RespondJSON(w, r, http.StatusOK, response)
 		return
 	}
 
@@ -970,5 +1062,5 @@ func (h *InstancesHandler) TestConnection(w http.ResponseWriter, r *http.Request
 		Connected: true,
 		Message:   "Connection successful",
 	}
-	RespondJSON(w, http.StatusOK, response)
+	RespondJSON(w, r, http.StatusOK, response)
 }

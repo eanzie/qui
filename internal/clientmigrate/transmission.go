@@ -25,23 +25,8 @@ func NewTransmissionImporter(opts Options) *TransmissionImport {
 func (i *TransmissionImport) Migrate() error {
 	torrentsDir := filepath.Join(i.opts.SourceDir, "torrents")
 
-	sourceDirInfo, err := os.Stat(torrentsDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return errors.Errorf("source directory does not exist: %s", torrentsDir)
-		}
-
-		return errors.Wrapf(err, "source directory error: %s", torrentsDir)
-	}
-
-	if !sourceDirInfo.IsDir() {
-		return errors.Errorf("source is a file, not a directory: %s", torrentsDir)
-	}
-
-	if !i.opts.DryRun {
-		if err := os.MkdirAll(i.opts.QbitDir, os.ModePerm); err != nil {
-			return errors.Wrapf(err, "qbit directory error: %s", i.opts.QbitDir)
-		}
+	if err := i.prepareDirs(torrentsDir); err != nil {
+		return err
 	}
 
 	matches, err := filepath.Glob(filepath.Join(torrentsDir, "*.torrent"))
@@ -65,8 +50,6 @@ func (i *TransmissionImport) Migrate() error {
 	for _, match := range matches {
 		positionNum++
 
-		// keep the exact source basename: resume files share it, and legacy
-		// Transmission <=2.9x names are "<Name>.<16hex>" with original casing
 		baseName := strings.TrimSuffix(filepath.Base(match), filepath.Ext(match))
 
 		file, err := metainfo.LoadFromFile(match)
@@ -83,28 +66,22 @@ func (i *TransmissionImport) Migrate() error {
 			continue
 		}
 
-		// v2 and hybrid torrents cannot round-trip through this format: the
-		// v1 infohash naming is wrong for v2-only, and the block bitfield
-		// covers the padded v1 stream while UpvertedFiles is the v2 tree view
 		if metaInfo.MetaVersion == 2 {
 			log.Warn().Msgf("(%d/%d) %s is a BitTorrent v2 torrent, not supported by this importer, skipping", positionNum, totalJobs, metaInfo.BestName())
 			skipped++
 			continue
 		}
 
-		// qBittorrent requires BT_backup files named by infohash
 		torrentID := file.HashInfoBytes().HexString()
 
 		torrentOutFile := filepath.Join(i.opts.QbitDir, torrentID+".torrent")
 
-		// If file already exists, skip
 		if _, err = os.Stat(torrentOutFile); err == nil {
 			log.Info().Msgf("(%d/%d) %s Torrent already exists, skipping", positionNum, totalJobs, torrentID)
 			skipped++
 			continue
 		}
 
-		// check for FILE.resume
 		resumeFilePath := filepath.Join(i.opts.SourceDir, "resume", baseName+".resume")
 
 		resumeFile, err := i.decodeResumeFile(resumeFilePath)
@@ -114,8 +91,6 @@ func (i *TransmissionImport) Migrate() error {
 			continue
 		}
 
-		// complete means every block of every wanted (non-dnd) file is
-		// downloaded; deselected files may legitimately be missing
 		pieces, complete := transmissionPieces(resumeFile, &metaInfo)
 		if !complete {
 			log.Warn().Msgf("(%d/%d) %s is not fully downloaded, skipping: %s", positionNum, totalJobs, metaInfo.Name, match)
@@ -123,10 +98,10 @@ func (i *TransmissionImport) Migrate() error {
 			continue
 		}
 
-		// a corrupt entry with an unusable download dir would import a torrent
-		// qBittorrent resolves against its own default download dir
+		resumeFile.Destination = replacePath(resumeFile.Destination, i.opts.PathReplaces)
+
 		if !filepath.IsAbs(filepath.Clean(resumeFile.Destination)) {
-			log.Warn().Msgf("(%d/%d) %s has an unusable download dir %q, skipping", positionNum, totalJobs, metaInfo.Name, resumeFile.Destination)
+			log.Warn().Msgf("(%d/%d) %s has an unusable download dir %q, skipping, map it with --replace-path", positionNum, totalJobs, metaInfo.Name, resumeFile.Destination)
 			skipped++
 			continue
 		}
@@ -137,90 +112,8 @@ func (i *TransmissionImport) Migrate() error {
 			continue
 		}
 
-		// completed-torrent timestamps: done-date is legitimately 0 for
-		// torrents Transmission adopted from existing data, fall back to
-		// added-date like Transmission 4.x itself does
-		completedTime := resumeFile.DoneDate
-		if completedTime == 0 {
-			completedTime = resumeFile.AddedDate
-		}
+		newFastResume := transmissionFastresume(resumeFile, file, &metaInfo, pieces)
 
-		// auto-managed keeps qBittorrent's queueing and share limits in
-		// charge; a paused torrent must stay out of auto-management or
-		// qBittorrent would resume it
-		paused := boolToInt(resumeFile.Paused)
-
-		newFastResume := Fastresume{
-			ActiveTime:                resumeFile.DownloadingTimeSeconds + resumeFile.SeedingTimeSeconds,
-			AddedTime:                 resumeFile.AddedDate,
-			Allocation:                "sparse",
-			ApplyIPFilter:             1,
-			AutoManaged:               1 - paused,
-			CompletedTime:             completedTime,
-			DisableDHT:                0,
-			DisableLSD:                0,
-			DisablePEX:                0,
-			DownloadRateLimit:         transmissionSpeedLimit(resumeFile.SpeedLimitDown),
-			FileFormat:                "libtorrent resume file",
-			FileVersion:               1,
-			FilePriority:              []int{},
-			FinishedTime:              resumeFile.SeedingTimeSeconds,
-			LastDownload:              resumeFile.ActivityDate,
-			LastSeenComplete:          completedTime,
-			LastUpload:                resumeFile.ActivityDate,
-			LibTorrentVersion:         "1.2.11.0",
-			MaxConnections:            16777215,
-			MaxUploads:                -1,
-			NumComplete:               16777215,
-			NumDownloaded:             16777215,
-			NumIncomplete:             0,
-			Paused:                    paused,
-			Peers:                     "",
-			Peers6:                    "",
-			QbtCategory:               "",
-			QbtContentLayout:          "Original",
-			QbtFirstLastPiecePriority: 0,
-			QbtName:                   "",
-			QbtRatioLimit:             transmissionRatioLimit(resumeFile.RatioLimit),
-			QbtSavePath:               resumeFile.Destination,
-			QbtSeedStatus:             1,
-			QbtSeedingTimeLimit:       -2,
-			QbtTags:                   append(resumeFile.Labels, "migrated"),
-			SavePath:                  resumeFile.Destination,
-			SeedMode:                  0,
-			SeedingTime:               resumeFile.SeedingTimeSeconds,
-			SequentialDownload:        0,
-			ShareMode:                 0,
-			StopWhenReady:             0,
-			SuperSeeding:              0,
-			TotalDownloaded:           resumeFile.Downloaded,
-			TotalUploaded:             resumeFile.Uploaded,
-			UploadMode:                0,
-			UploadRateLimit:           transmissionSpeedLimit(resumeFile.SpeedLimitUp),
-			URLList:                   file.UrlList,
-		}
-
-		// destination is the parent directory in every Transmission version:
-		// file subpaths already start with the torrent name
-		if metaInfo.IsDir() {
-			// legacy and should be removed sometime with 4.3.X
-			newFastResume.QbtHasRootFolder = 1
-		} else {
-			newFastResume.QbtHasRootFolder = 0
-		}
-
-		// handle trackers
-		newFastResume.Trackers = file.UpvertedAnnounceList()
-
-		newFastResume.FilePriority = transmissionFilePriorities(resumeFile, len(metaInfo.UpvertedFiles()))
-
-		// pieces overlapping only deselected files stay unset
-		newFastResume.Pieces = pieces
-
-		// Set 20 byte SHA1 hash
-		newFastResume.InfoHash = file.HashInfoBytes().Bytes()
-
-		// copy torrent file
 		fastResumeOutFile := filepath.Join(i.opts.QbitDir, torrentID+".fastresume")
 		if err = newFastResume.Encode(fastResumeOutFile); err != nil {
 			log.Error().Err(err).Msgf("Could not create qBittorrent fastresume file %s", fastResumeOutFile)
@@ -244,10 +137,106 @@ func (i *TransmissionImport) Migrate() error {
 	return nil
 }
 
-// transmissionPieces expands the resume file's block bitfield into a qBittorrent
-// piece bitfield (one byte per piece) and reports whether every block of every
-// wanted (non-dnd) file is present. Blocks are 16 KiB (or the piece length when
-// smaller), MSB-first in the raw bitfield; "all"/"none" are literal strings
+func (i *TransmissionImport) prepareDirs(torrentsDir string) error {
+	sourceDirInfo, err := os.Stat(torrentsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return errors.Errorf("source directory does not exist: %s", torrentsDir)
+		}
+
+		return errors.Wrapf(err, "source directory error: %s", torrentsDir)
+	}
+
+	if !sourceDirInfo.IsDir() {
+		return errors.Errorf("source is a file, not a directory: %s", torrentsDir)
+	}
+
+	if !i.opts.DryRun {
+		if err := os.MkdirAll(i.opts.QbitDir, os.ModePerm); err != nil {
+			return errors.Wrapf(err, "qbit directory error: %s", i.opts.QbitDir)
+		}
+	}
+
+	return nil
+}
+
+func transmissionFastresume(resumeFile *TransmissionResumeFile, file *metainfo.MetaInfo, metaInfo *metainfo.Info, pieces string) Fastresume {
+	completedTime := resumeFile.DoneDate
+	if completedTime == 0 {
+		completedTime = resumeFile.AddedDate
+	}
+
+	paused := boolToInt(resumeFile.Paused)
+
+	newFastResume := Fastresume{
+		ActiveTime:                resumeFile.DownloadingTimeSeconds + resumeFile.SeedingTimeSeconds,
+		AddedTime:                 resumeFile.AddedDate,
+		Allocation:                "sparse",
+		ApplyIPFilter:             1,
+		AutoManaged:               1 - paused,
+		CompletedTime:             completedTime,
+		DisableDHT:                0,
+		DisableLSD:                0,
+		DisablePEX:                0,
+		DownloadRateLimit:         transmissionSpeedLimit(resumeFile.SpeedLimitDown),
+		FileFormat:                "libtorrent resume file",
+		FileVersion:               1,
+		FilePriority:              []int{},
+		FinishedTime:              resumeFile.SeedingTimeSeconds,
+		LastDownload:              resumeFile.ActivityDate,
+		LastSeenComplete:          completedTime,
+		LastUpload:                resumeFile.ActivityDate,
+		LibTorrentVersion:         "1.2.11.0",
+		MaxConnections:            16777215,
+		MaxUploads:                -1,
+		NumComplete:               16777215,
+		NumDownloaded:             16777215,
+		NumIncomplete:             0,
+		Paused:                    paused,
+		Peers:                     "",
+		Peers6:                    "",
+		QbtCategory:               "",
+		QbtContentLayout:          "Original",
+		QbtFirstLastPiecePriority: 0,
+		QbtName:                   transmissionName(resumeFile, metaInfo),
+		QbtRatioLimit:             transmissionRatioLimit(resumeFile.RatioLimit),
+		QbtSavePath:               resumeFile.Destination,
+		QbtSeedStatus:             1,
+		QbtSeedingTimeLimit:       -2,
+		QbtTags:                   append(resumeFile.Labels, "migrated"),
+		SavePath:                  resumeFile.Destination,
+		SeedMode:                  0,
+		SeedingTime:               resumeFile.SeedingTimeSeconds,
+		SequentialDownload:        0,
+		ShareMode:                 0,
+		StopWhenReady:             0,
+		SuperSeeding:              0,
+		TotalDownloaded:           resumeFile.Downloaded,
+		TotalUploaded:             resumeFile.Uploaded,
+		UploadMode:                0,
+		UploadRateLimit:           transmissionSpeedLimit(resumeFile.SpeedLimitUp),
+		URLList:                   file.UrlList,
+	}
+
+	if metaInfo.IsDir() {
+		newFastResume.QbtHasRootFolder = 1
+	} else {
+		newFastResume.QbtHasRootFolder = 0
+	}
+
+	newFastResume.Trackers = file.UpvertedAnnounceList()
+
+	newFastResume.MappedFiles = transmissionMappedFiles(resumeFile, metaInfo)
+
+	newFastResume.FilePriority = transmissionFilePriorities(resumeFile, len(metaInfo.UpvertedFiles()))
+
+	newFastResume.Pieces = pieces
+
+	newFastResume.InfoHash = file.HashInfoBytes().Bytes()
+
+	return newFastResume
+}
+
 func transmissionPieces(resume *TransmissionResumeFile, info *metainfo.Info) (string, bool) {
 	numPieces := info.NumPieces()
 	if numPieces == 0 || info.PieceLength <= 0 {
@@ -304,8 +293,6 @@ func transmissionPieces(resume *TransmissionResumeFile, info *metainfo.Info) (st
 		}
 	}
 
-	// map pieces to blocks by byte range: blocks are laid out over the whole
-	// torrent stream and need not align to piece boundaries
 	pieces := make([]byte, numPieces)
 	for p := range numPieces {
 		startByte := int64(p) * info.PieceLength
@@ -324,8 +311,6 @@ func transmissionPieces(resume *TransmissionResumeFile, info *metainfo.Info) (st
 	return string(pieces), complete
 }
 
-// transmissionFilePriorities maps transmission per-file state to qBittorrent
-// priorities: dnd files become 0 (skip), high priority becomes 6
 func transmissionFilePriorities(resume *TransmissionResumeFile, fileCount int) []int {
 	prios := make([]int, fileCount)
 	for i := range prios {
@@ -351,6 +336,39 @@ func transmissionFilePriorities(resume *TransmissionResumeFile, fileCount int) [
 	return prios
 }
 
+func transmissionName(resume *TransmissionResumeFile, info *metainfo.Info) string {
+	if resume.Name == info.BestName() {
+		return ""
+	}
+	return resume.Name
+}
+
+func transmissionMappedFiles(resume *TransmissionResumeFile, info *metainfo.Info) []string {
+	files := info.UpvertedFiles()
+	if len(resume.Files) != len(files) {
+		return nil
+	}
+
+	name := info.BestName()
+	mapped := make([]string, len(files))
+	renamed := false
+	for i, f := range files {
+		original := name
+		if info.IsDir() {
+			original = strings.Join(append([]string{name}, f.BestPath()...), "/")
+		}
+		if p := resume.Files[i]; p != "" && p != original {
+			mapped[i] = p
+			renamed = true
+		}
+	}
+
+	if !renamed {
+		return nil
+	}
+	return mapped
+}
+
 func boolToInt(b bool) int64 {
 	if b {
 		return 1
@@ -358,9 +376,6 @@ func boolToInt(b bool) int64 {
 	return 0
 }
 
-// transmissionSpeedLimit maps a per-torrent transmission speed limit to the
-// qBittorrent rate limit field: bytes/sec when a torrent-specific limit is
-// enabled, -1 (no limit) otherwise
 func transmissionSpeedLimit(limit TransmissionResumeFileSpeedLimit) int64 {
 	if limit.UseSpeedLimit == 1 && limit.UseGlobalSpeedLimit == 0 && limit.SpeedBPS > 0 {
 		return limit.SpeedBPS
@@ -368,9 +383,6 @@ func transmissionSpeedLimit(limit TransmissionResumeFileSpeedLimit) int64 {
 	return -1
 }
 
-// transmissionRatioLimit maps transmission's ratio-limit dict to the
-// qBt-ratioLimit convention: -2000 = use global, -1000 = unlimited,
-// otherwise ratio * 1000
 func transmissionRatioLimit(limit TransmissionResumeFileRatioLimit) int64 {
 	switch limit.RatioMode {
 	case 1:
@@ -416,7 +428,6 @@ type TransmissionResumeFile struct {
 	Labels                 []string                         `bencode:"labels"`
 	MaxPeers               int64                            `bencode:"max-peers"`
 	Paused                 bool                             `bencode:"paused"`
-	Peers                  string                           `bencode:"peers2"`
 	ActivityDate           int64                            `bencode:"activity-date"`
 	AddedDate              int64                            `bencode:"added-date"`
 	Dnd                    []int                            `bencode:"dnd"`

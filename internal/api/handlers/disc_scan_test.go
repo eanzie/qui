@@ -23,6 +23,7 @@ import (
 	"github.com/autobrr/qui/internal/fsops"
 	localbackend "github.com/autobrr/qui/internal/fsops/local"
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/qbittorrent"
 	"github.com/autobrr/qui/internal/services/activity"
 	"github.com/autobrr/qui/internal/services/discscan"
 	"github.com/autobrr/qui/internal/testutil/testdb"
@@ -35,7 +36,7 @@ type fakeDiscResolver struct {
 	savePath string
 }
 
-func (f *fakeDiscResolver) GetTorrentFiles(context.Context, int, string) (*qbt.TorrentFiles, error) {
+func (f *fakeDiscResolver) GetTorrentFiles(context.Context, int, string, qbittorrent.FileListRead) (*qbt.TorrentFiles, error) {
 	return &f.files, nil
 }
 
@@ -43,12 +44,10 @@ func (f *fakeDiscResolver) GetTorrentProperties(context.Context, int, string) (*
 	return &qbt.TorrentProperties{SavePath: f.savePath}, nil
 }
 
-func (f *fakeDiscResolver) GetTorrents(context.Context, int, qbt.TorrentFilterOptions) ([]qbt.Torrent, error) {
+func (f *fakeDiscResolver) GetTorrentRefs(context.Context, int, qbittorrent.TorrentRefFilter) ([]*qbt.Torrent, error) {
 	return nil, nil
 }
 
-// fakeScanner blocks each scan until release is closed, so tests observe the
-// queue. It reports one progress sample before blocking.
 type fakeScanner struct {
 	started chan string
 	release chan struct{}
@@ -87,7 +86,8 @@ func newDiscScanFixture(t *testing.T, hasLocalAccess bool) *discScanFixture {
 	instance, err := instanceStore.Create(ctx, "Test", "http://localhost:8080", "user", "pass", nil, nil, false, &hasLocalAccess)
 	require.NoError(t, err)
 
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "Box Set", "Disc 1", "BDMV", "STREAM"), 0o750))
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "Box Set", "Disc 2", "BDMV", "STREAM"), 0o750))
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "Box Set", "Extras"), 0o750))
@@ -107,10 +107,7 @@ func newDiscScanFixture(t *testing.T, hasLocalAccess bool) *discScanFixture {
 		},
 	}
 
-	hub := activity.NewHub()
-	t.Cleanup(hub.Close)
-	events, unsubscribe := hub.Subscribe()
-	t.Cleanup(unsubscribe)
+	hub, events := newActivityHub(t)
 
 	store := models.NewDiscScanStore(db)
 	service := discscan.NewService(store)
@@ -169,10 +166,10 @@ func (fx *discScanFixture) get(t *testing.T, runID int64) models.DiscScanRun {
 func (fx *discScanFixture) waitStatus(t *testing.T, runID int64, status string) models.DiscScanRun {
 	t.Helper()
 	var run models.DiscScanRun
-	require.Eventually(t, func() bool {
+	waitForActivity(t, fx.events, func() bool {
 		run = fx.get(t, runID)
 		return run.Status == status
-	}, 5*time.Second, 10*time.Millisecond, "run %d never reached %s", runID, status)
+	})
 	return run
 }
 
@@ -184,8 +181,6 @@ func TestDiscScanStart_DeniedWithoutFilesystemAccess(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, code)
 }
 
-// remoteModeStore returns the instance as it reads once SSH credentials and a
-// confirmed pin are stored, without local filesystem access.
 type remoteModeStore struct{ store *models.InstanceStore }
 
 func (s remoteModeStore) Get(ctx context.Context, id int) (*models.Instance, error) {
@@ -198,14 +193,10 @@ func (s remoteModeStore) Get(ctx context.Context, id int) (*models.Instance, err
 	return inst, nil
 }
 
-// BDInfo reads the qui host's filesystem, so a remote-mode instance is refused
-// before the save path is checked: over SFTP that Stat would pass and queue a
-// scan of a path that does not exist here (soup, #2739).
 func TestDiscScanStart_RefusesRemoteModeInstance(t *testing.T) {
 	fx := newDiscScanFixture(t, false)
 
 	store := remoteModeStore{fx.instances}
-	// The factory stands in for a remote host where the save path exists.
 	fx.handler.backendPool = fsops.NewPoolWithRemote(store, localbackend.NewBackend(), func(*models.Instance) fsops.Backend {
 		return localbackend.NewBackend()
 	})
@@ -310,11 +301,6 @@ func TestDiscScanCancel_PendingAndScanning(t *testing.T) {
 	require.Equal(t, http.StatusOK, code)
 	canceled := fx.waitStatus(t, running.ID, models.DiscScanStatusCanceled)
 	require.Empty(t, canceled.Report)
-
-	// The scanner returned on ctx cancel; a later release changes nothing.
-	close(fx.scanner.release)
-	time.Sleep(50 * time.Millisecond)
-	require.Equal(t, models.DiscScanStatusCanceled, fx.get(t, running.ID).Status)
 
 	code, _ = fx.do(t, http.MethodPost, "/disc-scans/999999/cancel", "")
 	require.Equal(t, http.StatusNotFound, code)

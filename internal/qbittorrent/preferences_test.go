@@ -6,6 +6,10 @@ package qbittorrent
 import (
 	"context"
 	"encoding/json/v2"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,14 +19,12 @@ import (
 
 func TestGetAppPreferencesServesStaleCacheWhenRefreshFails(t *testing.T) {
 	c := &Client{
-		Client:     qbt.NewClient(qbt.Config{Host: "http://127.0.0.1:0"}),
+		api:        qbt.NewClient(qbt.Config{Host: "http://127.0.0.1:0"}),
 		instanceID: 1,
 	}
 	c.preferencesCache = &qbt.AppPreferences{AnnounceIP: "203.0.113.7"}
-	c.preferencesFetchedAt = time.Now().Add(-2 * appPreferencesCacheTTL) // force the cache stale
+	c.preferencesFetchedAt = time.Now().Add(-2 * appPreferencesCacheTTL)
 
-	// A canceled context makes the refresh fail immediately, standing in for a
-	// saturated qBittorrent WebUI that times out every request.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -32,9 +34,34 @@ func TestGetAppPreferencesServesStaleCacheWhenRefreshFails(t *testing.T) {
 	require.Equal(t, "203.0.113.7", prefs.AnnounceIP)
 }
 
+func TestGetLastAppPreferencesAsksOnlyWithoutACache(t *testing.T) {
+	var asked atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/app/preferences") {
+			asked.Add(1)
+			_, _ = w.Write([]byte(`{"listen_port":6881}`))
+			return
+		}
+		_, _ = w.Write([]byte("Ok."))
+	}))
+	defer server.Close()
+	c := &Client{api: qbt.NewClient(qbt.Config{Host: server.URL}), instanceID: 1}
+
+	prefs, err := c.GetLastAppPreferences(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, 6881, prefs.ListenPort)
+	require.EqualValues(t, 1, asked.Load())
+
+	c.preferencesFetchedAt = time.Now().Add(-2 * appPreferencesCacheTTL)
+	prefs, err = c.GetLastAppPreferences(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, 6881, prefs.ListenPort)
+	require.EqualValues(t, 1, asked.Load(), "an old cache answers with no request")
+}
+
 func TestGetAppPreferencesReturnsErrorWhenNoCacheAndRefreshFails(t *testing.T) {
 	c := &Client{
-		Client:     qbt.NewClient(qbt.Config{Host: "http://127.0.0.1:0"}),
+		api:        qbt.NewClient(qbt.Config{Host: "http://127.0.0.1:0"}),
 		instanceID: 1,
 	}
 

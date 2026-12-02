@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -17,23 +19,30 @@ import (
 )
 
 const (
-	offlineGracePeriod = 7 * 24 * time.Hour
-	ProductNamePremium = "premium-access"
+	offlineGracePeriod   = 7 * 24 * time.Hour
+	ProductNamePremium   = "premium-access"
+	ProductNameSupporter = "supporter"
 )
+
+var supporterProductIDs = []string{
+	"pdt_0NsEXpOuhHMsJwbdagrM9",
+	"pdt_0NsEXpSFgcjPNVB6CI98V",
+	"pdt_0NsEI8EDAVegKwxDz8SVP",
+	"pdt_0NsEI8I0tAjVO2lZ7cVv2",
+}
 
 var (
 	ErrDodoClientNotConfigured = errors.New("dodo client not configured")
 	ErrLicenseNotActive        = errors.New("license is not active")
 )
 
-// Service handles license operations
 type Service struct {
 	licenseRepo *database.LicenseRepo
 	dodoClient  *dodo.Client
 	configDir   string
+	setupAt     atomic.Pointer[time.Time]
 }
 
-// NewLicenseService creates a new license service
 func NewLicenseService(repo *database.LicenseRepo, dodoClient *dodo.Client, configDir string) *Service {
 	return &Service{
 		licenseRepo: repo,
@@ -42,9 +51,7 @@ func NewLicenseService(repo *database.LicenseRepo, dodoClient *dodo.Client, conf
 	}
 }
 
-// ActivateAndStoreLicense activates a license key and stores it if valid
 func (s *Service) ActivateAndStoreLicense(ctx context.Context, licenseKey string, username string) (*models.ProductLicense, error) {
-	// Check if license already exists in database
 	existingLicense, err := s.licenseRepo.GetLicenseByKey(ctx, licenseKey)
 	if err != nil && !errors.Is(err, models.ErrLicenseNotFound) {
 		return nil, fmt.Errorf("failed to check existing license: %w", err)
@@ -61,9 +68,7 @@ func (s *Service) ActivateAndStoreLicense(ctx context.Context, licenseKey string
 	return s.activateWithDodo(ctx, licenseKey, username, fingerprint, existingLicense)
 }
 
-// ValidateAndStoreLicense validates a license key and stores it if valid
 func (s *Service) ValidateAndStoreLicense(ctx context.Context, licenseKey string, username string) (*models.ProductLicense, error) {
-	// Check if license already exists
 	existingLicense, err := s.licenseRepo.GetLicenseByKey(ctx, licenseKey)
 	if err != nil {
 		return nil, err
@@ -81,9 +86,6 @@ func (s *Service) ValidateAndStoreLicense(ctx context.Context, licenseKey string
 	return existingLicense, nil
 }
 
-// activateWithDodo stores each key that activates as premium access, because the
-// Dodo response does not name the product. A Dodo product that issues a key thus
-// unlocks premium themes, so the supporter subscription must stay keyless.
 func (s *Service) activateWithDodo(ctx context.Context, licenseKey, username, fingerprint string, existingLicense *models.ProductLicense) (*models.ProductLicense, error) {
 	if s.dodoClient == nil {
 		return nil, ErrDodoClientNotConfigured
@@ -104,10 +106,15 @@ func (s *Service) activateWithDodo(ctx context.Context, licenseKey, username, fi
 		instanceID = activateResp.ID
 	}
 
+	productName := ProductNamePremium
+	if slices.Contains(supporterProductIDs, activateResp.Product.ProductID) {
+		productName = ProductNameSupporter
+	}
+
 	now := time.Now()
 
 	if existingLicense != nil {
-		existingLicense.ProductName = ProductNamePremium
+		existingLicense.ProductName = productName
 		existingLicense.Status = models.LicenseStatusActive
 		existingLicense.ActivatedAt = now
 		existingLicense.ExpiresAt = activateResp.ExpiresAt
@@ -131,7 +138,7 @@ func (s *Service) activateWithDodo(ctx context.Context, licenseKey, username, fi
 
 	license := &models.ProductLicense{
 		LicenseKey:     licenseKey,
-		ProductName:    ProductNamePremium,
+		ProductName:    productName,
 		Status:         models.LicenseStatusActive,
 		ActivatedAt:    now,
 		ExpiresAt:      activateResp.ExpiresAt,
@@ -235,12 +242,26 @@ func (s *Service) ensureDodoActivation(ctx context.Context, license *models.Prod
 	return nil
 }
 
-// HasPremiumAccess checks if the user has premium access
 func (s *Service) HasPremiumAccess(ctx context.Context) (bool, error) {
 	return s.licenseRepo.HasPremiumAccess(ctx)
 }
 
-// RefreshAllLicenses validates all stored licenses against the Dodo API
+func (s *Service) IsSupporter(ctx context.Context) (bool, error) {
+	return s.licenseRepo.IsSupporter(ctx)
+}
+
+func (s *Service) ServerSetupTime(ctx context.Context) (time.Time, error) {
+	if setupAt := s.setupAt.Load(); setupAt != nil {
+		return *setupAt, nil
+	}
+	setupAt, err := s.licenseRepo.ServerSetupTime(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	s.setupAt.Store(&setupAt)
+	return setupAt, nil
+}
+
 func (s *Service) RefreshAllLicenses(ctx context.Context) error {
 	licenses, err := s.licenseRepo.GetAllLicenses(ctx)
 	if err != nil {
@@ -261,14 +282,11 @@ func (s *Service) RefreshAllLicenses(ctx context.Context) error {
 	}
 
 	for _, license := range licenses {
-		// Only refresh active licenses. Invalid licenses require an explicit user
-		// action (re-activate) and should not be auto-activated in the background.
-		if license.Status != models.LicenseStatusActive {
+		if !revalidates(license) {
 			continue
 		}
 
-		// Skip recently validated licenses (within 1 hour)
-		if time.Since(license.LastValidated) < time.Hour {
+		if license.Status == models.LicenseStatusActive && time.Since(license.LastValidated) < time.Hour {
 			continue
 		}
 
@@ -338,7 +356,11 @@ func (s *Service) RefreshAllLicenses(ctx context.Context) error {
 	return refreshErr
 }
 
-// ValidateLicenses validates all stored licenses against the Dodo API
+func revalidates(license *models.ProductLicense) bool {
+	return license.Status == models.LicenseStatusActive || license.Status == models.LicenseStatusOffline ||
+		license.ProductName == ProductNameSupporter
+}
+
 func (s *Service) ValidateLicenses(ctx context.Context) (bool, error) {
 	licenses, err := s.licenseRepo.GetAllLicenses(ctx)
 	if err != nil {
@@ -354,6 +376,21 @@ func (s *Service) ValidateLicenses(ctx context.Context) (bool, error) {
 	allValid := true
 	var transientErr error
 	handleTransient := func(license *models.ProductLicense, err error) {
+		if license.Status == models.LicenseStatusActive && time.Since(license.LastValidated) > offlineGracePeriod {
+			log.Warn().
+				Err(err).
+				Str("licenseKey", maskLicenseKey(license.LicenseKey)).
+				Time("lastValidated", license.LastValidated).
+				Msg("License server unreachable beyond the offline grace period, marking license offline")
+			if updateErr := s.licenseRepo.UpdateLicenseStatus(ctx, license.ID, models.LicenseStatusOffline); updateErr != nil {
+				log.Error().
+					Err(updateErr).
+					Int("licenseId", license.ID).
+					Msg("Failed to update license status to offline")
+			}
+			allValid = false
+			return
+		}
 		log.Warn().
 			Err(err).
 			Str("licenseKey", maskLicenseKey(license.LicenseKey)).
@@ -367,10 +404,7 @@ func (s *Service) ValidateLicenses(ctx context.Context) (bool, error) {
 	}
 
 	for _, license := range licenses {
-		// Only validate active licenses in the background. Invalid licenses
-		// require an explicit user action (re-activate) and should not be
-		// auto-activated in the checker.
-		if license.Status != models.LicenseStatusActive {
+		if !revalidates(license) {
 			allValid = false
 			continue
 		}
@@ -448,10 +482,8 @@ func (s *Service) ValidateLicenses(ctx context.Context) (bool, error) {
 		}
 	}
 
-	// Invalid state has priority over transient backend failures: report
-	// deterministic invalid result and suppress soft-fail errors.
 	if !allValid && transientErr != nil {
-		return allValid, nil
+		return allValid, nil //nolint:nilerr // an invalid license has priority over a transient error
 	}
 
 	return allValid, transientErr
@@ -494,7 +526,6 @@ func (s *Service) DeleteLicense(ctx context.Context, licenseKey string) error {
 	return s.licenseRepo.DeleteLicense(deleteCtx, licenseKey)
 }
 
-// Helper function to mask license keys in logs
 func maskLicenseKey(key string) string {
 	if len(key) <= 8 {
 		return "***"

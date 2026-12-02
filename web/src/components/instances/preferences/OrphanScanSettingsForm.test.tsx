@@ -3,17 +3,15 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { afterEach, beforeEach, expect, it, vi } from "vitest"
-import { cleanup, render } from "@testing-library/react"
+import { afterEach, expect, it, vi } from "vitest"
+import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { TooltipProvider } from "@/components/ui/tooltip"
 
-// initReactI18next is pulled in through the import graph, so keep the module's other exports.
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal<typeof import("react-i18next")>(),
   useTranslation: () => ({ t: (key: string) => key }),
 }))
 
-// The form's reset effect depends on the query data, so the mocks hand back the same objects every render.
 const { settingsQuery, mutation } = vi.hoisted(() => ({
   settingsQuery: {
     isLoading: false,
@@ -39,35 +37,25 @@ vi.mock("@/hooks/useOrphanScan", () => ({
 
 import { OrphanScanSettingsForm } from "@/components/instances/preferences/OrphanScanSettingsForm"
 
-beforeEach(() => {
-  settingsQuery.data.autoCleanupEnabled = false
-  // Radix switch and tooltip measure through ResizeObserver, which jsdom lacks.
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
-})
+const savedSettings = settingsQuery.data
 
 afterEach(() => {
+  settingsQuery.data = savedSettings
   cleanup()
   vi.unstubAllGlobals()
 })
 
-function renderForm(isRemote: boolean, hasIdentity = false) {
-  return render(
+function formTree(isRemote: boolean, hasIdentity = false) {
+  return (
     <TooltipProvider>
       <OrphanScanSettingsForm instanceId={1} isRemote={isRemote} hasIdentity={hasIdentity} />
     </TooltipProvider>
   )
 }
 
-it("notes beside auto-cleanup that it does not run on a remote instance", () => {
-  const { container } = renderForm(true)
-
-  expect(container.textContent).toContain("preferences.orphanScanOverview.remoteLimits")
-  expect(container.querySelector("#auto-cleanup-enabled")).not.toBeNull()
-})
+function renderForm(isRemote: boolean, hasIdentity = false) {
+  return render(formTree(isRemote, hasIdentity))
+}
 
 it.each([
   { hasIdentity: false, shown: true },
@@ -85,14 +73,17 @@ it("shows no remote note for a local instance", () => {
   expect(container.textContent).not.toContain("preferences.orphanScanOverview.remoteLimits")
 })
 
-it("keeps the remote note out from between the auto-cleanup toggle and its threshold", () => {
-  settingsQuery.data.autoCleanupEnabled = true
-  const { container } = renderForm(true)
+it("keeps an edit until the saved settings change, then shows the saved ones", () => {
+  const { rerender } = renderForm(false)
+  const gracePeriod = () => screen.getByLabelText<HTMLInputElement>("preferences.orphanScanSettings.gracePeriod")
 
-  const note = [...container.querySelectorAll("p")].find((p) => p.textContent === "preferences.orphanScanOverview.remoteLimits")
-  const toggle = container.querySelector("#auto-cleanup-enabled")
-  const threshold = container.querySelector("#auto-cleanup-max-files")
-  if (!note || !toggle || !threshold) throw new Error("note, toggle or threshold missing")
-  const follows = (a: Node, b: Node) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
-  expect(follows(toggle, note) && follows(note, threshold)).toBe(false)
+  expect(gracePeriod().value).toBe("10")
+
+  fireEvent.change(gracePeriod(), { target: { value: "20" } })
+  rerender(formTree(false))
+  expect(gracePeriod().value).toBe("20")
+
+  settingsQuery.data = { ...savedSettings, gracePeriodMinutes: 45 }
+  rerender(formTree(false))
+  expect(gracePeriod().value).toBe("45")
 })

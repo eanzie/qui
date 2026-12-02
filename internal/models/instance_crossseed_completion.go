@@ -8,75 +8,73 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/autobrr/qui/internal/dbinterface"
 )
 
-// MaxCompletionDelaySeconds caps the per-instance completion delay (10 minutes).
 const MaxCompletionDelaySeconds = 600
 
-// InstanceCrossSeedCompletionSettings stores per-instance cross-seed completion configuration.
 type InstanceCrossSeedCompletionSettings struct {
-	InstanceID         int       `json:"instanceId"`
-	Enabled            bool      `json:"enabled"`
-	Categories         []string  `json:"categories"`
-	Tags               []string  `json:"tags"`
-	ExcludeCategories  []string  `json:"excludeCategories"`
-	ExcludeTags        []string  `json:"excludeTags"`
-	IndexerIDs         []int     `json:"indexerIds"`
+	InstanceID        int      `json:"instanceId"`
+	Enabled           bool     `json:"enabled"`
+	Categories        []string `json:"categories"`
+	Tags              []string `json:"tags"`
+	ExcludeCategories []string `json:"excludeCategories"`
+	ExcludeTags       []string `json:"excludeTags"`
+	SitePick
 	BypassTorznabCache bool      `json:"bypassTorznabCache"`
 	DelaySeconds       int       `json:"delaySeconds"`
 	UpdatedAt          time.Time `json:"updatedAt"`
 }
 
-// InstanceCrossSeedCompletionStore manages persistence for InstanceCrossSeedCompletionSettings.
 type InstanceCrossSeedCompletionStore struct {
 	db dbinterface.Querier
+
+	mu    sync.Mutex
+	cache map[int]InstanceCrossSeedCompletionSettings
 }
 
-// NewInstanceCrossSeedCompletionStore creates a new store.
 func NewInstanceCrossSeedCompletionStore(db dbinterface.Querier) *InstanceCrossSeedCompletionStore {
 	if db == nil {
 		panic("db cannot be nil")
 	}
-	return &InstanceCrossSeedCompletionStore{db: db}
+	return &InstanceCrossSeedCompletionStore{db: db, cache: make(map[int]InstanceCrossSeedCompletionSettings)}
 }
 
-// GetCategories returns the categories filter.
-func (s *InstanceCrossSeedCompletionSettings) GetCategories() []string { return s.Categories }
-
-// GetTags returns the tags filter.
-func (s *InstanceCrossSeedCompletionSettings) GetTags() []string { return s.Tags }
-
-// GetExcludeCategories returns the excluded categories filter.
-func (s *InstanceCrossSeedCompletionSettings) GetExcludeCategories() []string {
-	return s.ExcludeCategories
-}
-
-// GetExcludeTags returns the excluded tags filter.
-func (s *InstanceCrossSeedCompletionSettings) GetExcludeTags() []string { return s.ExcludeTags }
-
-// DefaultInstanceCrossSeedCompletionSettings returns default values for a new instance.
-// Completion is disabled by default for safety.
 func DefaultInstanceCrossSeedCompletionSettings(instanceID int) *InstanceCrossSeedCompletionSettings {
 	return &InstanceCrossSeedCompletionSettings{
-		InstanceID:         instanceID,
-		Enabled:            false,
-		Categories:         []string{},
-		Tags:               []string{},
-		ExcludeCategories:  []string{},
-		ExcludeTags:        []string{},
-		IndexerIDs:         []int{},
+		InstanceID:        instanceID,
+		Enabled:           false,
+		Categories:        []string{},
+		Tags:              []string{},
+		ExcludeCategories: []string{},
+		ExcludeTags:       []string{},
+		IndexerIDs:        []int{}, GazelleSites: []string{},
 		BypassTorznabCache: false,
 		DelaySeconds:       0,
 	}
 }
 
-// Get returns settings for an instance, falling back to defaults if missing.
 func (s *InstanceCrossSeedCompletionStore) Get(ctx context.Context, instanceID int) (*InstanceCrossSeedCompletionSettings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if cached, ok := s.cache[instanceID]; ok {
+		return &cached, nil
+	}
+	settings, err := s.get(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	s.cache[instanceID] = *settings
+	return settings, nil
+}
+
+func (s *InstanceCrossSeedCompletionStore) get(ctx context.Context, instanceID int) (*InstanceCrossSeedCompletionSettings, error) {
 	const query = `SELECT instance_id, enabled, categories_json, tags_json,
-		exclude_categories_json, exclude_tags_json, indexer_ids_json, bypass_torznab_cache, completion_delay_seconds, updated_at
+		exclude_categories_json, exclude_tags_json, indexer_ids_json, gazelle_sites_json, bypass_torznab_cache, completion_delay_seconds, updated_at
 		FROM instance_crossseed_completion_settings WHERE instance_id = ?`
 
 	row := s.db.QueryRowContext(ctx, query, instanceID)
@@ -90,10 +88,9 @@ func (s *InstanceCrossSeedCompletionStore) Get(ctx context.Context, instanceID i
 	return settings, nil
 }
 
-// List returns settings for all instances that have overrides. Instances without overrides are omitted.
 func (s *InstanceCrossSeedCompletionStore) List(ctx context.Context) ([]*InstanceCrossSeedCompletionSettings, error) {
 	const query = `SELECT instance_id, enabled, categories_json, tags_json,
-		exclude_categories_json, exclude_tags_json, indexer_ids_json, bypass_torznab_cache, completion_delay_seconds, updated_at
+		exclude_categories_json, exclude_tags_json, indexer_ids_json, gazelle_sites_json, bypass_torznab_cache, completion_delay_seconds, updated_at
 		FROM instance_crossseed_completion_settings`
 
 	rows, err := s.db.QueryContext(ctx, query)
@@ -118,7 +115,6 @@ func (s *InstanceCrossSeedCompletionStore) List(ctx context.Context) ([]*Instanc
 	return result, nil
 }
 
-// Upsert saves settings for an instance, creating or updating as needed.
 func (s *InstanceCrossSeedCompletionStore) Upsert(ctx context.Context, settings *InstanceCrossSeedCompletionSettings) (*InstanceCrossSeedCompletionSettings, error) {
 	if settings == nil {
 		return nil, errors.New("settings cannot be nil")
@@ -145,10 +141,14 @@ func (s *InstanceCrossSeedCompletionStore) Upsert(ctx context.Context, settings 
 	if err != nil {
 		return nil, err
 	}
+	gazelleJSON, err := EncodeStringSliceJSON(coerced.GazelleSites)
+	if err != nil {
+		return nil, err
+	}
 
 	const stmt = `INSERT INTO instance_crossseed_completion_settings (
-		instance_id, enabled, categories_json, tags_json, exclude_categories_json, exclude_tags_json, indexer_ids_json, bypass_torznab_cache, completion_delay_seconds)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		instance_id, enabled, categories_json, tags_json, exclude_categories_json, exclude_tags_json, indexer_ids_json, gazelle_sites_json, bypass_torznab_cache, completion_delay_seconds)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(instance_id) DO UPDATE SET
 		enabled = excluded.enabled,
 		categories_json = excluded.categories_json,
@@ -156,6 +156,7 @@ func (s *InstanceCrossSeedCompletionStore) Upsert(ctx context.Context, settings 
 		exclude_categories_json = excluded.exclude_categories_json,
 		exclude_tags_json = excluded.exclude_tags_json,
 		indexer_ids_json = excluded.indexer_ids_json,
+		gazelle_sites_json = excluded.gazelle_sites_json,
 		bypass_torznab_cache = excluded.bypass_torznab_cache,
 		completion_delay_seconds = excluded.completion_delay_seconds`
 
@@ -167,12 +168,17 @@ func (s *InstanceCrossSeedCompletionStore) Upsert(ctx context.Context, settings 
 		excludeCatJSON,
 		excludeTagJSON,
 		indexerJSON,
+		gazelleJSON,
 		BoolToSQLite(coerced.BypassTorznabCache),
 		coerced.DelaySeconds,
 	)
 	if err != nil {
 		return nil, err
 	}
+
+	s.mu.Lock()
+	delete(s.cache, coerced.InstanceID)
+	s.mu.Unlock()
 
 	return s.Get(ctx, coerced.InstanceID)
 }
@@ -183,7 +189,7 @@ func sanitizeInstanceCrossSeedCompletionSettings(s *InstanceCrossSeedCompletionS
 	clone.Tags = SanitizeStringSlice(clone.Tags)
 	clone.ExcludeCategories = SanitizeStringSlice(clone.ExcludeCategories)
 	clone.ExcludeTags = SanitizeStringSlice(clone.ExcludeTags)
-	clone.IndexerIDs = sanitizePositiveInts(clone.IndexerIDs)
+	clone.SitePick = clone.Clean()
 	if clone.DelaySeconds < 0 {
 		clone.DelaySeconds = 0
 	}
@@ -223,6 +229,7 @@ func scanInstanceCrossSeedCompletionSettings(scanner interface {
 		excludeCatJSON     sql.NullString
 		excludeTagJSON     sql.NullString
 		indexerJSON        sql.NullString
+		gazelleJSON        sql.NullString
 		bypassTorznabCache int
 		delaySeconds       int
 		updatedAt          sql.NullTime
@@ -236,6 +243,7 @@ func scanInstanceCrossSeedCompletionSettings(scanner interface {
 		&excludeCatJSON,
 		&excludeTagJSON,
 		&indexerJSON,
+		&gazelleJSON,
 		&bypassTorznabCache,
 		&delaySeconds,
 		&updatedAt,
@@ -263,15 +271,19 @@ func scanInstanceCrossSeedCompletionSettings(scanner interface {
 	if err != nil {
 		return nil, fmt.Errorf("decode indexer ids: %w", err)
 	}
+	gazelleSites, err := DecodeStringSliceJSON(gazelleJSON)
+	if err != nil {
+		return nil, fmt.Errorf("decode gazelle sites: %w", err)
+	}
 
 	settings := &InstanceCrossSeedCompletionSettings{
-		InstanceID:         instanceID,
-		Enabled:            enabledInt == 1,
-		Categories:         categories,
-		Tags:               tags,
-		ExcludeCategories:  excludeCategories,
-		ExcludeTags:        excludeTags,
-		IndexerIDs:         indexerIDs,
+		InstanceID:        instanceID,
+		Enabled:           enabledInt == 1,
+		Categories:        categories,
+		Tags:              tags,
+		ExcludeCategories: excludeCategories,
+		ExcludeTags:       excludeTags,
+		IndexerIDs:        indexerIDs, GazelleSites: cleanGazelleSites(gazelleSites),
 		BypassTorznabCache: bypassTorznabCache == 1,
 		DelaySeconds:       max(0, min(MaxCompletionDelaySeconds, delaySeconds)),
 	}

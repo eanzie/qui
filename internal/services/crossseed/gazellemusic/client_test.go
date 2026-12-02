@@ -1,73 +1,61 @@
 package gazellemusic
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 	"unicode/utf8"
+
+	"github.com/autobrr/qui/internal/testutil"
+	"github.com/autobrr/qui/pkg/infohash"
 )
 
-func TestNewClient_SharesLimiterPerHost(t *testing.T) {
-	c1, err := NewClient("redacted.sh", "", "key1")
-	if err != nil {
-		t.Fatalf("NewClient 1: %v", err)
-	}
-	c2, err := NewClient("redacted.sh", "", "key2")
-	if err != nil {
-		t.Fatalf("NewClient 2: %v", err)
-	}
+func fakeSiteClient(t *testing.T, host, baseURL string) *Client {
+	t.Helper()
+	return NewClient(testSite(t, host), "key", NewUnpacedRequestSlots(), Route{BaseURL: baseURL, Transport: sharedTransport})
+}
 
-	if c1.limiter != c2.limiter {
-		t.Fatalf("expected limiter to be shared for same host")
+func testSite(t *testing.T, host string) Site {
+	t.Helper()
+	site, ok := SiteByHost(host)
+	if !ok {
+		t.Fatalf("no site %q", host)
+	}
+	return site
+}
+
+func TestSiteRouteGoesToTheTrackerSite(t *testing.T) {
+	route := SiteRoute(testSite(t, "redacted.sh"))
+
+	if route.BaseURL != "https://redacted.sh" {
+		t.Fatalf("expected the tracker site, got %q", route.BaseURL)
+	}
+	if route.Transport != sharedTransport {
+		t.Fatalf("expected the shared transport, got %T", route.Transport)
 	}
 }
 
-func TestNewClient_DifferentHostsHaveDifferentLimiters(t *testing.T) {
-	red, err := NewClient("redacted.sh", "", "key1")
-	if err != nil {
-		t.Fatalf("NewClient red: %v", err)
-	}
-	ops, err := NewClient("orpheus.network", "", "key2")
-	if err != nil {
-		t.Fatalf("NewClient ops: %v", err)
-	}
-
-	if red.limiter == ops.limiter {
-		t.Fatalf("expected different limiter instances across hosts")
-	}
-}
-
-func TestNewClient_DefaultsToTrackerSite(t *testing.T) {
-	c, err := NewClient("redacted.sh", "", "key")
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-
-	if c.baseURL != "https://redacted.sh" {
-		t.Fatalf("expected the tracker site as the default, got %q", c.baseURL)
-	}
-}
-
-// TestClientTalksToATestServer is the positive half of the dial guard: a client
-// pointed at a loopback server must still work, over the guarded transport.
 func TestClientTalksToATestServer(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"status":"success","response":{"group":{"id":3,"name":"Album"},"torrent":{"id":7,"size":123}}}`))
 	}))
 	defer server.Close()
 
-	client, err := NewClient("orpheus.network", server.URL, "key")
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
+	client := fakeSiteClient(t, "orpheus.network", server.URL)
 	if client.SourceFlag() != "OPS" {
 		t.Fatalf("expected the tracker identity to drive the source flag, got %q", client.SourceFlag())
 	}
 
-	result, err := client.SearchByHash(context.Background(), "abc")
+	result, err := client.SearchByHash(context.Background(), testHash(t))
 	if err != nil {
 		t.Fatalf("SearchByHash: %v", err)
 	}
@@ -76,12 +64,123 @@ func TestClientTalksToATestServer(t *testing.T) {
 	}
 }
 
-// TestDialGuardPanicsOnLiveTracker is the negative half. Calling the shared
-// transport's dialer directly keeps the panic on this goroutine, so it can be
-// recovered. Through an http.Client it lands on the transport's own dial
-// goroutine and takes the whole run down, which is the point: callers log a
-// failed lookup and carry on, so a returned error would keep the test green
-// while the request went out.
+func fakeSiteRoute(answered *[]time.Duration, start time.Time) Route {
+	return Route{BaseURL: "http://gazelle.example.invalid", Transport: testutil.ServeInProcess(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*answered = append(*answered, time.Since(start))
+		if r.URL.Query().Get("action") == "download" {
+			_, _ = w.Write([]byte("d4:infod4:name1:aee"))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"success","response":{}}`))
+	}))}
+}
+
+func TestEveryRequestWaitsForTheSitePace(t *testing.T) {
+	const orpheusGap = 4615384616 * time.Nanosecond
+	tests := []struct {
+		host string
+		want []time.Duration
+	}{
+		{host: "orpheus.network", want: []time.Duration{0, orpheusGap, 2 * orpheusGap, 3 * orpheusGap}},
+		{host: "redacted.sh", want: []time.Duration{0, time.Second, 2 * time.Second, 3 * time.Second}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.host, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var answered []time.Duration
+				client := NewClient(testSite(t, tt.host), "key", NewRequestSlots(), fakeSiteRoute(&answered, time.Now()))
+
+				if _, err := client.SearchByHash(t.Context(), testHash(t)); err != nil {
+					t.Fatalf("SearchByHash: %v", err)
+				}
+				if _, err := client.SearchByFilename(t.Context(), "track"); err != nil {
+					t.Fatalf("SearchByFilename: %v", err)
+				}
+				if _, err := client.DownloadTorrent(t.Context(), 1, 0); err != nil {
+					t.Fatalf("DownloadTorrent: %v", err)
+				}
+				if err := client.CheckKey(t.Context()); err != nil {
+					t.Fatalf("CheckKey: %v", err)
+				}
+
+				if !slices.Equal(answered, tt.want) {
+					t.Fatalf("the site answered at %v, want %v", answered, tt.want)
+				}
+			})
+		})
+	}
+}
+
+func TestRequestQueuePastDeadlineIsDeadlineExceeded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var answered []time.Duration
+		client := NewClient(testSite(t, "orpheus.network"), "key", NewRequestSlots(), fakeSiteRoute(&answered, time.Now()))
+		if err := client.CheckKey(t.Context()); err != nil {
+			t.Fatalf("CheckKey: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		_, err := client.SearchByHash(ctx, testHash(t))
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if errors.Is(err, ErrNoAnswer) {
+			t.Fatalf("a request that never got its turn is not a site that did not answer: %v", err)
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("the request must fail before the deadline, not wait for it")
+		}
+		if len(answered) != 1 {
+			t.Fatalf("the site got %d requests, want only the first", len(answered))
+		}
+	})
+}
+
+func stalledBodyRoute(t *testing.T, status string) Route {
+	t.Helper()
+	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		server, client := net.Pipe()
+		go func() {
+			defer server.Close()
+			if _, err := http.ReadRequest(bufio.NewReader(server)); err != nil {
+				return
+			}
+			_, _ = io.WriteString(server, "HTTP/1.1 "+status+"\r\nContent-Length: 100\r\n\r\n{\"status\":")
+			_, _ = io.Copy(io.Discard, server)
+		}()
+		return client, nil
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	return Route{BaseURL: "http://gazelle.example.invalid", Transport: transport}
+}
+
+func TestStalledBodyIsNoAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := NewClient(testSite(t, "orpheus.network"), "key", NewUnpacedRequestSlots(), stalledBodyRoute(t, "200 OK"))
+
+		_, err := client.SearchByHash(t.Context(), testHash(t))
+
+		if !errors.Is(err, ErrNoAnswer) {
+			t.Fatalf("a site that stalls after its headers did not answer, got %v", err)
+		}
+	})
+}
+
+func TestStalledServerErrorKeepsItsStatus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := NewClient(testSite(t, "orpheus.network"), "key", NewUnpacedRequestSlots(), stalledBodyRoute(t, "502 Bad Gateway"))
+
+		_, err := client.SearchByHash(t.Context(), testHash(t))
+
+		serverErr, ok := errors.AsType[*ServerError](err)
+		if !ok || serverErr.Status != http.StatusBadGateway {
+			t.Fatalf("a site that sent 502 and then stalled returned a server error, got %v", err)
+		}
+	})
+}
+
 func TestDialGuardPanicsOnLiveTracker(t *testing.T) {
 	defer func() {
 		if recover() == nil {
@@ -89,13 +188,9 @@ func TestDialGuardPanicsOnLiveTracker(t *testing.T) {
 		}
 	}()
 
-	// 192.0.2.1 is TEST-NET-1 (RFC 5737), reserved for documentation. The guard
-	// fires before connect, so nothing leaves the machine either way.
 	_, _ = sharedTransport.DialContext(t.Context(), "tcp", "192.0.2.1:9")
 }
 
-// The ban and wrong-key rows copy real tracker replies (wrong keys captured
-// 2026-09-22, the ban from #2807). Do not edit them to fit the code.
 func TestClientClassifiesAccessDenied(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -135,8 +230,8 @@ func TestClientClassifiesAccessDenied(t *testing.T) {
 		{
 			name:     "other api failure",
 			status:   http.StatusOK,
-			body:     `{"status":"failure","error":"rate limit exceeded"}`,
-			wantText: "rate limit exceeded",
+			body:     `{"status":"failure","error":"Unknown action"}`,
+			wantText: "Unknown action",
 		},
 		{
 			name:     "other api failure that says banned",
@@ -153,12 +248,9 @@ func TestClientClassifiesAccessDenied(t *testing.T) {
 			}))
 			defer server.Close()
 
-			c, err := NewClient("redacted.sh", server.URL, "key")
-			if err != nil {
-				t.Fatalf("NewClient: %v", err)
-			}
+			c := fakeSiteClient(t, "redacted.sh", server.URL)
 			_, searchErr := c.SearchByFilename(t.Context(), "track")
-			_, downloadErr := c.DownloadTorrent(t.Context(), 1)
+			_, downloadErr := c.DownloadTorrent(t.Context(), 1, 0)
 			for _, err := range []error{searchErr, downloadErr} {
 				if err == nil {
 					t.Fatal("expected an error")
@@ -177,8 +269,6 @@ func TestClientClassifiesAccessDenied(t *testing.T) {
 	}
 }
 
-// A denial whose text reads like Gazelle's not-found reply must still stop the
-// lookup, not count as a hash miss.
 func TestSearchByHashKeepsAccessDenied(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -186,11 +276,17 @@ func TestSearchByHashKeepsAccessDenied(t *testing.T) {
 	}))
 	defer server.Close()
 
-	c, err := NewClient("redacted.sh", server.URL, "key")
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	if _, err := c.SearchByHash(t.Context(), "abc"); !errors.Is(err, ErrAccessDenied) {
+	c := fakeSiteClient(t, "redacted.sh", server.URL)
+	if _, err := c.SearchByHash(t.Context(), testHash(t)); !errors.Is(err, ErrAccessDenied) {
 		t.Fatalf("SearchByHash error = %v, want ErrAccessDenied", err)
 	}
+}
+
+func testHash(t *testing.T) infohash.Hash {
+	t.Helper()
+	hash, err := infohash.Parse("2d95e58ed6b0430e79a00d41c506fe3715b43874")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hash
 }

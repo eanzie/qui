@@ -8,33 +8,33 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
+	"syscall"
+
+	"github.com/rs/zerolog/log"
 
 	"github.com/autobrr/qui/internal/fsops"
+	"github.com/autobrr/qui/internal/models"
 )
 
-// ErrInUse indicates a deletion target contains files currently in use by torrents.
 var ErrInUse = errors.New("contains in-use torrent file")
+
+var errInUseThroughAlias = fmt.Errorf("%w through another path", ErrInUse)
 
 type deleteDisposition int
 
 const (
 	deleteDispositionDeleted deleteDisposition = iota
 	deleteDispositionSkippedInUse
+	deleteDispositionSkippedInUseThroughAlias
+	deleteDispositionSkippedFolderInUseThroughAlias
 	deleteDispositionSkippedMissing
 	deleteDispositionSkippedIgnored
 	deleteDispositionSkippedNotEmpty
 	deleteDispositionSkippedNotDirectory
+	deleteDispositionSkippedDirInUseThroughAlias
 )
 
-// withinScanRoot checks that target is an absolute path strictly below scanRoot.
-// Comparison is case-folded, because the scan root and the target can carry
-// different casing of the same directory on a case-insensitive filesystem.
-//
-// The fold cannot let a delete escape the scan: target is always a path that a
-// walk of one of the run's scan roots produced, so a match that needs the fold
-// means the file sits under a different spelling of a root that was walked, not
-// under a directory nobody scanned. Only the fence is spelled differently; the
-// path handed to the backend's Remove is target itself.
 func withinScanRoot(d fsops.PathDialect, scanRoot, target string) error {
 	if !d.IsAbs(target) {
 		return fmt.Errorf("refusing non-absolute path: %s", target)
@@ -46,27 +46,22 @@ func withinScanRoot(d fsops.PathDialect, scanRoot, target string) error {
 	if normTarget == normRoot {
 		return fmt.Errorf("refusing to delete scan root: %s", scanRoot)
 	}
-	if !isPathUnderNormalized(d, normTarget, normRoot) {
+	if isAbsoluteFilesystemRoot(d, normRoot) || !isPathUnderNormalized(d, normTarget, normRoot) {
 		return fmt.Errorf("path escapes scan root: %s", target)
 	}
 	return nil
 }
 
-// safeDeleteFile removes a single file with safety checks.
-// Re-checks TorrentFileMap before deletion to handle torrents added since scan.
-// Never removes directories.
-func safeDeleteFile(ctx context.Context, scanRoot, target string, tfm *TorrentFileMap, backend fsops.Backend) (deleteDisposition, error) {
+func safeDeleteFile(ctx context.Context, scanRoot, target string, protected *protectedPaths, backend fsops.Backend) (deleteDisposition, error) {
 	d := backend.Paths()
 	if err := withinScanRoot(d, scanRoot, target); err != nil {
 		return 0, err
 	}
 
-	// Re-check: torrent may have been added since scan (skip)
-	if tfm.Has(fsops.NormalizePath(d, target)) {
+	if protected.torrentFile(target) {
 		return deleteDispositionSkippedInUse, nil
 	}
 
-	// Verify it's actually a file (not a directory)
 	info, err := backend.Lstat(ctx, target)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -76,6 +71,16 @@ func safeDeleteFile(ctx context.Context, scanRoot, target string, tfm *TorrentFi
 	}
 	if info.IsDir {
 		return 0, fmt.Errorf("refusing to delete directory as file: %s", target)
+	}
+	if !info.Mode.IsRegular() {
+		return 0, fmt.Errorf("refusing to delete non-regular file: %s", target)
+	}
+	held, err := protected.inUse.holds(ctx, backend, info)
+	if err != nil {
+		return 0, err
+	}
+	if held {
+		return deleteDispositionSkippedInUseThroughAlias, nil
 	}
 
 	if err := backend.Remove(ctx, target, fsops.RemoveOptions{}); err != nil {
@@ -87,10 +92,9 @@ func safeDeleteFile(ctx context.Context, scanRoot, target string, tfm *TorrentFi
 	return deleteDispositionDeleted, nil
 }
 
-// checkDirContainsInUseFile walks a directory and returns ErrInUse if any file is in the TorrentFileMap.
-func checkDirContainsInUseFile(ctx context.Context, target string, tfm *TorrentFileMap, backend fsops.Backend) error {
+func checkDirContainsInUseFile(ctx context.Context, target string, protected *protectedPaths, backend fsops.Backend) error {
 	walkCtx, cancelWalk := context.WithCancel(ctx)
-	ch, err := backend.WalkDir(walkCtx, target, fsops.WalkOptions{EmitStatErrors: true})
+	ch, err := backend.WalkDir(walkCtx, target, fsops.WalkOptions{EmitStatErrors: true, WantFileID: protected.inUse != nil})
 	if err != nil {
 		cancelWalk()
 		if errors.Is(err, fs.ErrNotExist) {
@@ -100,10 +104,9 @@ func checkDirContainsInUseFile(ctx context.Context, target string, tfm *TorrentF
 	}
 	defer func() {
 		cancelWalk()
-		for range ch { //nolint:revive // drain channel to release the walk goroutine
+		for range ch {
 		}
 	}()
-	d := backend.Paths()
 	for entry := range ch {
 		if entry.Err != nil {
 			if errors.Is(entry.Err, fs.ErrNotExist) {
@@ -112,11 +115,7 @@ func checkDirContainsInUseFile(ctx context.Context, target string, tfm *TorrentF
 			return fmt.Errorf("walk entry: %w", entry.Err)
 		}
 		if entry.StatErr != nil {
-			// The path was enumerated but its metadata is unreadable, so it
-			// cannot be verified against the file map. Fail closed: an in-use
-			// match still counts, a vanished entry is fine, anything else
-			// aborts the deletion rather than risk removing torrent-owned data.
-			if err := checkFileInUse(d, entry.Path, tfm); err != nil {
+			if err := checkFileInUse(entry.Path, protected); err != nil {
 				return err
 			}
 			if errors.Is(entry.StatErr, fs.ErrNotExist) {
@@ -127,30 +126,257 @@ func checkDirContainsInUseFile(ctx context.Context, target string, tfm *TorrentF
 		if entry.IsDir {
 			continue
 		}
-		if err := checkFileInUse(d, entry.Path, tfm); err != nil {
+		if err := checkEntryInUse(ctx, &entry, protected, backend); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkFileInUse(d fsops.PathDialect, path string, tfm *TorrentFileMap) error {
-	if tfm.Has(fsops.NormalizePath(d, path)) {
+func checkEntryInUse(ctx context.Context, entry *fsops.WalkEntry, protected *protectedPaths, backend fsops.Backend) error {
+	if err := checkFileInUse(entry.Path, protected); err != nil {
+		return err
+	}
+	info := &entry.LstatInfo
+	if entry.IsSymlink && protected.inUse != nil {
+		var err error
+		if info, err = followSymlink(ctx, entry.Path, backend); err != nil || info == nil {
+			return err
+		}
+	}
+	held, err := protected.inUse.holds(ctx, backend, info)
+	if err != nil {
+		return fmt.Errorf("cannot read the identity of the files in this folder: %w", err)
+	}
+	if held {
+		return fmt.Errorf("%w: %s", errInUseThroughAlias, entry.Path)
+	}
+	return nil
+}
+
+func followSymlink(ctx context.Context, p string, backend fsops.Backend) (*fsops.LstatInfo, error) {
+	info, err := backend.Stat(ctx, p)
+	if err != nil {
+		if pathGone(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("follow symlink %s: %w", p, err)
+	}
+	return info, nil
+}
+
+func checkFileInUse(path string, protected *protectedPaths) error {
+	if protected.torrentFile(path) {
 		return fmt.Errorf("%w: %s", ErrInUse, path)
 	}
 	return nil
 }
 
-// safeDeleteTarget removes a file OR directory with safety checks.
-// For directories, it deletes recursively, but first verifies that no file within
-// the directory is currently referenced by TorrentFileMap or protected by ignorePaths.
-// Symlinks are never followed.
-func safeDeleteTarget(ctx context.Context, scanRoot, target string, tfm *TorrentFileMap, ignorePaths []string, backend fsops.Backend) (deleteDisposition, error) {
+type inUseIDs struct {
+	instance    *models.Instance
+	keys        map[fsops.FileKey]struct{}
+	linkedInUse map[fsops.FileKey][]string
+	fileDirs    map[string]struct{}
+}
+
+func collectInUseIDs(ctx context.Context, backend fsops.Backend, instance *models.Instance, paths []string, failDenied bool) (*inUseIDs, error) {
+	seen := make(map[string]struct{}, len(paths))
+	unique := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			unique = append(unique, p)
+		}
+	}
+	ids := &inUseIDs{
+		instance:    instance,
+		keys:        make(map[fsops.FileKey]struct{}, len(unique)),
+		linkedInUse: make(map[fsops.FileKey][]string),
+		fileDirs:    make(map[string]struct{}),
+	}
+	infos, errs := fsops.StatAll(ctx, backend, unique)
+	var denied, unresolvable skippedPaths
+	for i := range unique {
+		if err := errs[i]; err != nil {
+			if isUnresolvableLinkError(err) {
+				unresolvable.add(unique[i])
+				continue
+			}
+			if pathGone(err) {
+				continue
+			}
+			if !failDenied && errors.Is(err, fs.ErrPermission) && !errors.Is(err, fsops.ErrConnectionLost) {
+				denied.add(unique[i])
+				continue
+			}
+			return nil, err
+		}
+		info := infos[i]
+		if !info.Mode.IsRegular() && !info.IsDir {
+			continue
+		}
+		if info.Mode.IsRegular() {
+			ids.fileDirs[backend.Paths().Dir(unique[i])] = struct{}{}
+		}
+		key, err := fileKey(info, instance)
+		if err != nil {
+			return nil, err
+		}
+		ids.keys[key] = struct{}{}
+		if info.Mode.IsRegular() && info.Nlinks > 1 {
+			ids.linkedInUse[key] = append(ids.linkedInUse[key], unique[i])
+		}
+	}
+	ids.addPathsReadBeforeALink(unique, infos, errs)
+	unresolvable.warn("orphanscan: skipping torrent paths whose links cannot be resolved")
+	denied.warn("orphanscan: skipping torrent paths qui may not look up")
+	return ids, nil
+}
+
+func (ids *inUseIDs) addPathsReadBeforeALink(paths []string, infos []*fsops.LstatInfo, errs []error) {
+	for i, p := range paths {
+		if errs[i] != nil || !infos[i].Mode.IsRegular() || infos[i].Nlinks > 1 {
+			continue
+		}
+		key, _ := fileKey(infos[i], ids.instance)
+		if linked, ok := ids.linkedInUse[key]; ok {
+			ids.linkedInUse[key] = append(linked, p)
+		}
+	}
+}
+
+type skippedPaths struct {
+	count int
+	first string
+}
+
+func (s *skippedPaths) add(p string) {
+	if s.count == 0 {
+		s.first = p
+	}
+	s.count++
+}
+
+func (s *skippedPaths) warn(msg string) {
+	if s.count > 0 {
+		log.Warn().Int("count", s.count).Str("first", s.first).Msg(msg)
+	}
+}
+
+func (ids *inUseIDs) holds(ctx context.Context, backend fsops.Backend, info *fsops.LstatInfo) (bool, error) {
+	if !info.Mode.IsRegular() {
+		return false, nil
+	}
+	held, err := ids.reaches(info)
+	if !held || err != nil || info.Nlinks <= 1 {
+		return held, err
+	}
+	key, _ := fsops.FileKeyOf(info.FileID, ids.instance)
+	paths, ok := ids.linkedInUse[key]
+	if !ok {
+		return true, nil
+	}
+	linkInfos, linkErrs := fsops.LstatAll(ctx, backend, paths)
+	live := make([]string, 0, len(paths))
+	for i := range paths {
+		if pathGone(linkErrs[i]) {
+			continue
+		}
+		if linkErrs[i] != nil {
+			return false, fmt.Errorf("read torrent file %s: %w", paths[i], linkErrs[i])
+		}
+		if linkInfos[i].IsSymlink {
+			return true, nil
+		}
+		live = append(live, paths[i])
+	}
+	paths = live
+	d := backend.Paths()
+	dirs := make([]string, 0, len(paths)+1)
+	dirs = append(dirs, d.Dir(info.Path))
+	for _, p := range paths {
+		dirs = append(dirs, d.Dir(p))
+	}
+	dirIDs := readDirIDs(ctx, backend, ids.instance, dirs)
+	for _, p := range paths {
+		if sameEntry(d, dirIDs, info.Path, p) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func pathGone(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP)
+}
+
+func readDirIDs(ctx context.Context, backend fsops.Backend, instance *models.Instance, dirs []string) map[string]fsops.FileKey {
+	slices.Sort(dirs)
+	dirs = slices.Compact(dirs)
+	infos, errs := fsops.StatAll(ctx, backend, dirs)
+	ids := make(map[string]fsops.FileKey, len(dirs))
+	failed, first, firstErr := 0, "", error(nil)
+	for i, dir := range dirs {
+		err := errs[i]
+		if err == nil {
+			err = infos[i].FileIDErr
+		}
+		if err != nil {
+			if failed == 0 {
+				first, firstErr = dir, err
+			}
+			failed++
+			continue
+		}
+		if key, ok := fsops.FileKeyOf(infos[i].FileID, instance); ok {
+			ids[dir] = key
+		}
+	}
+	if failed > 0 {
+		log.Debug().Int("count", failed).Str("first", first).Err(firstErr).
+			Msg("orphanscan: keeping hardlinks with a matching name in folders qui cannot identify")
+	}
+	return ids
+}
+
+func sameEntry(d fsops.PathDialect, dirIDs map[string]fsops.FileKey, a, b string) bool {
+	if fsops.NormalizePath(d, d.Base(a)) != fsops.NormalizePath(d, d.Base(b)) {
+		return false
+	}
+	aID, aOK := dirIDs[d.Dir(a)]
+	bID, bOK := dirIDs[d.Dir(b)]
+	return !aOK || !bOK || aID == bID
+}
+
+func (ids *inUseIDs) reaches(info *fsops.LstatInfo) (bool, error) {
+	if ids == nil {
+		return false, nil
+	}
+	key, err := fileKey(info, ids.instance)
+	if err != nil {
+		return false, err
+	}
+	_, ok := ids.keys[key]
+	return ok, nil
+}
+
+func fileKey(info *fsops.LstatInfo, instance *models.Instance) (fsops.FileKey, error) {
+	if info.FileIDErr != nil {
+		return fsops.FileKey{}, fmt.Errorf("file identity %s: %w", info.Path, info.FileIDErr)
+	}
+	key, ok := fsops.FileKeyOf(info.FileID, instance)
+	if !ok {
+		return fsops.FileKey{}, fmt.Errorf("file identity %s: the filesystem reported none", info.Path)
+	}
+	return key, nil
+}
+
+func safeDeleteTarget(ctx context.Context, scanRoot, target string, protected *protectedPaths, backend fsops.Backend) (deleteDisposition, error) {
 	d := backend.Paths()
 	if err := withinScanRoot(d, scanRoot, target); err != nil {
 		return 0, err
 	}
-	if len(ignorePaths) > 0 && isPathProtectedByIgnorePaths(d, target, ignorePaths) {
+	if protected.ignoredOrHoldsIgnored(target) {
 		return deleteDispositionSkippedIgnored, nil
 	}
 
@@ -163,16 +389,16 @@ func safeDeleteTarget(ctx context.Context, scanRoot, target string, tfm *Torrent
 	}
 
 	if info.IsSymlink {
-		return safeDeleteSymlink(ctx, target, tfm, backend)
+		return safeDeleteSymlink(ctx, target, protected, backend)
 	}
 	if !info.IsDir {
-		return safeDeleteFile(ctx, scanRoot, target, tfm, backend)
+		return safeDeleteFile(ctx, scanRoot, target, protected, backend)
 	}
-	return safeDeleteDirectory(ctx, target, tfm, backend)
+	return safeDeleteDirectory(ctx, target, protected, backend)
 }
 
-func safeDeleteSymlink(ctx context.Context, target string, tfm *TorrentFileMap, backend fsops.Backend) (deleteDisposition, error) {
-	if tfm.Has(fsops.NormalizePath(backend.Paths(), target)) {
+func safeDeleteSymlink(ctx context.Context, target string, protected *protectedPaths, backend fsops.Backend) (deleteDisposition, error) {
+	if protected.torrentFile(target) || protected.torrentFileIn(target) {
 		return deleteDispositionSkippedInUse, nil
 	}
 	if err := backend.Remove(ctx, target, fsops.RemoveOptions{}); err != nil {
@@ -184,8 +410,14 @@ func safeDeleteSymlink(ctx context.Context, target string, tfm *TorrentFileMap, 
 	return deleteDispositionDeleted, nil
 }
 
-func safeDeleteDirectory(ctx context.Context, target string, tfm *TorrentFileMap, backend fsops.Backend) (deleteDisposition, error) {
-	if err := checkDirContainsInUseFile(ctx, target, tfm, backend); err != nil {
+func safeDeleteDirectory(ctx context.Context, target string, protected *protectedPaths, backend fsops.Backend) (deleteDisposition, error) {
+	if protected.torrentFileIn(target) {
+		return deleteDispositionSkippedInUse, nil
+	}
+	if err := checkDirContainsInUseFile(ctx, target, protected, backend); err != nil {
+		if errors.Is(err, errInUseThroughAlias) {
+			return deleteDispositionSkippedFolderInUseThroughAlias, nil
+		}
 		if errors.Is(err, ErrInUse) {
 			return deleteDispositionSkippedInUse, nil
 		}
@@ -201,12 +433,7 @@ func safeDeleteDirectory(ctx context.Context, target string, tfm *TorrentFileMap
 	return deleteDispositionDeleted, nil
 }
 
-// safeDeleteEmptyDir removes a previewed directory. A directory that is not
-// empty now, or is no longer a directory, is reported as skipped rather than
-// failed: a file inside it that the run kept is the usual reason, and nothing
-// went wrong. Remove still refuses a non-empty directory, so the check before it
-// only decides how the outcome is reported.
-func safeDeleteEmptyDir(ctx context.Context, scanRoot, target string, backend fsops.Backend) (deleteDisposition, error) {
+func safeDeleteEmptyDir(ctx context.Context, scanRoot, target string, protected *protectedPaths, backend fsops.Backend) (deleteDisposition, error) {
 	if err := withinScanRoot(backend.Paths(), scanRoot, target); err != nil {
 		return 0, err
 	}
@@ -220,6 +447,13 @@ func safeDeleteEmptyDir(ctx context.Context, scanRoot, target string, backend fs
 	}
 	if !info.IsDir {
 		return deleteDispositionSkippedNotDirectory, nil
+	}
+	reached, err := protected.inUse.reaches(info)
+	if err != nil {
+		return 0, err
+	}
+	if reached {
+		return deleteDispositionSkippedDirInUseThroughAlias, nil
 	}
 
 	entries, err := backend.ReadDir(ctx, target)

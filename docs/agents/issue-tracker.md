@@ -7,7 +7,7 @@ Use the `gh` CLI for all operations. GitHub shares one number space across discu
 ## Discussions
 
 - **List**: `gh discussion list --category issue-triage --label needs-triage --state open --json number,title,labels`. Category slugs: `issue-triage`, `feature-requests-ideas`.
-- **Read**: `gh discussion view <number> --comments`.
+- **Read**: `gh discussion view <number> --json title,body,labels,comments`. Do not use `--comments` here: in a non-TTY shell it prints only the comments, and nothing when there are none.
 - **Comment**: `gh discussion comment <number> --body "..."`.
 - **Labels**: `gh discussion edit <number> --add-label "..." --remove-label "..."`.
 - **Close**: `gh discussion` has no close command. Use GraphQL with the discussion node id:
@@ -18,9 +18,7 @@ Use the `gh` CLI for all operations. GitHub shares one number space across discu
   ```
 
   Reasons: `RESOLVED`, `OUTDATED`, `DUPLICATE`.
-- **Promote to issue** (`bug` only, see `docs/agents/triage.md`): `gh issue create --title "..." --label <ready-for-agent|ready-for-human> --body "..."` with `From discussion #<number>` as the last line of the body. Then comment the issue URL on the discussion and close the discussion with reason `RESOLVED`.
-
-In the triage workflow, `./.github/scripts/discussion-write.sh` wraps these writes and binds them to the discussion under triage. The playbook in `docs/agents/triage.md` is the process.
+- **Promote to issue** (`bug` only): do the four steps in "Issue for a confirmed bug" in `docs/agents/triage.md`. Outside the workflow, step 1 is `gh issue create --title "..." --label <ready-for-agent|ready-for-human> --body "..."` with `From discussion #<number>` as the last line of the body.
 
 ## Issues
 
@@ -30,11 +28,11 @@ In the triage workflow, `./.github/scripts/discussion-write.sh` wraps these writ
 - **List**: `gh issue list --state open --label ready-for-agent --json number,title,body,labels`.
 - **Comment**: `gh issue comment <number> --body "..."`.
 - **Labels**: `gh issue edit <number> --add-label "..."` / `--remove-label "..."`.
-- **Close**: `gh issue close <number> --comment "..."`.
+- **Close**: `gh issue close <number> --comment "..."`. Keep a parent issue open while one of its sub-issues is open. This also applies to a `Closes #<number>` line in a pull request. `gh api --paginate repos/autobrr/qui/issues/<number>/sub_issues --jq '.[] | select(.state == "open") | .html_url'` prints nothing and exits with status 0 when the parent can close. If it fails, keep the parent open. If the parent lists its children in a task list instead, read the state of each listed issue. A pull request that closes each open sub-issue can also close the parent. Before that pull request merges, check the sub-issues again, and remove `Closes #<parent>` if a new one is open.
 
 ## Pull requests as a triage surface
 
-**PRs as a request surface: no.** External PRs are reviewed by a human, not triaged.
+**PRs as a request surface: no.** PRs from people who are not collaborators are paused. When qui accepts them again, a human reviews them, and triage does not.
 
 ## When a skill says "publish to the issue tracker"
 
@@ -42,7 +40,7 @@ Create a GitHub issue.
 
 ## When a skill says "fetch the relevant ticket"
 
-Run `gh issue view <number> --json title,state,labels,body,comments`. If the number is a discussion, run `gh discussion view <number> --comments`.
+Run `gh issue view <number> --json title,state,labels,body,comments`. If the number is a discussion, run `gh discussion view <number> --json title,body,labels,comments`.
 
 ## Log links
 
@@ -61,7 +59,7 @@ Never quote log lines in an issue, a discussion, or a pull request. They are pub
 Used by `/wayfinder`. The **map** is a single issue with **child** issues as tickets.
 
 - **Map**: a single issue labelled `wayfinder:map`, holding the Notes / Decisions-so-far / Fog body. `gh issue create --label wayfinder:map`.
-- **Child ticket**: an issue linked to the map as a GitHub sub-issue (`gh api` on the sub-issues endpoint). Where sub-issues are not enabled, add the child to a task list in the map body and put `Part of #<map>` at the top of the child body. Labels: `wayfinder:<type>` (`research`/`prototype`/`grilling`/`task`). Once claimed, the ticket is assigned to the driving dev.
+- **Child ticket**: an issue linked to the map as a GitHub sub-issue (`gh api` on the sub-issues endpoint). Where sub-issues are not enabled, add the child to a task list in the map body and put `Part of #<map>` at the top of the child body. Labels: `wayfinder:grilling` or `wayfinder:task`. Once claimed, the ticket is assigned to the driving dev.
 - **Blocking**: GitHub native issue dependencies. Add an edge with `gh api --method POST repos/autobrr/qui/issues/<child>/dependencies/blocked_by -F issue_id=<blocker-db-id>`, where `<blocker-db-id>` is the numeric database id of the blocker (`gh api repos/autobrr/qui/issues/<n> --jq .id`, not the `#number` or `node_id`). GitHub reports `issue_dependencies_summary.blocked_by` (open blockers only). Where dependencies are not available, fall back to a `Blocked by: #<n>, #<n>` line at the top of the child body. A ticket is unblocked when every blocker is closed.
 - **Frontier query**: list the open children of the map, drop any with an open blocker or an assignee, first in map order wins.
 - **Claim**: `gh issue edit <n> --add-assignee @me`, the first write of the session.

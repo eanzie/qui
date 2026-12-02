@@ -9,20 +9,32 @@ env:
 jobs:
   windows:
     name: Windows compile gate
-    runs-on: ubuntu-latest
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ github.workflow }}-windows-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     env:
-      GOOS: windows
-      GOARCH: amd64
       CGO_ENABLED: "0"
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v7.0.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: "go.mod"
           cache: true
+
+      - name: Create placeholder web dist for embed
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force web/dist | Out-Null
+          New-Item -ItemType File -Force web/dist/.gitkeep | Out-Null
 
       - name: Compile and vet Windows packages and tests
         run: go vet ./...
@@ -42,7 +54,7 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Set up pnpm
-        uses: pnpm/action-setup@v6.1.0
+        uses: pnpm/action-setup@v6.1.1
         with:
           package_json_file: web/package.json
 
@@ -53,12 +65,30 @@ jobs:
       - name: Lint frontend
         working-directory: web
         run: |
-          webfiles=$({ git diff --name-only --diff-filter=d "origin/${{ github.base_ref }}"...HEAD -- .; } | sort -u | sed 's|^web/||' | grep -E '\.(ts|tsx|js|jsx|mjs)$' || true)
-          if [ -n "$webfiles" ]; then echo "$webfiles" | xargs pnpm eslint; else echo "No frontend files to lint."; fi
+          if git diff --quiet "origin/${{ github.base_ref }}"...HEAD -- .; then
+            echo "No frontend files to lint."
+          else
+            stderr_log=$(mktemp)
+            trap 'rm -f "$stderr_log"' EXIT
+            status=0
+            pnpm lint 2>"$stderr_log" || status=$?
+            cat "$stderr_log" >&2
+            if [ "$status" -ne 0 ]; then
+              exit "$status"
+            fi
+            if grep -Fq '[@shadcn/lint]' "$stderr_log"; then
+              echo "::error::@shadcn/lint wrote a warning to stderr; see the lint output above."
+              exit 1
+            fi
+          fi
 
       - name: Check i18n coverage
         working-directory: web
         run: pnpm check:i18n
+
+      - name: Check the feature map
+        working-directory: web
+        run: pnpm check:feature-map --base "origin/${{ github.base_ref }}"
 
       - name: Check for mojibake
         run: make check-mojibake
@@ -105,10 +135,13 @@ jobs:
           exit $status
 
       - name: Set up Go
-        uses: actions/setup-go@v7.0.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: "go.mod"
           cache: true
+
+      - name: Check that no two ADRs share a number
+        run: go test -count=1 ./scripts/adr/
 
       # continue-on-error so a gofix failure reports itself without taking the
       # lint step with it: the job used to fail here and skip linting entirely.
@@ -116,7 +149,7 @@ jobs:
         continue-on-error: true
         id: gofix
         run: |
-          gofiles=$({ git diff --name-only --diff-filter=d "origin/${{ github.base_ref }}"...HEAD; } | sort -u | grep '\.go$' || true)
+          gofiles=$({ git diff --name-only --diff-filter=d "origin/${{ github.base_ref }}"...HEAD; } | sort -u | grep '\.go$' | grep -v '^scripts/arrcapture/' || true)
           if [ -z "$gofiles" ]; then
             echo "No backend files to check with go fix."
             exit 0
@@ -158,11 +191,17 @@ jobs:
       - name: Lint backend
         uses: golangci/golangci-lint-action@v9.3.0
         with:
-          version: v2.13.0
+          version: v2.15.0
           # The backlog is zero as of this change, so the gate covers the whole
           # repo rather than only changed lines. That is what stops drift
           # accumulating unnoticed again — see #2380.
           only-new-issues: false
+
+      # The lint action put golangci-lint on PATH. The ratchet holds the
+      # linters that existing code does not pass yet to a shrink-only
+      # allowlist. See "Ratchet" in docs/linting.md.
+      - name: Check the lint ratchet
+        run: go run ./scripts/ratchet -base "origin/${{ github.base_ref }}"
 
       - name: Fail if gofix drift was found
         if: steps.gofix.outcome == 'failure'

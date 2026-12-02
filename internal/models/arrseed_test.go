@@ -6,7 +6,6 @@ package models_test
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 
@@ -15,17 +14,14 @@ import (
 
 	"github.com/autobrr/qui/internal/database"
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/testutil/testdb"
 )
 
 var arrInstanceSeq atomic.Int64
 
 func setupArrSeedTestDB(t *testing.T) *database.DB {
 	t.Helper()
-	dbPath := filepath.Join(t.TempDir(), "arrseed.db")
-	db, err := database.New(dbPath)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	return db
+	return testdb.NewMigratedSQLite(t, "arrseed")
 }
 
 // createTestArrInstance inserts an arr_instance so configs can reference it via FK.

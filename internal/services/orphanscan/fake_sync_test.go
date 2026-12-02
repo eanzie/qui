@@ -9,26 +9,28 @@ import (
 
 	qbt "github.com/autobrr/go-qbittorrent"
 
+	"github.com/autobrr/qui/internal/fsops"
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/qbittorrent"
 )
 
 var errNotStubbed = errors.New("orphanscan test: call not stubbed")
 
-// fakeSync stands in for the sync manager and the stores. A nil field fails
-// the call, so a test stubs only what its path reads.
 type fakeSync struct {
 	getAllTorrents       func(ctx context.Context, instanceID int) ([]qbt.Torrent, error)
 	getTorrentFilesBatch func(ctx context.Context, instanceID int, hashes []string) (map[string]qbt.TorrentFiles, error)
 	getClient            func(ctx context.Context, instanceID int) (healthChecker, error)
 	listInstances        func(ctx context.Context) ([]*models.Instance, error)
 	getLastCompletedRun  func(ctx context.Context, instanceID int) (*models.OrphanScanRun, error)
-	getAppPreferences    func(ctx context.Context, instanceID int) (qbt.AppPreferences, error)
-	getCategories        func(ctx context.Context, instanceID int) (map[string]qbt.Category, error)
-	subcategoriesEnabled func(ctx context.Context, instanceID int) (bool, error)
+	instanceFolders      func(ctx context.Context, instanceID int) (qbittorrent.InstanceFolders, error)
+	hostKeyPins          map[int][]byte
+	helpers              map[string]bool
 }
 
-// stubSync installs a fakeSync on svc the first time it is called and returns
-// it. A service built with a store keeps reading last runs from that store.
+func (f *fakeSync) folders(folders qbittorrent.InstanceFolders) {
+	f.instanceFolders = func(context.Context, int) (qbittorrent.InstanceFolders, error) { return folders, nil }
+}
+
 func stubSync(svc *Service) *fakeSync {
 	if f, ok := svc.sync.(*fakeSync); ok {
 		return f
@@ -41,14 +43,22 @@ func stubSync(svc *Service) *fakeSync {
 	return f
 }
 
-func (f *fakeSync) GetAllTorrents(ctx context.Context, instanceID int) ([]qbt.Torrent, error) {
+func (f *fakeSync) GetTorrentRefsFresh(ctx context.Context, instanceID int, filter qbittorrent.TorrentRefFilter) ([]*qbt.Torrent, error) {
 	if f.getAllTorrents == nil {
 		return nil, errNotStubbed
 	}
-	return f.getAllTorrents(ctx, instanceID)
+	torrents, err := f.getAllTorrents(ctx, instanceID)
+	hidesHelpers := len(filter.Hashes) == 0 && !filter.WithHelperTorrents
+	refs := make([]*qbt.Torrent, 0, len(torrents))
+	for i := range torrents {
+		if !hidesHelpers || !f.helpers[torrents[i].Hash] {
+			refs = append(refs, &torrents[i])
+		}
+	}
+	return refs, err
 }
 
-func (f *fakeSync) GetTorrentFilesBatch(ctx context.Context, instanceID int, hashes []string) (map[string]qbt.TorrentFiles, error) {
+func (f *fakeSync) GetTorrentFilesBatch(ctx context.Context, instanceID int, hashes []string, _ qbittorrent.FileListRead) (map[string]qbt.TorrentFiles, error) {
 	if f.getTorrentFilesBatch == nil {
 		return nil, errNotStubbed
 	}
@@ -69,7 +79,6 @@ func (f *fakeSync) List(ctx context.Context) ([]*models.Instance, error) {
 	return f.listInstances(ctx)
 }
 
-// Get reads the listInstances stub, so a test flips an instance's mode in one place.
 func (f *fakeSync) Get(ctx context.Context, id int) (*models.Instance, error) {
 	instances, err := f.List(ctx)
 	if err != nil {
@@ -90,23 +99,16 @@ func (f *fakeSync) GetLastCompletedRun(ctx context.Context, instanceID int) (*mo
 	return f.getLastCompletedRun(ctx, instanceID)
 }
 
-func (f *fakeSync) GetAppPreferences(ctx context.Context, instanceID int) (qbt.AppPreferences, error) {
-	if f.getAppPreferences == nil {
-		return qbt.AppPreferences{}, errNotStubbed
+func (f *fakeSync) InstanceFolders(ctx context.Context, _ fsops.PathDialect, instanceID int) (qbittorrent.InstanceFolders, error) {
+	if f.instanceFolders == nil {
+		return qbittorrent.InstanceFolders{}, errNotStubbed
 	}
-	return f.getAppPreferences(ctx, instanceID)
+	return f.instanceFolders(ctx, instanceID)
 }
 
-func (f *fakeSync) GetCategories(ctx context.Context, instanceID int) (map[string]qbt.Category, error) {
-	if f.getCategories == nil {
-		return nil, errNotStubbed
+func (f *fakeSync) GetHostKeyPin(inst *models.Instance) ([]byte, error) {
+	if pin, ok := f.hostKeyPins[inst.ID]; ok {
+		return pin, nil
 	}
-	return f.getCategories(ctx, instanceID)
-}
-
-func (f *fakeSync) CategorySavePathsNest(ctx context.Context, instanceID int) (bool, error) {
-	if f.subcategoriesEnabled == nil {
-		return false, errNotStubbed
-	}
-	return f.subcategoriesEnabled(ctx, instanceID)
+	return nil, models.ErrSSHHostKeyNotPinned
 }

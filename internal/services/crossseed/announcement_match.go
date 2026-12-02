@@ -5,17 +5,16 @@ package crossseed
 
 import (
 	"context"
+	"math"
 	"time"
 
 	qbt "github.com/autobrr/go-qbittorrent"
+	"github.com/autobrr/rls"
+	"github.com/rs/zerolog/log"
 
 	"github.com/autobrr/qui/internal/models"
 )
 
-// announceAliasLookupTimeout bounds the ARR alias lookup on announce paths.
-// Announce checks answer autobrr inside its webhook timeout, so a hung ARR
-// instance must degrade the check to name-only matching, not stall it for the
-// full per-instance HTTP timeouts. Search paths keep their own patience.
 const announceAliasLookupTimeout = 5 * time.Second
 
 type announcementMatchPolicy struct {
@@ -23,19 +22,11 @@ type announcementMatchPolicy struct {
 	rescueTitleMismatches  bool
 	allowUnknownSize       bool
 	skipRecheck            bool
-	// candidateTitles are ARR alternate titles for the announced release. They
-	// attach to the candidate side only, so they can never widen the identity
-	// of an unrelated source torrent.
-	candidateTitles []string
-	// episodeMap is the Sonarr triple for the announced release, resolved with
-	// the alias titles.
-	episodeMap *models.EpisodeMap
-	// tolerateOneSidedChecksum lets the advisory webhook check pass a candidate
-	// whose only strict failure is a CRC tag on one side. IRC announce sizes are
-	// rounded, so the check cannot reach the exact-size checksum relaxation that
-	// apply gets from the real torrent bytes. A false positive here costs one
-	// torrent download; apply re-validates and stays authoritative.
-	tolerateOneSidedChecksum bool
+	candidateTitles        []string
+	episodeMap             *models.EpisodeMap
+	lookupEpisodeMap       func() *models.EpisodeMap
+	sourceTitles           []string
+	sourceReads            localReads
 }
 
 type announcementCandidateDecision struct {
@@ -55,25 +46,21 @@ func (s *Service) classifyAnnouncementSource(
 		return announcementCandidateDecision{decision: searchCandidateDecision{Class: searchCandidateClassRejected}}
 	}
 
-	rawInput := s.announcementRawSearchInput(source, candidate, candidateSize, policy)
+	rawInput := s.announcementRawSearchInput(instanceID, source, candidate, candidateSize, policy)
 	if candidateSize == 0 {
 		if !policy.allowUnknownSize {
 			return announcementCandidateDecision{decision: searchCandidateDecision{Class: searchCandidateClassRejected}}
 		}
-		decision := s.classifyUnknownSizePreflight(rawInput, policy.skipRecheck)
+		decision := s.classifyUnknownSizePreflight(policy.withEpisodeMap(rawInput), policy.skipRecheck)
 		return announcementCandidateDecision{decision: decision}
 	}
 
 	sourceView := s.deriveSearchSourceRelease(ctx, instanceID, source)
 	rawInput.Source = sourceView
-	decision := s.matcher().classifySearchCandidate(rawInput)
+	decision := s.matcher().classifySearchCandidate(policy.withEpisodeMap(rawInput))
 	return announcementCandidateDecision{decision: decision, replayable: true}
 }
 
-// classifyWebhookAnnouncementSource keeps external preflight and apply
-// planning cheap until positive exact bytes justify selected-file inference.
-// The generic adapter remains file-aware for every positive size so RSS and
-// search callers retain their parity contract.
 func (s *Service) classifyWebhookAnnouncementSource(
 	ctx context.Context,
 	instanceID int,
@@ -83,16 +70,17 @@ func (s *Service) classifyWebhookAnnouncementSource(
 	policy announcementMatchPolicy,
 ) announcementCandidateDecision {
 	if candidateSize <= 0 || positiveExactSize(searchSourceSize(source), candidateSize) {
-		return s.classifyAnnouncementSource(ctx, instanceID, source, candidate, candidateSize, policy)
+		result := s.classifyAnnouncementSource(ctx, instanceID, source, candidate, candidateSize, policy)
+		if result.decision.Class == searchCandidateClassHybridTolerance {
+			result.decision.Accepted = false
+			result.decision.Class = searchCandidateClassRejected
+			result.decision.RejectReason = result.decision.StrictMismatchReason
+		}
+		return result
 	}
 
-	input := s.announcementRawSearchInput(source, candidate, candidateSize, policy)
-	decision := s.matcher().classifySearchCandidate(input)
-	if policy.tolerateOneSidedChecksum && decision.RejectReason == checksumMismatchReason &&
-		s.matcher().hasOneSidedChecksum(input.Source.release, input.Candidate.release) {
-		relaxed, _ := s.matcher().withRelaxedDifferenceNeutralized(input, "checksum")
-		decision = s.matcher().classifySearchCandidate(relaxed)
-	}
+	input := s.announcementRawSearchInput(instanceID, source, candidate, candidateSize, policy)
+	decision := s.matcher().classifySearchCandidate(policy.withEpisodeMap(input))
 	if decision.Accepted && decision.Class != searchCandidateClassStrict {
 		decision.Accepted = false
 		decision.Class = searchCandidateClassRejected
@@ -101,9 +89,72 @@ func (s *Service) classifyWebhookAnnouncementSource(
 	return announcementCandidateDecision{decision: decision, replayable: true}
 }
 
-// announceAliasTitles resolves ARR alternate titles and the episode map for an
-// announced release. Callers run it once per announce, outside the per-torrent
-// scan loops.
+const webhookSkipRecheckReason = "skip recheck needs a verified match"
+
+func (s *Service) webhookDecision(ctx context.Context, input webhookCheckInput, instanceID int, torrent *qbt.Torrent, sourceReads localReads) searchCandidateDecision {
+	policy := input.policy
+	policy.sourceReads = sourceReads
+	decision := s.classifyWebhookAnnouncementSource(ctx, instanceID, torrent, input.announced, int64(input.size), policy).decision
+	if !decision.Accepted {
+		return decision
+	}
+	if policy.skipRecheck && searchDecisionRequiresVerification(decision.provenance()) {
+		decision.Accepted = false
+		decision.Class = searchCandidateClassRejected
+		decision.RejectReason = webhookSkipRecheckReason
+		return decision
+	}
+
+	if input.size > 0 && searchSourceSize(torrent) <= 0 {
+		decision.Accepted = false
+		decision.Class = searchCandidateClassRejected
+		decision.RejectReason = "unknown local size"
+	}
+	return decision
+}
+
+func (s *Service) webhookMatch(instance *models.Instance, torrent *qbt.Torrent, announced namedRelease, announceSize uint64) WebhookCheckMatch {
+	sourceSize := searchSourceSize(torrent)
+	matchType := "metadata"
+	var sizeDiff float64
+	if announceSize > 0 {
+		diff := math.Abs(float64(announceSize) - float64(sourceSize))
+		sizeDiff = (diff / float64(sourceSize)) * 100.0
+		if int64(announceSize) == sourceSize {
+			matchType = "exact"
+		} else {
+			matchType = "size"
+		}
+	}
+
+	existingRelease := s.releaseCache.Parse(torrent.Name)
+	matchScore, matchReasons := evaluateReleaseMatch(announced.release, existingRelease)
+
+	log.Debug().
+		Str("source", "cross-seed.webhook").
+		Int("instanceId", instance.ID).
+		Str("instanceName", instance.Name).
+		Str("incomingName", announced.rawName).
+		Str("incomingTitle", announced.release.Title).
+		Str("existingName", torrent.Name).
+		Str("existingTitle", existingRelease.Title).
+		Str("matchType", matchType).
+		Float64("sizeDiff", sizeDiff).
+		Float64("matchScore", matchScore).
+		Str("matchReasons", matchReasons).
+		Msg("Webhook cross-seed: matched existing torrent")
+
+	return WebhookCheckMatch{
+		InstanceID:   instance.ID,
+		InstanceName: instance.Name,
+		TorrentHash:  torrent.Hash,
+		TorrentName:  torrent.Name,
+		MatchType:    matchType,
+		SizeDiff:     sizeDiff,
+		Progress:     torrent.Progress,
+	}
+}
+
 func (s *Service) announceAliasTitles(ctx context.Context, announcedName, contentType string) ([]string, *models.EpisodeMap) {
 	ctx, cancel := context.WithTimeout(ctx, announceAliasLookupTimeout)
 	defer cancel()
@@ -113,13 +164,13 @@ func (s *Service) announceAliasTitles(ctx context.Context, announcedName, conten
 	return nil, nil
 }
 
-func (s *Service) announcementRawSearchInput(source *qbt.Torrent, candidate namedRelease, candidateSize int64, policy announcementMatchPolicy) searchCandidateInput {
-	parsedSource := s.releaseCache.Parse(source.Name)
+func (s *Service) announcementRawSearchInput(instanceID int, source *qbt.Torrent, candidate namedRelease, candidateSize int64, policy announcementMatchPolicy) searchCandidateInput {
 	return searchCandidateInput{
-		Source:                 namedRelease{release: parsedSource, rawName: source.Name},
+		Source:                 policy.sourceReads.read(s.matcher(), instanceID, source),
 		Candidate:              candidate,
 		SourceSize:             searchSourceSize(source),
 		CandidateSize:          candidateSize,
+		SourceTitles:           policy.sourceTitles,
 		CandidateTitles:        policy.candidateTitles,
 		EpisodeMap:             policy.episodeMap,
 		TolerancePercent:       defaultSizeMismatchTolerancePercent,
@@ -128,42 +179,34 @@ func (s *Service) announcementRawSearchInput(source *qbt.Torrent, candidate name
 	}
 }
 
+func (p announcementMatchPolicy) withEpisodeMap(input searchCandidateInput) searchCandidateInput {
+	if p.lookupEpisodeMap != nil && mixesNumbering(input.Source.release, input.Candidate.release) {
+		input.EpisodeMap = p.lookupEpisodeMap()
+	}
+	return input
+}
+
+func mixesNumbering(a, b *rls.Release) bool {
+	return a.Episode > 0 && b.Episode > 0 && (a.Series > 0) != (b.Series > 0)
+}
+
 func (s *Service) classifyUnknownSizePreflight(input searchCandidateInput, skipRecheck bool) searchCandidateDecision {
 	input.CandidateSize = input.SourceSize
 	input.RescueTitleMismatches = false
-	input = s.normalizeUnknownSizePreflightIdentity(input)
+	input.AllowMissingCandidateGroup = true
 	decision := s.matcher().classifySearchCandidate(input)
 	if !allowsUnknownSizePreflight(decision, skipRecheck) {
 		decision.Accepted = false
 		decision.Class = searchCandidateClassRejected
 		decision.RejectReason = "unknown size requires verification"
+		return decision
+	}
+	if reason := unknownSizeMusicRejectReason(input.Source, input.Candidate); reason != "" {
+		decision.Accepted = false
+		decision.Class = searchCandidateClassRejected
+		decision.RejectReason = reason
 	}
 	return decision
-}
-
-// normalizeUnknownSizePreflightIdentity preserves the legacy advisory treatment
-// of an announcement that simply omits a local group/site tag. It is confined
-// to the non-replayable preflight: known-size classification still requires the
-// generic file-aware identity rules, and any populated conflicting tag remains
-// visible to the classifier.
-func (s *Service) normalizeUnknownSizePreflightIdentity(input searchCandidateInput) searchCandidateInput {
-	source := input.Source.release
-	candidate := input.Candidate.release
-	if source == nil || candidate == nil {
-		return input
-	}
-
-	normalizer := normalizerForService(s)
-	if normalizer.Normalize(candidate.Group) != "" || normalizer.Normalize(candidate.Site) != "" ||
-		(normalizer.Normalize(source.Group) == "" && normalizer.Normalize(source.Site) == "") {
-		return input
-	}
-
-	candidateCopy := *candidate
-	candidateCopy.Group = source.Group
-	candidateCopy.Site = source.Site
-	input.Candidate.release = &candidateCopy
-	return input
 }
 
 func allowsUnknownSizePreflight(decision searchCandidateDecision, skipRecheck bool) bool {
@@ -174,21 +217,11 @@ func allowsUnknownSizePreflight(decision searchCandidateDecision, skipRecheck bo
 	case searchCandidateClassStrict, searchCandidateClassWebSourceRelabel:
 		return true
 	case searchCandidateClassExactSizeFallback:
-		if len(decision.RelaxedDifferences) == 0 {
-			return false
+		allowed := encodeDifferences
+		if !skipRecheck {
+			allowed |= differencesOf(differenceGroup)
 		}
-		for _, difference := range decision.RelaxedDifferences {
-			switch difference {
-			case "source", "collection", "codec", "hdr", "bit-depth", "cut", "edition", "language", "version", "disc", "platform", "architecture", "checksum", "variant":
-			case "group":
-				if skipRecheck {
-					return false
-				}
-			default:
-				return false
-			}
-		}
-		return true
+		return decision.Relaxed != 0 && decision.Relaxed&^allowed == 0
 	case searchCandidateClassRejected, searchCandidateClassTitleRescue:
 		return false
 	default:

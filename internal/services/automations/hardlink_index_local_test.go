@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,18 +21,12 @@ import (
 	localbackend "github.com/autobrr/qui/internal/fsops/local"
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/internal/testutil/logbudget"
 	"github.com/autobrr/qui/internal/testutil/sshtest"
 	"github.com/autobrr/qui/internal/testutil/testdb"
 	"github.com/autobrr/qui/pkg/hardlink"
 )
 
-// These tests cover the hardlink index reads that run after the caller
-// admitted the instance on a snapshot of its local access flag. If local
-// access was turned off in between, the pool routes to the SSH host, and none
-// of those reads may reach it.
-
-// switchableRow answers every Get with the current row, so a test can turn
-// local access off between the gate and the read.
 type switchableRow struct {
 	mu  sync.Mutex
 	row *models.Instance
@@ -50,14 +46,11 @@ func (r *switchableRow) set(row *models.Instance) {
 	r.mu.Unlock()
 }
 
-// remoteRow is on the exec tier, so it has Identity. The reads need
-// TrustedIdentity, which a remote host never has.
 var (
 	localRow  = &models.Instance{HasLocalFilesystemAccess: true, IsActive: true}
 	remoteRow = &models.Instance{SSHHost: "box.example.invalid", SSHKeyEncrypted: "enc-key", SSHHostKeyEncrypted: "enc-hostkey", SSHTier: models.SSHTierExec, IsActive: true}
 )
 
-// remoteSpy stands in for the SSH host and counts the reads that reached it.
 type remoteSpy struct {
 	fsops.Backend
 	lstats atomic.Int32
@@ -100,7 +93,7 @@ func TestHardlinkIndexBuildRefusesAnInstanceThatLeftLocalMode(t *testing.T) {
 	createFile(t, filepath.Join(dir, "movie.mkv"))
 	service, spy := newLocalGateService(t, instanceID, &switchableRow{row: remoteRow}, fakeFilesReader{files: qbt.TorrentFiles{{Name: "movie.mkv"}}})
 
-	index := service.GetHardlinkIndex(t.Context(), instanceID, []qbt.Torrent{{Hash: "hash", SavePath: dir}})
+	index := service.GetHardlinkIndex(t.Context(), instanceID, torrentRefs([]qbt.Torrent{{Hash: "hash", SavePath: dir}}))
 
 	require.NotNil(t, index)
 	require.Empty(t, index.ScopeByHash, "every scope stays unknown")
@@ -125,13 +118,11 @@ func TestHardlinkIndexUpdateRefusesAnInstanceThatLeftLocalMode(t *testing.T) {
 		{Hash: "h7", SavePath: dir}, {Hash: "h8", SavePath: dir}, {Hash: "h9", SavePath: dir},
 		{Hash: "h10", SavePath: dir}, {Hash: "h11", SavePath: dir}, {Hash: "h12", SavePath: dir},
 	}
-	require.NotEmpty(t, service.GetHardlinkIndex(t.Context(), instanceID, torrents).ScopeByHash)
+	require.NotEmpty(t, service.GetHardlinkIndex(t.Context(), instanceID, torrentRefs(torrents)).ScopeByHash)
 
 	rows.set(remoteRow)
-	// One new torrent keeps the change inside the incremental budget, so the
-	// update reads only that torrent rather than falling back to a full build.
 	grown := append(slices.Clone(torrents), qbt.Torrent{Hash: "h13", SavePath: dir})
-	service.GetHardlinkIndex(t.Context(), instanceID, grown)
+	service.GetHardlinkIndex(t.Context(), instanceID, torrentRefs(grown))
 
 	require.Zero(t, spy.lstats.Load(), "the update must not read the SSH host")
 }
@@ -146,20 +137,18 @@ func TestVerifyDeleteCandidatesHoldsAnInstanceThatLeftLocalMode(t *testing.T) {
 	index := &HardlinkIndex{ScopeByHash: map[string]string{"hash": HardlinkScopeNone}}
 
 	blocked := service.verifyDeleteCandidates(t.Context(), instanceID, index,
-		map[string]qbt.Torrent{"hash": {Hash: "hash", SavePath: dir}}, map[string]hardlinkUse{"hash": {single: true}})
+		torrentRefMap(map[string]qbt.Torrent{"hash": {Hash: "hash", SavePath: dir}}), map[string]hardlinkUse{"hash": {single: true}})
 
 	require.Equal(t, map[string]string{"hash": "filesystem backend unavailable"}, blocked)
 	require.Zero(t, spy.lstats.Load(), "the re-read must not reach the SSH host")
 }
 
-// crossFilesReader holds one torrent on the other instance, so the scan has
-// something to read there.
 type crossFilesReader struct {
 	savePath string
 	files    qbt.TorrentFiles
 }
 
-func (r crossFilesReader) GetTorrentFilesBatch(_ context.Context, _ int, hashes []string) (map[string]qbt.TorrentFiles, error) {
+func (r crossFilesReader) GetTorrentFilesBatch(_ context.Context, _ int, hashes []string, _ qbittorrent.FileListRead) (map[string]qbt.TorrentFiles, error) {
 	out := make(map[string]qbt.TorrentFiles, len(hashes))
 	for _, hash := range hashes {
 		out[hash] = r.files
@@ -167,10 +156,12 @@ func (r crossFilesReader) GetTorrentFilesBatch(_ context.Context, _ int, hashes 
 	return out, nil
 }
 
-func (r crossFilesReader) GetCachedInstanceTorrents(context.Context, int) ([]qbittorrent.CrossInstanceTorrentView, error) {
-	return []qbittorrent.CrossInstanceTorrentView{{
-		TorrentView: &qbittorrent.TorrentView{Torrent: &qbt.Torrent{Hash: "other", SavePath: r.savePath}},
-	}}, nil
+func (crossFilesReader) GetCachedInstanceTorrents(context.Context, int) ([]qbittorrent.CrossInstanceTorrentView, error) {
+	return nil, nil
+}
+
+func (r crossFilesReader) GetTorrentRefs(context.Context, int, qbittorrent.TorrentRefFilter) ([]*qbt.Torrent, error) {
+	return []*qbt.Torrent{{Hash: "other", SavePath: r.savePath}}, nil
 }
 
 func TestCrossScopeSkipsAnInstanceThatLeftLocalMode(t *testing.T) {
@@ -205,7 +196,6 @@ func TestCrossScopeKeysRemoteIDsByTheirInstance(t *testing.T) {
 		crossFilesReader{savePath: dir, files: qbt.TorrentFiles{{Name: "movie.mkv"}}})
 	service.instanceStore = store
 
-	// The peer scan cannot resolve a remote deficit, so it stays outside.
 	box := &models.Instance{ID: instanceID, SSHHost: "box.example.invalid", SSHPort: 22}
 	id := hardlink.RemoteFileID([]byte{1, 2, 3})
 	index := &HardlinkIndex{buildState: &hardlinkBuildState{
@@ -222,9 +212,6 @@ func TestCrossScopeKeysRemoteIDsByTheirInstance(t *testing.T) {
 	require.Equal(t, HardlinkScopeOutsideQBitTorrent, index.CrossScopeByHash["hash"])
 }
 
-// The cross-instance scope reads only instances with trusted identity. A
-// remote identity never matches a local file key, so reading an exec-tier
-// remote costs one remote stat per file and resolves nothing.
 func TestCrossScopeInstancesAreTrustedOnly(t *testing.T) {
 	t.Parallel()
 
@@ -238,8 +225,10 @@ func TestCrossScopeInstancesAreTrustedOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, store.SetSSHCredentials(t.Context(), remote.ID, "box.example.invalid", 22, "qui", sshtest.PrivateKey("")))
 	require.NoError(t, store.SetHostKeyPin(t.Context(), remote.ID, "box.example.invalid", 22, sshtest.HostKey()))
-	require.NoError(t, store.SetSSHTier(t.Context(), remote.ID, models.SSHTierExec))
 	row, err := store.Get(t.Context(), remote.ID)
+	require.NoError(t, err)
+	require.NoError(t, store.SetSSHProbe(t.Context(), row, models.SSHTierExec, true))
+	row, err = store.Get(t.Context(), remote.ID)
 	require.NoError(t, err)
 	require.True(t, models.FilesystemCapabilitiesOf(row).Identity, "the fixture must be an exec-tier remote")
 
@@ -247,4 +236,64 @@ func TestCrossScopeInstancesAreTrustedOnly(t *testing.T) {
 	ids, err := service.listCrossScopeInstances(t.Context(), rule.ID)
 	require.NoError(t, err)
 	require.Equal(t, []int{local.ID}, ids)
+}
+
+const lstatBudgetExhausted = "automations: cross-instance Lstat budget exhausted, some deficits may be unresolved"
+
+func crossScanLog(t *testing.T, instanceID int, fn func()) logbudget.Lines {
+	t.Helper()
+	tag := `"instanceID":` + strconv.Itoa(instanceID) + `,`
+	return logbudget.CountWhere(t, func(text string) bool { return strings.Contains(text, tag) }, fn)
+}
+
+func TestCrossScopeResolvesADeficitThatAnotherLocalInstanceLinks(t *testing.T) {
+	const instanceID = 956
+	dir := t.TempDir()
+	fid := createFile(t, filepath.Join(dir, "movie.mkv"))
+	service, _ := newLocalGateService(t, instanceID, &switchableRow{row: localRow},
+		crossFilesReader{savePath: dir, files: qbt.TorrentFiles{{Name: "movie.mkv"}}})
+	deficits := map[fsops.FileKey]*fileIDTracker{testFileKey(fid, nil): {nlink: 2, uniquePathCount: 1}}
+	state := &hardlinkBuildState{seenPaths: map[string]struct{}{}}
+
+	var stats crossScan
+	lines := crossScanLog(t, instanceID, func() {
+		stats = service.scanOtherInstancesForDeficits(t.Context(), instanceID, []int{instanceID + 1}, deficits, state)
+	})
+
+	require.Equal(t, 1, stats.scanned)
+	require.Equal(t, 1, stats.lstatCalls)
+	require.Empty(t, deficits, "the link on the other instance is the second of two")
+	require.Zero(t, lines.Message(lstatBudgetExhausted))
+}
+
+type missingFiles struct {
+	fsops.Backend
+}
+
+func (missingFiles) Lstat(_ context.Context, p string) (*fsops.LstatInfo, error) {
+	return nil, &fs.PathError{Op: "lstat", Path: p, Err: fs.ErrNotExist}
+}
+
+func TestCrossScopeStopsAtTheLstatBudget(t *testing.T) {
+	const instanceID = 957
+	dir := t.TempDir()
+	fid := createFile(t, filepath.Join(dir, "movie.mkv"))
+	files := make(qbt.TorrentFiles, maxCrossInstanceLstatCalls+1)
+	for i := range files {
+		files[i].Name = "missing-" + strconv.Itoa(i) + ".mkv"
+	}
+	service, _ := newLocalGateService(t, instanceID, &switchableRow{row: localRow}, crossFilesReader{savePath: dir, files: files})
+	service.backendPool = fsops.NewPoolWithRemote(&switchableRow{row: localRow}, missingFiles{localbackend.NewBackend()}, nil)
+	deficits := map[fsops.FileKey]*fileIDTracker{testFileKey(fid, nil): {nlink: 2, uniquePathCount: 1}}
+	state := &hardlinkBuildState{seenPaths: map[string]struct{}{}}
+
+	var stats crossScan
+	lines := crossScanLog(t, instanceID, func() {
+		stats = service.scanOtherInstancesForDeficits(t.Context(), instanceID, []int{instanceID + 1}, deficits, state)
+	})
+
+	require.Equal(t, maxCrossInstanceLstatCalls, stats.lstatCalls)
+	require.Equal(t, maxCrossInstanceLstatCalls, stats.lstatErrors)
+	require.Len(t, deficits, 1)
+	require.Equal(t, 1, lines.Message(lstatBudgetExhausted))
 }

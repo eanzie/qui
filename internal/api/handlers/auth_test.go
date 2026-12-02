@@ -158,7 +158,7 @@ func TestLoginDoesNotSetAuthenticatedWhenRenewTokenFails(t *testing.T) {
 func setupTestDB(t *testing.T) (*database.DB, func()) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "test.db")
-	db, err := database.New(dbPath)
+	db, err := database.New(dbPath, "")
 	require.NoError(t, err)
 	return db, func() { require.NoError(t, db.Close()) }
 }

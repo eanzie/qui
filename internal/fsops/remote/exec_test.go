@@ -5,6 +5,7 @@ package remote
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"net"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,18 +21,17 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/autobrr/qui/internal/fsops"
+	localbackend "github.com/autobrr/qui/internal/fsops/local"
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/sshpool"
 	"github.com/autobrr/qui/internal/testutil/sshtest"
 	"github.com/autobrr/qui/pkg/hardlink"
 )
 
-// SetSSHTier leaves the row alone: each test picks the tier its backend
-// reads, and the pool tests cover the write.
-func (fakeCreds) SetSSHTier(context.Context, int, models.SSHTier) error { return nil }
+func (fakeCreds) SetSSHProbe(context.Context, *models.Instance, models.SSHTier, bool) error {
+	return nil
+}
 
-// newExecBackend is newBackend on the exec tier. The fake server runs each
-// command through the local sh, against the files the sftp subsystem serves.
 func newExecBackend(t *testing.T) (*Backend, *sshtest.Server) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
@@ -43,16 +44,15 @@ func newExecBackend(t *testing.T) (*Backend, *sshtest.Server) {
 
 func unixID(t *testing.T, p string, follow bool) (hardlink.FileID, uint64) {
 	t.Helper()
-	stat := os.Lstat
+	files := localbackend.NewBackend()
+	stat := files.Lstat
 	if follow {
-		stat = os.Stat
+		stat = files.Stat
 	}
-	fi, err := stat(p)
+	info, err := stat(t.Context(), p)
 	require.NoError(t, err)
-	id, nlink, err := hardlink.GetFileID(fi, p)
-	require.NoError(t, err)
-	// The unix ID holds dev and ino in the layout remoteFileID writes.
-	return hardlink.RemoteFileID(id.Bytes()[1:17]), nlink
+	require.NoError(t, info.FileIDErr)
+	return hardlink.RemoteFileID(info.FileID.Bytes()[1:17]), info.Nlinks
 }
 
 func TestExecIdentity(t *testing.T) {
@@ -80,7 +80,6 @@ func TestExecIdentity(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, info.FileID, linked.FileID, "a hardlink has the identity of its source")
 
-	// Lstat never follows: a planted symlink reports no identity at all.
 	planted, err := backend.Lstat(t.Context(), symlink)
 	require.NoError(t, err)
 	assert.True(t, planted.FileID.IsZero())
@@ -132,9 +131,6 @@ func TestExecSameFilesystem(t *testing.T) {
 	require.Error(t, err)
 }
 
-// walkTree builds a fixture with the names find output has to survive: a
-// space, a newline, a quote, a leading dash, and a hardlink across
-// directories.
 func walkTree(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
@@ -173,9 +169,6 @@ func walkAll(t *testing.T, backend *Backend, root string, opts fsops.WalkOptions
 	return out, entries
 }
 
-// The exec walk and the sftp walk give the same entries on one tree. The
-// sftp walk lists sibling directories concurrently, so only the exec order
-// is fixed: lexical within a directory, a directory before its contents.
 func TestExecWalkMatchesTheSFTPWalk(t *testing.T) {
 	t.Parallel()
 
@@ -219,8 +212,6 @@ func relPaths(entries []walked) []string {
 	return out
 }
 
-// find exits non-zero for a directory it cannot read, and cannot say which
-// one in a form worth parsing. The walk then runs over sftp, which names it.
 func TestExecWalkFallsBackToSFTPOnAnUnreadableDirectory(t *testing.T) {
 	t.Parallel()
 	if os.Geteuid() == 0 {
@@ -254,9 +245,64 @@ func TestExecWalkFallsBackToSFTPOnAnUnreadableDirectory(t *testing.T) {
 	assert.ErrorIs(t, files[0].FileIDErr, errNoIdentity, "the sftp walk carries no identity")
 }
 
-// The key loses its shell: the reconnect writes the tier down, and a backend
-// built on the stored exec tier gets ErrUnsupported for identity instead of
-// a guess, while its sftp reads go on.
+func TestExecWalkFallsBackToSFTPOnATornRecord(t *testing.T) {
+	t.Parallel()
+
+	backend, server := newExecBackend(t)
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "file"), nil, 0o600))
+	server.TruncateOnExec("-mindepth", "f 1 2 1 0")
+
+	ch, err := backend.WalkDir(t.Context(), root, fsops.WalkOptions{WantFileID: true})
+	require.NoError(t, err)
+	var files []fsops.WalkEntry
+	for e := range ch {
+		require.NoError(t, e.Err)
+		if e.Mode.IsRegular() {
+			files = append(files, e)
+		}
+	}
+	require.Len(t, files, 1)
+	assert.ErrorIs(t, files[0].FileIDErr, errNoIdentity, "the sftp walk carries no identity")
+}
+
+func TestExecWalkEndsWhenFindLosesTheConnection(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name   string
+		output string
+	}{
+		{name: "before any output"},
+		{name: "inside a record", output: "f 1 2 1 0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			backend, server := newExecBackend(t)
+			root := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(root, "file"), nil, 0o600))
+			server.DropOnExec("-mindepth", tt.output)
+
+			ch, err := backend.WalkDir(t.Context(), root, fsops.WalkOptions{WantFileID: true})
+			require.NoError(t, err)
+			var entries []fsops.WalkEntry
+			for e := range ch {
+				entries = append(entries, e)
+			}
+
+			require.Len(t, entries, 2, "the root and the cut, with no file from an sftp walk")
+			cut := entries[1]
+			require.ErrorIs(t, cut.Err, fsops.ErrConnectionLost)
+			require.Equal(t, root, cut.Path)
+			require.Eventually(t, func() bool {
+				_, err := backend.Lstat(t.Context(), root)
+				return err == nil
+			}, 5*time.Second, 5*time.Millisecond, "sftp can redial, so only the cut ends this walk")
+		})
+	}
+}
+
 func TestExecTierDropAnswersUnsupported(t *testing.T) {
 	t.Parallel()
 
@@ -299,9 +345,6 @@ func TestParseFindRecord(t *testing.T) {
 	}
 }
 
-// A host that prints more records than the caller allows, as a hostile host
-// can for a batch, fails the read at the limit and not at the end of its
-// output.
 func TestFindStopsAtItsLimit(t *testing.T) {
 	t.Parallel()
 
@@ -322,7 +365,6 @@ func TestFindStopsAtItsLimit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, entries, 3)
 
-	// The byte cap bounds memory when a host prints long records.
 	entries, err = find(t.Context(), conn, cmd, 3, 8)
 	require.ErrorIs(t, err, errFindLimit)
 	assert.Empty(t, entries)
@@ -336,15 +378,21 @@ func TestComparePaths(t *testing.T) {
 	assert.Equal(t, []string{"a", "a/a", "a/a/z", "a/b", "a b", "a-b", "b"}, paths)
 }
 
-// lstatBatchTree is a directory with one of each kind of path LstatBatch gets,
-// and enough plain files for two batches.
+func sftpFixturePath(p string) string {
+	return fsops.SlashPaths.Join("/", filepath.ToSlash(p))
+}
+
 func lstatBatchTree(t *testing.T) []string {
 	t.Helper()
 	dir := t.TempDir()
 	file := filepath.Join(dir, "it's -rf $(x).mkv")
 	require.NoError(t, os.WriteFile(file, []byte("data"), 0o600))
 	require.NoError(t, os.Link(file, filepath.Join(dir, "hardlink.mkv")))
-	require.NoError(t, os.Symlink(file, filepath.Join(dir, "symlink.mkv")))
+	err := os.Symlink(file, filepath.Join(dir, "symlink.mkv"))
+	if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+		t.Skipf("symlink creation requires Developer Mode or SeCreateSymbolicLinkPrivilege: %v", err)
+	}
+	require.NoError(t, err)
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "sub"), 0o700))
 	paths := make([]string, 0, 5+batchPaths)
 	paths = append(paths, file, filepath.Join(dir, "hardlink.mkv"), filepath.Join(dir, "symlink.mkv"), filepath.Join(dir, "sub"), filepath.Join(dir, "missing"))
@@ -352,6 +400,9 @@ func lstatBatchTree(t *testing.T) []string {
 		p := filepath.Join(dir, "sub", "f"+strconv.Itoa(i))
 		require.NoError(t, os.WriteFile(p, nil, 0o600))
 		paths = append(paths, p)
+	}
+	for i, p := range paths {
+		paths[i] = sftpFixturePath(p)
 	}
 	return paths
 }
@@ -368,8 +419,6 @@ func finds(server *sshtest.Server) int {
 
 type batchFunc func(context.Context, []string) ([]*fsops.LstatInfo, []error)
 
-// assertBatchMatches compares each answer of batch with single. sftp attrs
-// carry whole seconds, so the mtimes compare at that precision.
 func assertBatchMatches(t *testing.T, batch batchFunc, single func(context.Context, string) (*fsops.LstatInfo, error), paths []string) {
 	t.Helper()
 	infos, errs := batch(t.Context(), paths)
@@ -396,7 +445,6 @@ func TestExecLstatBatchMatchesLstat(t *testing.T) {
 
 	backend, server := newExecBackend(t)
 	paths := lstatBatchTree(t)
-	// Connect first: the connect probe runs its own commands through the shell.
 	_, err := backend.exec(t.Context())
 	require.NoError(t, err)
 
@@ -422,8 +470,6 @@ func TestExecLstatBatchMatchesLstat(t *testing.T) {
 	assert.Equal(t, infos[0].FileID, infos[1].FileID, "a hardlink has the identity of its source")
 	assert.True(t, infos[2].FileID.IsZero(), "LstatBatch never follows a symlink")
 
-	// Lstat runs a stat per path, so the field by field check reads the
-	// special paths and one file from each batch.
 	assertBatchMatches(t, backend.LstatBatch, backend.Lstat, append(paths[:6:6], paths[len(paths)-1]))
 }
 
@@ -437,9 +483,6 @@ func TestSFTPLstatBatchIsLstat(t *testing.T) {
 	assert.Zero(t, finds(server))
 }
 
-// find reads a leading "-", "!" or "(" as the start of its expression, so a
-// path that is not absolute never reaches it: the entry gets an error and
-// the batch answers the rest.
 func TestExecLstatBatchRefusesARelativePath(t *testing.T) {
 	t.Parallel()
 
@@ -486,14 +529,10 @@ func TestExecStatBatchFollowsLinks(t *testing.T) {
 	assertBatchMatches(t, backend.StatBatch, backend.Stat, paths)
 }
 
-// Each single stat is a round trip, so answering n paths one after the other
-// cannot beat n round trips. On the sftp tier every path is a single stat,
-// and on the exec tier every path that find does not print is one, such as
-// the files of a torrent that were moved away.
 func TestBatchSingleStatsOverlapRoundTrips(t *testing.T) {
 	t.Parallel()
 
-	const paths, latency = 64, 25 * time.Millisecond
+	const paths = 64
 	tests := []struct {
 		name    string
 		backend func(t *testing.T) (*Backend, *sshtest.Server)
@@ -514,18 +553,11 @@ func TestBatchSingleStatsOverlapRoundTrips(t *testing.T) {
 				if !tt.missing {
 					require.NoError(t, os.WriteFile(batch[i], nil, 0o600))
 				}
+				batch[i] = sftpFixturePath(batch[i])
 			}
-			server.SetLatency(latency)
-			// Connect first: the dial and the connect probe are round trips too.
-			_, err := backend.client(t.Context())
-			require.NoError(t, err)
+			server.SetLatency(25 * time.Millisecond)
 
-			start := time.Now()
 			_, errs := backend.LstatBatch(t.Context(), batch)
-			elapsed := time.Since(start)
-			serialFloor := time.Duration(paths) * latency
-			t.Logf("%d paths at %v latency: %v (serial floor %v)", paths, latency, elapsed.Round(time.Millisecond), serialFloor)
-
 			for i, err := range errs {
 				if tt.missing {
 					require.ErrorIs(t, err, fs.ErrNotExist, batch[i])
@@ -533,17 +565,12 @@ func TestBatchSingleStatsOverlapRoundTrips(t *testing.T) {
 					require.NoError(t, err, batch[i])
 				}
 			}
-			assert.Less(t, elapsed, serialFloor/2, "the single stats must overlap")
-			// At most batchWidth single stats are in flight, so the batch
-			// cannot beat one round trip for each batchWidth paths.
-			assert.GreaterOrEqual(t, elapsed, time.Duration(paths/batchWidth)*latency, "at most batchWidth single stats in flight")
+			assert.Greater(t, server.MaxInFlight(), 1, "the single stats must overlap")
+			assert.LessOrEqual(t, server.MaxInFlight(), batchWidth, "at most batchWidth single stats in flight")
 		})
 	}
 }
 
-// A connection lost before a batch is not an answer about the paths. The
-// pool remembers the failed dial, so each path gets its own
-// fsops.ErrConnectionLost at once, and no path reads as missing.
 func TestExecBatchAfterALostConnectionReportsEachPathAsLost(t *testing.T) {
 	t.Parallel()
 
@@ -568,8 +595,6 @@ func TestExecBatchAfterALostConnectionReportsEachPathAsLost(t *testing.T) {
 	}
 }
 
-// The exec tier reads find, the sftp tier reads sftp attrs, and both answer
-// a batch the same way. Only identity differs, since sftp has none.
 func TestBatchTiersAgree(t *testing.T) {
 	t.Parallel()
 

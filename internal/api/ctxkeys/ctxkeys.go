@@ -3,9 +3,9 @@
 
 package ctxkeys
 
-// Key is a typed context key to avoid collisions across packages.
 type Key int
 
 const (
 	Username Key = iota
+	APIKey
 )

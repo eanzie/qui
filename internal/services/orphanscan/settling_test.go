@@ -5,10 +5,12 @@ package orphanscan
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +20,8 @@ import (
 
 	"github.com/autobrr/qui/internal/fsops"
 	"github.com/autobrr/qui/internal/fsops/local"
+	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/qbittorrent"
 )
 
 type mockHealthChecker struct {
@@ -43,6 +47,16 @@ func (b *rootIdentityBackend) Lstat(ctx context.Context, path string) (*fsops.Ls
 	}
 	infoCopy := *info
 	return &infoCopy, nil
+}
+
+type walkDirCounter struct {
+	fsops.Backend
+	walks *atomic.Int32
+}
+
+func (b *walkDirCounter) WalkDir(ctx context.Context, root string, opts fsops.WalkOptions) (<-chan fsops.WalkEntry, error) {
+	b.walks.Add(1)
+	return b.Backend.WalkDir(ctx, root, opts)
 }
 
 func TestReadinessChecks(t *testing.T) {
@@ -137,9 +151,9 @@ func TestBuildFileMapFromTorrents_FailsWhenStableTorrentMissingFiles(t *testing.
 
 	root := t.TempDir()
 
-	_, err := buildFileMapFromTorrents(fsops.HostPaths, []qbt.Torrent{
-		{Hash: "stable", SavePath: root, State: qbt.TorrentStatePausedUp},
-	}, map[string]qbt.TorrentFiles{})
+	_, err := buildFileMapFromTorrents(fsops.HostPaths, []*qbt.Torrent{
+		{Hash: hStable, SavePath: root, State: qbt.TorrentStatePausedUp},
+	}, map[string]qbt.TorrentFiles{}, false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "stable torrents returned no files")
 }
@@ -151,18 +165,19 @@ func TestBuildFileMapFromTorrents_IgnoresTorrentWithoutMetadataAtSharedRoot(t *t
 	hasMetadata := false
 
 	result, err := buildFileMapFromTorrents(fsops.HostPaths,
-		[]qbt.Torrent{
-			{Hash: "stable", SavePath: root, State: qbt.TorrentStatePausedUp},
-			{Hash: "metadata-less", SavePath: root, State: qbt.TorrentStateStoppedDl, HasMetadata: &hasMetadata},
+		[]*qbt.Torrent{
+			{Hash: hStable, SavePath: root, State: qbt.TorrentStatePausedUp},
+			{Hash: hMetadataLess, SavePath: root, State: qbt.TorrentStateStoppedDl, HasMetadata: &hasMetadata},
 		},
 		map[string]qbt.TorrentFiles{
-			"stable": {{Name: "movie.mkv", Size: 1}},
+			hStable: {{Name: "movie.mkv", Size: 1}},
 		},
+		false,
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []string{filepath.Clean(root)}, result.scanRoots)
 	assert.Empty(t, result.skippedRoots)
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(root, "movie.mkv"))))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(root, "movie.mkv")))
 }
 
 func TestBuildFileMapFromTorrents_SkipsTransientMissingRoots(t *testing.T) {
@@ -172,18 +187,19 @@ func TestBuildFileMapFromTorrents_SkipsTransientMissingRoots(t *testing.T) {
 	transientRoot := filepath.Join(t.TempDir(), "transient")
 
 	result, err := buildFileMapFromTorrents(fsops.HostPaths,
-		[]qbt.Torrent{
-			{Hash: "stable", SavePath: stableRoot, State: qbt.TorrentStatePausedUp},
-			{Hash: "checking", SavePath: transientRoot, State: qbt.TorrentStateCheckingResumeData},
+		[]*qbt.Torrent{
+			{Hash: hStable, SavePath: stableRoot, State: qbt.TorrentStatePausedUp},
+			{Hash: hChecking, SavePath: transientRoot, State: qbt.TorrentStateCheckingResumeData},
 		},
 		map[string]qbt.TorrentFiles{
-			"stable": {{Name: "movie.mkv", Size: 1}},
+			hStable: {{Name: "movie.mkv", Size: 1}},
 		},
+		false,
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []string{filepath.Clean(stableRoot)}, result.scanRoots)
 	assert.Equal(t, []string{filepath.Clean(transientRoot)}, result.skippedRoots)
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(stableRoot, "movie.mkv"))))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(stableRoot, "movie.mkv")))
 }
 
 func TestBuildFileMapFromTorrents_SkipsSharedRootWhenTransientTorrentHasNoFiles(t *testing.T) {
@@ -192,18 +208,19 @@ func TestBuildFileMapFromTorrents_SkipsSharedRootWhenTransientTorrentHasNoFiles(
 	root := t.TempDir()
 
 	result, err := buildFileMapFromTorrents(fsops.HostPaths,
-		[]qbt.Torrent{
-			{Hash: "stable", SavePath: root, State: qbt.TorrentStatePausedUp},
-			{Hash: "allocating", SavePath: root, State: qbt.TorrentStateAllocating},
+		[]*qbt.Torrent{
+			{Hash: hStable, SavePath: root, State: qbt.TorrentStatePausedUp},
+			{Hash: hAllocating, SavePath: root, State: qbt.TorrentStateAllocating},
 		},
 		map[string]qbt.TorrentFiles{
-			"stable": {{Name: "movie.mkv", Size: 1}},
+			hStable: {{Name: "movie.mkv", Size: 1}},
 		},
+		false,
 	)
 	require.NoError(t, err)
 	assert.Empty(t, result.scanRoots)
 	assert.Equal(t, []string{filepath.Clean(root)}, result.skippedRoots)
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(root, "movie.mkv"))))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(root, "movie.mkv")))
 }
 
 func TestFilterCoveredScanRoots(t *testing.T) {
@@ -266,6 +283,26 @@ func TestFilterCoveredScanRoots(t *testing.T) {
 	}
 }
 
+func TestFilterCoveredScanRoots_FilesystemRoot(t *testing.T) {
+	t.Parallel()
+
+	scanRoots := []string{"/data/library", "/mnt/staging"}
+	got := filterCoveredScanRoots(fsops.SlashPaths, scanRoots, []string{"/"})
+	assert.Equal(t, []string{"/data/library", "/mnt/staging"}, got)
+
+	win := winRootTestDialect{fsops.HostPaths}
+	driveRoots := []string{`C:\data\library`, `C:\data\staging`}
+	got = filterCoveredScanRoots(win, driveRoots, []string{win.Clean(`C:\`)})
+	assert.Equal(t, []string{win.Clean(`C:\data\library`), win.Clean(`C:\data\staging`)}, got)
+
+	uncRoots := []string{`\\server\share\library`, `\\server\share\staging`}
+	wantUNC := []string{win.Clean(`\\server\share\library`), win.Clean(`\\server\share\staging`)}
+	got = filterCoveredScanRoots(win, uncRoots, []string{win.Clean(`\\server\share`)})
+	assert.Equal(t, wantUNC, got)
+	got = filterCoveredScanRoots(win, uncRoots, []string{win.Clean(`\\server\share\`)})
+	assert.Equal(t, wantUNC, got)
+}
+
 func TestMetadataIgnoreRoots(t *testing.T) {
 	t.Parallel()
 
@@ -288,7 +325,7 @@ func TestMetadataIgnoreRoots(t *testing.T) {
 	writeOldFile(t, stagedFile)
 	writeOldFile(t, orphanFile)
 
-	orphans, truncated, err := walkScanRoot(context.Background(), scanRoot, NewTorrentFileMap(fsops.HostPaths), got, 0, 100, local.NewBackend(), nil)
+	orphans, truncated, err := walkScanRoot(context.Background(), scanRoot, newTestProtected(t, fsops.HostPaths, got, NewTorrentFileMap(fsops.HostPaths)), 0, 100, local.NewBackend(), nil)
 	require.NoError(t, err)
 	assert.False(t, truncated)
 	assert.Equal(t, []string{fsops.NormalizePath(fsops.HostPaths, orphanFile)}, orphanPaths(orphans))
@@ -323,27 +360,31 @@ func TestBuildFileMapFromTorrents_ContentPathDivergesFromSavePath(t *testing.T) 
 	categoryRoot := filepath.Join(t.TempDir(), "cross-seed")
 	trackerDir := filepath.Join(categoryRoot, "tracker-name")
 	result, err := buildFileMapFromTorrents(fsops.HostPaths,
-		[]qbt.Torrent{
+		[]*qbt.Torrent{
 			{
-				Hash:        "abc123",
+				Hash:        hAbc123,
 				SavePath:    categoryRoot,
 				ContentPath: filepath.Join(trackerDir, "My.Torrent", "file1.mkv"),
 				State:       qbt.TorrentStatePausedUp,
 			},
+			{Hash: hPlain, SavePath: categoryRoot, State: qbt.TorrentStatePausedUp},
 		},
 		map[string]qbt.TorrentFiles{
-			"abc123": {
+			hAbc123: {
 				{Name: "My.Torrent/file1.mkv", Size: 1000},
 				{Name: "My.Torrent/file2.srt", Size: 100},
 			},
+			hPlain: {{Name: "plain.mkv", Size: 1}},
 		},
+		true,
 	)
 	require.NoError(t, err)
 
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(categoryRoot, "My.Torrent", "file1.mkv"))))
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(categoryRoot, "My.Torrent", "file2.srt"))))
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(trackerDir, "My.Torrent", "file1.mkv"))))
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(trackerDir, "My.Torrent", "file2.srt"))))
+	assert.Len(t, result.torrentPaths, 5)
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(categoryRoot, "My.Torrent", "file1.mkv")))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(categoryRoot, "My.Torrent", "file2.srt")))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(trackerDir, "My.Torrent", "file1.mkv")))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(trackerDir, "My.Torrent", "file2.srt")))
 	assert.Contains(t, result.scanRoots, filepath.Clean(categoryRoot))
 	assert.Contains(t, result.scanRoots, filepath.Clean(trackerDir))
 }
@@ -353,25 +394,26 @@ func TestBuildFileMapFromTorrents_FlatMultiFileContentPathStaysWithinSavePath(t 
 
 	saveRoot := filepath.Join(t.TempDir(), "downloads")
 	result, err := buildFileMapFromTorrents(fsops.HostPaths,
-		[]qbt.Torrent{
+		[]*qbt.Torrent{
 			{
-				Hash:        "flat123",
+				Hash:        hFlat123,
 				SavePath:    saveRoot,
 				ContentPath: saveRoot,
 				State:       qbt.TorrentStatePausedUp,
 			},
 		},
 		map[string]qbt.TorrentFiles{
-			"flat123": {
+			hFlat123: {
 				{Name: "movie.mkv", Size: 1000},
 				{Name: "subs/file.srt", Size: 100},
 			},
 		},
+		false,
 	)
 	require.NoError(t, err)
 
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(saveRoot, "movie.mkv"))))
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(saveRoot, "subs", "file.srt"))))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(saveRoot, "movie.mkv")))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(saveRoot, "subs", "file.srt")))
 	assert.Equal(t, []string{filepath.Clean(saveRoot)}, result.scanRoots)
 	assert.NotContains(t, result.scanRoots, filepath.Dir(saveRoot))
 }
@@ -382,35 +424,33 @@ func TestBuildFileMapFromTorrents_FlatMultiFileDivergentContentPathUsesContentRo
 	categoryRoot := filepath.Join(t.TempDir(), "cross-seed")
 	contentRoot := filepath.Join(categoryRoot, "tracker-name")
 	result, err := buildFileMapFromTorrents(fsops.HostPaths,
-		[]qbt.Torrent{
+		[]*qbt.Torrent{
 			{
-				Hash:        "flat-divergent",
+				Hash:        hFlatDivergent,
 				SavePath:    categoryRoot,
 				ContentPath: contentRoot,
 				State:       qbt.TorrentStatePausedUp,
 			},
 		},
 		map[string]qbt.TorrentFiles{
-			"flat-divergent": {
+			hFlatDivergent: {
 				{Name: "extras/poster.jpg", Size: 100},
 				{Name: "movie.mkv", Size: 1000},
 			},
 		},
+		false,
 	)
 	require.NoError(t, err)
 
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(categoryRoot, "extras", "poster.jpg"))))
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(categoryRoot, "movie.mkv"))))
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(contentRoot, "extras", "poster.jpg"))))
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(contentRoot, "movie.mkv"))))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(categoryRoot, "extras", "poster.jpg")))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(categoryRoot, "movie.mkv")))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(contentRoot, "extras", "poster.jpg")))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(contentRoot, "movie.mkv")))
 	assert.Contains(t, result.scanRoots, filepath.Clean(categoryRoot))
 	assert.Contains(t, result.scanRoots, filepath.Clean(contentRoot))
 	assert.NotContains(t, result.scanRoots, filepath.Dir(categoryRoot))
 }
 
-// Two torrents whose save paths differ only by case name the same physical
-// directory on a case-insensitive filesystem, so both spellings must resolve to
-// the same owned files. See issue #2314.
 func TestBuildFileMapFromTorrents_SavePathsDifferingOnlyByCase(t *testing.T) {
 	t.Parallel()
 
@@ -419,20 +459,20 @@ func TestBuildFileMapFromTorrents_SavePathsDifferingOnlyByCase(t *testing.T) {
 	lower := filepath.Join(categoryRoot, "trackername")
 
 	result, err := buildFileMapFromTorrents(fsops.HostPaths,
-		[]qbt.Torrent{
-			{Hash: "upper", SavePath: upper, ContentPath: filepath.Join(upper, "Show.S01"), State: qbt.TorrentStatePausedUp},
-			{Hash: "lower", SavePath: lower, ContentPath: filepath.Join(lower, "Movie.2024"), State: qbt.TorrentStatePausedUp},
+		[]*qbt.Torrent{
+			{Hash: hUpper, SavePath: upper, ContentPath: filepath.Join(upper, "Show.S01"), State: qbt.TorrentStatePausedUp},
+			{Hash: hLower, SavePath: lower, ContentPath: filepath.Join(lower, "Movie.2024"), State: qbt.TorrentStatePausedUp},
 		},
 		map[string]qbt.TorrentFiles{
-			"upper": {{Name: "Show.S01/Show.S01E01.mkv", Size: 1000}},
-			"lower": {{Name: "Movie.2024/Movie.2024.mkv", Size: 2000}},
+			hUpper: {{Name: "Show.S01/Show.S01E01.mkv", Size: 1000}},
+			hLower: {{Name: "Movie.2024/Movie.2024.mkv", Size: 2000}},
 		},
+		false,
 	)
 	require.NoError(t, err)
 
-	// Each file must be found under either spelling of its directory.
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(lower, "Show.S01", "Show.S01E01.mkv"))))
-	assert.True(t, result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(upper, "Movie.2024", "Movie.2024.mkv"))))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(lower, "Show.S01", "Show.S01E01.mkv")))
+	assert.True(t, newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(upper, "Movie.2024", "Movie.2024.mkv")))
 }
 
 func TestDedupeCaseVariantRoots(t *testing.T) {
@@ -444,21 +484,15 @@ func TestDedupeCaseVariantRoots(t *testing.T) {
 	lower := filepath.Join(base, "trackername")
 
 	if _, err := os.Lstat(lower); err == nil {
-		// Case-insensitive filesystem: one directory, two spellings, walk once.
 		assert.Equal(t, []string{upper}, dedupeCaseVariantRoots(context.Background(), []string{upper, lower}, local.NewBackend(), nil))
 		return
 	}
 
-	// Case-sensitive filesystem: nothing may be dropped, because every spelling
-	// is a directory of its own.
 	require.NoError(t, os.MkdirAll(lower, 0o755))
 	missing := filepath.Join(base, "Gone")
 	roots := []string{upper, lower, missing, strings.ToLower(missing)}
 	assert.Equal(t, roots, dedupeCaseVariantRoots(context.Background(), roots, local.NewBackend(), nil))
 
-	// A symlink whose name is a case variant of its target must not evict the
-	// target: filepath.WalkDir does not follow a symlinked scan root, so the
-	// tree would stop being scanned.
 	linked := filepath.Join(base, "Linked")
 	require.NoError(t, os.MkdirAll(linked, 0o755))
 	link := filepath.Join(base, "linked")
@@ -485,4 +519,58 @@ func TestRootIdentityChecksUseBackend(t *testing.T) {
 
 	assert.Equal(t, []string{upper}, dedupeCaseVariantRoots(t.Context(), []string{upper, lower}, backend, nil))
 	assert.Empty(t, metadataIgnoreRoots(t.Context(), []string{base, lower}, []string{upper}, backend, nil))
+}
+
+func TestDedupeCaseVariantRootsDropsExactDuplicatesWithoutIdentity(t *testing.T) {
+	noID := &fsops.LstatInfo{IsDir: true, FileIDErr: errors.New("no identity")}
+	root := "/remote/TrackerName"
+	lower := "/remote/trackername"
+	backend := &rootIdentityBackend{
+		Backend: newSlashBackend(nil, root, lower),
+		infos:   map[string]*fsops.LstatInfo{root: noID, lower: noID},
+	}
+
+	assert.Equal(t, []string{root, lower}, dedupeCaseVariantRoots(t.Context(), []string{root, lower, root}, backend, nil))
+}
+
+func TestExecuteScan_DropsExactDuplicateRootsWithoutIdentity(t *testing.T) {
+	t.Parallel()
+
+	const root = "/srv/data"
+	noID := &fsops.LstatInfo{IsDir: true, FileIDErr: errors.New("no identity")}
+	slash := newSlashBackend(map[string]int64{
+		root + "/owned.mkv":  1,
+		root + "/orphan.mkv": 2,
+	}, root)
+	identity := &rootIdentityBackend{
+		Backend: slash,
+		infos: map[string]*fsops.LstatInfo{
+			root:       noID,
+			root + "/": noID,
+		},
+	}
+	walks := &atomic.Int32{}
+	backend := &walkDirCounter{Backend: identity, walks: walks}
+
+	f := newModeFixture(t, "orphanscan-dedupe-exact-roots", models.FilesystemModeRemote, func(*models.Instance) fsops.Backend {
+		return backend
+	})
+	stubSync(f.svc).getAllTorrents = func(context.Context, int) ([]qbt.Torrent, error) {
+		return []qbt.Torrent{{Hash: hOwned, SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
+	}
+	stubSync(f.svc).getTorrentFilesBatch = func(context.Context, int, []string) (map[string]qbt.TorrentFiles, error) {
+		return map[string]qbt.TorrentFiles{hOwned: {{Name: "owned.mkv", Size: 1}}}, nil
+	}
+	stubSync(f.svc).folders(qbittorrent.InstanceFolders{DefaultSavePath: root + "/"})
+
+	settings, err := f.store.GetSettings(t.Context(), 1)
+	require.NoError(t, err)
+	settings.ScanDefaultSavePath = true
+	_, err = f.store.UpsertSettings(t.Context(), settings)
+	require.NoError(t, err)
+
+	run := f.scan(t, "manual")
+	require.Equal(t, "preview_ready", run.Status, "run error: %s", run.ErrorMessage)
+	assert.Equal(t, []string{root}, run.ScanPaths)
+	assert.Equal(t, int32(1), walks.Load())
 }

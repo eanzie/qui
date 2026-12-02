@@ -4,6 +4,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -11,9 +12,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/alexedwards/scs/v2"
 	qbt "github.com/autobrr/go-qbittorrent"
@@ -29,8 +32,10 @@ import (
 	"github.com/autobrr/qui/internal/clientmigrate"
 	"github.com/autobrr/qui/internal/config"
 	"github.com/autobrr/qui/internal/database"
+	"github.com/autobrr/qui/internal/dbinterface"
 	"github.com/autobrr/qui/internal/dodo"
 	"github.com/autobrr/qui/internal/domain"
+	"github.com/autobrr/qui/internal/experimental"
 	"github.com/autobrr/qui/internal/fsops"
 	localbackend "github.com/autobrr/qui/internal/fsops/local"
 	remotebackend "github.com/autobrr/qui/internal/fsops/remote"
@@ -41,28 +46,39 @@ import (
 	"github.com/autobrr/qui/internal/services/arr"
 	"github.com/autobrr/qui/internal/services/automations"
 	"github.com/autobrr/qui/internal/services/crossseed"
+	"github.com/autobrr/qui/internal/services/crossseed/gazellemusic"
+	"github.com/autobrr/qui/internal/services/crossseedroute"
+	"github.com/autobrr/qui/internal/services/dbshrink"
 	"github.com/autobrr/qui/internal/services/dirscan"
 	"github.com/autobrr/qui/internal/services/discscan"
 	"github.com/autobrr/qui/internal/services/externalprograms"
 	"github.com/autobrr/qui/internal/services/filesmanager"
 	"github.com/autobrr/qui/internal/services/jackett"
 	"github.com/autobrr/qui/internal/services/license"
+	"github.com/autobrr/qui/internal/services/livesamples"
+	"github.com/autobrr/qui/internal/services/lowdisk"
 	"github.com/autobrr/qui/internal/services/notifications"
 	"github.com/autobrr/qui/internal/services/orphanscan"
+	"github.com/autobrr/qui/internal/services/peeraddress"
+	"github.com/autobrr/qui/internal/services/peerclienticons"
+	"github.com/autobrr/qui/internal/services/problemreport"
 	"github.com/autobrr/qui/internal/services/reannounce"
+	"github.com/autobrr/qui/internal/services/share"
+	"github.com/autobrr/qui/internal/services/sharetracker"
+	"github.com/autobrr/qui/internal/services/systemnotice"
 	"github.com/autobrr/qui/internal/services/trackericons"
+	"github.com/autobrr/qui/internal/services/transfer"
+	"github.com/autobrr/qui/internal/services/transferhistory"
 	"github.com/autobrr/qui/internal/sqlite3store"
 	"github.com/autobrr/qui/internal/sshpool"
 	"github.com/autobrr/qui/internal/tray"
 	"github.com/autobrr/qui/internal/update"
+	"github.com/autobrr/qui/pkg/version"
 )
 
 func main() {
 	config.InitDefaultLogger(buildinfo.Version)
 
-	// Honor the UMASK env var before any command creates files/dirs, so the
-	// process umask controls the final permissions of content directories
-	// (see discussion #1704). No-op when UMASK is unset or on Windows.
 	applyUmask()
 
 	if buildinfo.Tray == "true" {
@@ -114,7 +130,6 @@ func RunServeCommand() *cobra.Command {
 
 	command.Run = func(cmd *cobra.Command, args []string) {
 		if buildinfo.Tray != "true" {
-			// On Windows the first process only supervises; the child returns here.
 			update.Supervise(nil)
 			NewApplication(configDir, dataDir, logPath, pprofFlag).runServer()
 			return
@@ -124,10 +139,7 @@ func RunServeCommand() *cobra.Command {
 		app.tray = make(chan tray.Menu, 1)
 		app.quit = make(chan struct{}, 1)
 		go app.runServer()
-		// The tray library needs the main goroutine's OS thread.
 		tray.Run(<-app.tray)
-		// Run returns after Remove, while the serve loop still shuts down. The
-		// serve loop sets the exit code: 75 asks the supervisor for a Restart.
 		select {}
 	}
 
@@ -231,22 +243,21 @@ If no --config-dir is specified, uses the OS-specific default location:
 - Linux/macOS: ~/.config/qui/config.toml
 - Windows: %APPDATA%\qui\config.toml`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// Initialize configuration
 			cfg, err := config.New(configDir, buildinfo.Version)
 			if err != nil {
 				return fmt.Errorf("failed to initialize configuration: %w", err)
 			}
 
-			// Override data directory if provided
 			if dataDir != "" {
 				cfg.SetDataDir(dataDir)
 			}
 
-			db, err := database.OpenFromConfig(cfg.Config, cfg.GetDatabasePath())
+			db, copied, err := database.OpenFromConfig(cfg.Config, cfg.GetDatabasePath(), buildinfo.Version)
 			if err != nil {
 				return fmt.Errorf("failed to initialize database: %w", err)
 			}
 			defer db.Close()
+			printPreMigrationCopyWarning(cmd.ErrOrStderr(), copied)
 
 			authService := auth.NewService(db)
 
@@ -335,11 +346,12 @@ If no --config-dir is specified, uses the OS-specific default location:
 				}
 			}
 
-			db, err := database.OpenFromConfig(cfg.Config, dbPath)
+			db, copied, err := database.OpenFromConfig(cfg.Config, dbPath, buildinfo.Version)
 			if err != nil {
 				return fmt.Errorf("failed to initialize database: %w", err)
 			}
 			defer db.Close()
+			printPreMigrationCopyWarning(cmd.ErrOrStderr(), copied)
 
 			authService := auth.NewService(db)
 
@@ -417,6 +429,7 @@ func RunUpdateCommand() *cobra.Command {
 			updater := update.NewUpdater(update.Config{
 				Repository: "autobrr/qui",
 				Version:    buildinfo.Version,
+				Channel:    func() version.Channel { return version.ChannelOf(buildinfo.Version) },
 			})
 			return updater.Run(cmd.Context())
 		},
@@ -434,40 +447,55 @@ Flags:
 
 func RunMigrateCommand() *cobra.Command {
 	var command = &cobra.Command{
-		Use:   "migrate {deluge | rtorrent | transmission} --source-dir dir --qbit-dir dir2 [--skip-backup] [--dry-run]",
-		Short: "Migrate from deluge,rtorrent or transmission to qBittorrent",
-		Long:  `Migrate torrents with state from other clients [deluge,rtorrent,transmission]`,
+		Use:   "migrate {deluge | rtorrent | transmission | utorrent} --source-dir dir --qbit-dir dir2 [--replace-path from=to] [--skip-backup] [--dry-run]",
+		Short: "Migrate from deluge, rtorrent, transmission or utorrent to qBittorrent",
+		Long:  `Migrate torrents with state from other clients [deluge,rtorrent,transmission,utorrent]`,
 		Example: `  qui migrate deluge --source-dir ~/.config/deluge/state/ --qbit-dir ~/.local/share/qBittorrent/BT_backup --dry-run
   qui migrate rtorrent --source-dir ~/.sessions --qbit-dir ~/.local/share/qBittorrent/BT_backup --dry-run
   qui migrate transmission --source-dir ~/data --qbit-dir ~/.local/share/qBittorrent/BT_backup --dry-run
+  qui migrate utorrent --source-dir %APPDATA%\uTorrent --qbit-dir %LOCALAPPDATA%\qBittorrent\BT_backup --dry-run
+  qui migrate utorrent --source-dir /mnt/uTorrent --qbit-dir /config/qBittorrent/BT_backup --replace-path 'D:\Downloads=/data' --dry-run
 `,
 		Args:      cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
-		ValidArgs: []string{string(clientmigrate.ClientTypeDeluge), string(clientmigrate.ClientTypeRTorrent), string(clientmigrate.ClientTypeTransmission)},
+		ValidArgs: []string{string(clientmigrate.ClientTypeDeluge), string(clientmigrate.ClientTypeRTorrent), string(clientmigrate.ClientTypeTransmission), string(clientmigrate.ClientTypeUTorrent)},
 	}
 
 	var (
-		sourceDir  string
-		qbitDir    string
-		dryRun     bool
-		skipBackup bool
+		sourceDir    string
+		qbitDir      string
+		dryRun       bool
+		skipBackup   bool
+		replacePaths []string
 	)
 
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "Run without importing anything")
 	command.Flags().StringVar(&sourceDir, "source-dir", "", "source client state dir (required)")
 	command.Flags().StringVar(&qbitDir, "qbit-dir", "", "qBittorrent BT_backup dir. Commonly ~/.local/share/qBittorrent/BT_backup (required)")
 	command.Flags().BoolVar(&skipBackup, "skip-backup", false, "Skip backup before import")
+	command.Flags().StringArrayVar(&replacePaths, "replace-path", nil, "Rewrite a save path prefix as from=to, e.g. 'D:\\Downloads=/data'. Repeatable, the first match wins")
 
 	_ = command.MarkFlagRequired("source-dir")
 	_ = command.MarkFlagRequired("qbit-dir")
 
 	command.RunE = func(cmd *cobra.Command, args []string) error {
 		source := args[0]
+
+		pathReplaces := make([]clientmigrate.PathReplace, 0, len(replacePaths))
+		for _, rule := range replacePaths {
+			r, err := clientmigrate.ParsePathReplace(rule)
+			if err != nil {
+				return err
+			}
+			pathReplaces = append(pathReplaces, r)
+		}
+
 		opts := clientmigrate.Options{
-			Source:     clientmigrate.ClientType(source),
-			SourceDir:  sourceDir,
-			QbitDir:    qbitDir,
-			DryRun:     dryRun,
-			SkipBackup: skipBackup,
+			Source:       clientmigrate.ClientType(source),
+			SourceDir:    sourceDir,
+			QbitDir:      qbitDir,
+			DryRun:       dryRun,
+			SkipBackup:   skipBackup,
+			PathReplaces: pathReplaces,
 		}
 
 		mig := clientmigrate.New(opts)
@@ -487,10 +515,8 @@ type Application struct {
 	dataDir   string
 	logPath   string
 	pprofFlag bool
-	// tray receives the Tray menu once qui listens, and quit carries the Tray's
-	// Quit. Both are nil outside qui-tray.exe.
-	tray chan tray.Menu
-	quit chan struct{}
+	tray      chan tray.Menu
+	quit      chan struct{}
 }
 
 func NewApplication(configDir, dataDir, logPath string, pprofFlag bool) *Application {
@@ -503,13 +529,11 @@ func NewApplication(configDir, dataDir, logPath string, pprofFlag bool) *Applica
 }
 
 func (app *Application) runServer() {
-	// Initialize configuration
 	cfg, err := config.New(app.configDir, buildinfo.Version)
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to initialize configuration")
 	}
 
-	// Override with CLI flags if provided
 	if app.dataDir != "" {
 		os.Setenv("QUI__DATA_DIR", app.dataDir)
 		cfg.SetDataDir(app.dataDir)
@@ -523,7 +547,6 @@ func (app *Application) runServer() {
 		cfg.Config.PprofEnabled = true
 	}
 	if app.tray != nil {
-		// qui-tray.exe has no console, so it keeps a log file for bug reports.
 		cfg.SetDefaultLogPath("log/qui.log")
 	}
 
@@ -549,6 +572,11 @@ func (app *Application) runServer() {
 	if err := cfg.Config.NormalizeCORSAllowedOrigins(); err != nil {
 		log.Fatal().Err(err).Msg("Invalid corsAllowedOrigins configuration")
 	}
+	if err := cfg.Config.ValidateOIDCAllowedUser(); err != nil {
+		log.Fatal().Err(err).Msg("Invalid OIDC allowed user configuration")
+	}
+	config.WarnIfOIDCAllowedUserUnset(cfg.Config)
+	experimentalFeatures := experimental.New(cfg.Config.ExperimentalFeatures)
 
 	trackerIconService, err := trackericons.NewService(cfg.GetDataDir(), buildinfo.UserAgent)
 	if err != nil {
@@ -558,16 +586,20 @@ func (app *Application) runServer() {
 	if !cfg.Config.TrackerIconsFetchEnabled {
 		log.Info().Msg("Tracker icon remote fetching disabled by configuration")
 	}
-	// Make tracker icon service globally accessible for background fetching
 	trackericons.SetGlobal(trackerIconService)
 
-	// Ensure the custom themes directory exists so users have a place to drop
-	// sideloaded *.css files. Non-fatal: the themes handler also ensures lazily.
+	peerClientIconService, err := peerclienticons.NewService(cfg.GetDataDir(), buildinfo.UserAgent, peerclienticons.Icons)
+	if err != nil {
+		log.Fatal().Err(err).Msg("Failed to prepare peer client icon cache")
+	}
+	peerClientIconService.SetFetchEnabled(cfg.Config.TrackerIconsFetchEnabled)
+
 	if themesDir, err := cfg.EnsureCustomThemesDir(); err != nil {
 		log.Warn().Err(err).Str("dir", themesDir).Msg("Failed to create custom themes directory")
 	}
 	cfg.RegisterReloadListener(func(conf *domain.Config) {
 		trackericons.SetFetchEnabled(conf.TrackerIconsFetchEnabled)
+		peerClientIconService.SetFetchEnabled(conf.TrackerIconsFetchEnabled)
 		log.Debug().Bool("enabled", conf.TrackerIconsFetchEnabled).Msg("Tracker icon fetch setting updated")
 	})
 
@@ -584,14 +616,13 @@ func (app *Application) runServer() {
 		Str("base_url", dodoClient.BaseURL()).
 		Msg("Initialized Dodo Payments client")
 
-	// Initialize database
-	db, err := database.OpenFromConfig(cfg.Config, cfg.GetDatabasePath())
+	db, preMigrationCopy, err := database.OpenFromConfig(cfg.Config, cfg.GetDatabasePath(), buildinfo.Version)
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to initialize database")
 	}
 	defer db.Close()
+	startupShrink, shrinkRan := db.RunPendingShrink(context.Background())
 
-	// Initialize stores
 	licenseRepo := database.NewLicenseRepo(db)
 	encryptionKey := cfg.GetEncryptionKey()
 	legacyEncryptionKey := models.WithLegacyEncryptionKey(cfg.GetLegacyEncryptionKey())
@@ -615,6 +646,14 @@ func (app *Application) runServer() {
 	logExclusionsStore := models.NewLogExclusionsStore(db)
 
 	clientAPIKeyStore := models.NewClientAPIKeyStore(db)
+	problemReportStore, err := models.NewProblemReportStore(db, encryptionKey)
+	if err != nil {
+		log.Fatal().Err(err).Msg("Failed to initialize problem report store")
+	}
+	storedSecrets, err := models.NewStoredSecretReader(db, encryptionKey, legacyEncryptionKey)
+	if err != nil {
+		log.Fatal().Err(err).Msg("Failed to initialize the stored secret reader")
+	}
 	externalProgramStore := models.NewExternalProgramStore(db)
 	arrInstanceStore, err := models.NewArrInstanceStore(db, encryptionKey, legacyEncryptionKey)
 	if err != nil {
@@ -623,7 +662,6 @@ func (app *Application) runServer() {
 	arrIDCacheStore := models.NewArrIDCacheStore(db)
 	errorStore := models.NewInstanceErrorStore(db)
 
-	// Initialize services
 	authService := auth.NewService(db)
 	licenseService := license.NewLicenseService(licenseRepo, dodoClient, cfg.GetConfigDir())
 
@@ -632,21 +670,45 @@ func (app *Application) runServer() {
 		checker.StartPeriodicChecks(context.Background())
 	}()
 
-	// Initialize qBittorrent client pool
 	clientPool, err := qbittorrent.NewClientPool(instanceStore, errorStore, time.Duration(cfg.Config.QbittorrentTimeout)*time.Second)
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to initialize client pool")
 	}
 	defer clientPool.Close()
 
-	// Initialize managers
 	syncManager := qbittorrent.NewSyncManager(clientPool, trackerCustomizationStore)
+	syncManager.SetUnregisteredSinceStore(models.NewUnregisteredSinceStore(db))
+	transfers, err := transfer.NewStore(context.Background(), db)
+	if err != nil {
+		log.Fatal().Err(err).Msg("Failed to load the Transfer records")
+	}
+	syncManager.SetHelperTorrents(transfers)
+	syncManager.SetHolds(transfers)
 
-	// Initialize files manager for caching torrent file information
-	filesManagerService := filesmanager.NewService(db) // implements qbittorrent.FilesManager
+	notificationTargetStore := models.NewNotificationTargetStore(db)
+	notificationService := notifications.NewService(notificationTargetStore, instanceStore, log.Logger.With().Str("module", "notifications").Logger())
+	notificationCtx, notificationCancel := context.WithCancel(context.Background())
+	defer notificationCancel()
+	if notificationService != nil {
+		notificationService.Start(notificationCtx)
+	}
+	systemNotices := systemnotice.New(notificationService)
+	reportPreMigrationCopy(systemNotices, preMigrationCopy)
+	lowDiskCtx, lowDiskCancel := context.WithCancel(context.Background())
+	defer lowDiskCancel()
+	go lowdisk.New(db, systemNotices).Run(lowDiskCtx)
+	transferHistory := transferhistory.New(db, trackerCustomizationStore, systemNotices)
+	transferHistoryAdapter := transferhistory.NewAdapter(transferHistory, syncManager)
+	clientPool.AddSyncEventSink(transferHistoryAdapter)
+	syncManager.SetDeleteNoter(transferHistoryAdapter)
+	liveSamples := livesamples.New(clientPool)
+	liveSamplesCtx, liveSamplesCancel := context.WithCancel(context.Background())
+	defer liveSamplesCancel()
+	go liveSamples.Run(liveSamplesCtx)
+
+	filesManagerService := filesmanager.NewService(db)
 	syncManager.SetFilesManager(filesManagerService)
 
-	// Start background orphan cleanup for torrent files cache
 	filesCleanupCtx, filesCleanupCancel := context.WithCancel(context.Background())
 	defer filesCleanupCancel()
 	filesManagerService.StartOrphanCleanup(filesCleanupCtx,
@@ -654,13 +716,11 @@ func (app *Application) runServer() {
 		&torrentHashAdapter{syncManager: syncManager},
 	)
 
-	// Initialize Torznab indexer store
 	torznabIndexerStore, err := models.NewTorznabIndexerStore(db, encryptionKey, legacyEncryptionKey)
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to initialize torznab indexer store")
 	}
 
-	// Initialize Torznab torrent cache, search cache and Jackett/Torznab service
 	torznabTorrentCache := models.NewTorznabTorrentCacheStore(db)
 	torznabSearchCache := models.NewTorznabSearchCacheStore(db)
 	cacheTTL := jackett.DefaultSearchCacheTTL
@@ -684,46 +744,29 @@ func (app *Application) runServer() {
 		jackett.WithSearchCache(torznabSearchCache, jackett.SearchCacheConfig{
 			TTL: cacheTTL,
 		}),
-		jackett.WithSearchHistory(0),   // Use default capacity (500 entries)
-		jackett.WithIndexerOutcomes(0), // Use default capacity (1000 entries)
+		jackett.WithSearchHistory(0),
+		jackett.WithIndexerOutcomes(0),
 	)
 	log.Info().Msg("Torznab/Jackett service initialized")
 
-	// Initialize ARR service for Sonarr/Radarr ID lookup
 	arrService := arr.NewService(arrInstanceStore, arrIDCacheStore)
 	log.Info().Msg("ARR service initialized")
 
-	// Initialize automation activity store and external programs service
 	automationActivityStore := models.NewAutomationActivityStore(db)
 	externalProgramService := externalprograms.NewService(externalProgramStore, automationActivityStore, cfg.Config)
-	notificationTargetStore := models.NewNotificationTargetStore(db)
-	notificationService := notifications.NewService(notificationTargetStore, instanceStore, log.Logger.With().Str("module", "notifications").Logger())
-	notificationCtx, notificationCancel := context.WithCancel(context.Background())
-	defer notificationCancel()
-	if notificationService != nil {
-		notificationService.Start(notificationCtx)
-	}
+	externalProgramService.SetHelperTorrents(transfers)
 
-	// activityHub fans qui-owned server events (reannounce, scans, cross-seed,
-	// backups, automations, indexer activity, etc.) onto the SSE stream so the
-	// frontend can stop polling those endpoints. Background services publish to it;
-	// the StreamManager (wired via api.Dependencies) forwards events to clients.
 	activityHub := activity.NewHub()
 	defer activityHub.Close()
 
-	// Wire services constructed earlier (before the hub) as activity publishers.
 	trackerIconService.SetActivityPublisher(activityHub)
 	jackettService.SetActivityPublisher(activityHub)
 
-	// Initialize cross-seed automation store and service
 	crossSeedStore, err := models.NewCrossSeedStore(db, encryptionKey, legacyEncryptionKey)
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to initialize cross-seed store")
 	}
 
-	// Runs once the four credential stores exist rather than next to each one.
-	// Placement is free: consumers built earlier decrypt either format through
-	// the legacy key, and nothing before this point writes a credential column.
 	rewriteLegacyCredentials(context.Background(), []legacyCredentialStore{
 		{table: "instances", store: instanceStore},
 		{table: "arr_instances", store: arrInstanceStore},
@@ -733,41 +776,58 @@ func (app *Application) runServer() {
 	instanceCrossSeedCompletionStore := models.NewInstanceCrossSeedCompletionStore(db)
 	crossSeedBlocklistStore := models.NewCrossSeedBlocklistStore(db)
 	seasonPackRunStore := models.NewSeasonPackRunStore(db)
-	crossSeedService := crossseed.NewService(
-		instanceStore,
-		syncManager,
-		filesManagerService,
-		crossSeedStore,
-		crossSeedBlocklistStore,
-		jackettService,
-		arrService,
-		externalProgramStore,
-		externalProgramService,
-		instanceCrossSeedCompletionStore,
-		trackerCustomizationStore,
-		notificationService,
-		cfg.Config.CrossSeedRecoverErroredTorrents,
-		seasonPackRunStore,
-		crossSeedStore.GetSeasonPackTVDBCredentialsUpdatedAt,
-		crossSeedStore.GetDecryptedSeasonPackTVDBCredentials,
-	)
-	crossSeedService.SetActivityPublisher(activityHub)
-	crossSeedService.SetMediaIDCacheStore(models.NewMediaIDCacheStore(db))
-	reannounceService := reannounce.NewService(reannounce.DefaultConfig(), instanceStore, instanceReannounceStore, reannounceSettingsCache, clientPool, syncManager)
-	reannounceService.SetActivityPublisher(activityHub)
-
+	settler := crossseed.NewSettler(syncManager, seasonPackRunStore)
+	settleCtx, settleCancel := context.WithCancel(context.Background())
+	defer settleCancel()
+	settler.Start(settleCtx)
 	sshPool := sshpool.NewPool(sshpool.NewDialer(instanceStore))
 	backendPool := fsops.NewPoolWithRemote(instanceStore, localbackend.NewBackend(), func(inst *models.Instance) fsops.Backend {
 		return remotebackend.New(sshPool, inst)
 	})
-	crossSeedService.SetBackendPool(backendPool)
+	crossSeedRoutes := crossseedroute.NewService(models.NewCrossSeedRouteStore(db), instanceStore, clientPool, syncManager, backendPool)
+	crossSeedService := crossseed.NewService(crossseed.Parts{
+		Instances:              instanceStore,
+		Sync:                   syncManager,
+		FilesManager:           filesManagerService,
+		CrossSeedStore:         crossSeedStore,
+		Settings:               crossSeedStore,
+		Blocklist:              crossSeedBlocklistStore,
+		Torznab:                jackettService,
+		Arr:                    arrService,
+		ExternalProgramStore:   externalProgramStore,
+		ProgramRunner:          externalProgramService,
+		CompletionStore:        instanceCrossSeedCompletionStore,
+		TrackerCustomizations:  trackerCustomizationStore,
+		Notifier:               notificationService,
+		SystemNotices:          systemNotices,
+		RecoverErroredTorrents: cfg.Config.CrossSeedRecoverErroredTorrents,
+		SeasonPackRuns:         seasonPackRunStore,
+		Settler:                settler,
+		MetadataCredsRevision:  crossSeedStore.GetSeasonPackTVDBCredentialsUpdatedAt,
+		MetadataCredentials:    crossSeedStore.GetDecryptedSeasonPackTVDBCredentials,
+		MetadataTransport:      http.DefaultTransport,
+		GazelleRoute:           gazellemusic.SiteRoute,
+		HelperTorrents:         transfers,
+		MediaIDCache:           models.NewMediaIDCacheStore(db),
+		BackendPool:            backendPool,
+		CrossSeedRoutes:        crossSeedRoutes,
+		Activity:               activityHub,
+	})
+	reannounceService := reannounce.NewService(reannounce.DefaultConfig(), instanceStore, instanceReannounceStore, reannounceSettingsCache, clientPool, syncManager)
+	reannounceService.SetActivityPublisher(activityHub)
+	reannounceService.SetHelperTorrents(transfers)
 
 	automationService := automations.NewService(automations.DefaultConfig(), instanceStore, automationStore, automationActivityStore, trackerCustomizationStore, syncManager, notificationService, externalProgramService, crossSeedService, backendPool)
 	automationService.SetActivityPublisher(activityHub)
+	automationService.SetCrossSeedRoutes(crossSeedRoutes)
+	automationService.SetClaimedTorrents(transfers)
+	automationService.SetPendingDeleteStore(models.NewPendingDeleteStore(db))
 
 	orphanScanStore := models.NewOrphanScanStore(db)
 	orphanScanService := orphanscan.NewService(orphanscan.DefaultConfig(), instanceStore, orphanScanStore, syncManager, notificationService, backendPool)
 	orphanScanService.SetActivityPublisher(activityHub)
+	orphanScanService.SetCrossSeedRoutes(crossSeedRoutes)
+	orphanScanService.SetTransfers(transfers)
 
 	folderCleanup := qbittorrent.NewFolderCleanup(backendPool, syncManager, orphanScanService)
 	syncManager.SetFolderCleanup(folderCleanup)
@@ -778,25 +838,57 @@ func (app *Application) runServer() {
 	discScanService.SetActivityPublisher(activityHub)
 
 	dirScanStore := models.NewDirScanStore(db)
-	dirScanService := dirscan.NewService(dirscan.DefaultConfig(), dirScanStore, crossSeedStore, instanceStore, syncManager, jackettService, arrService, trackerCustomizationStore, notificationService, backendPool, crossSeedBlocklistStore)
+	dirScanService := dirscan.NewService(dirscan.DefaultConfig(), dirScanStore, crossSeedStore, syncManager, jackettService, arrService, trackerCustomizationStore, notificationService, backendPool, crossSeedService.Adder())
 	dirScanService.SetActivityPublisher(activityHub)
+	dirScanService.SetCrossSeedRoutes(crossSeedRoutes)
+	dirScanService.SetTransfers(transfers)
+
+	peerAddresses := peeraddress.New(instanceStore, syncManager)
+	transferService := transfer.NewService(context.Background(), transfer.Deps{
+		Store:      transfers,
+		Instances:  instanceStore,
+		Sync:       syncManager,
+		Files:      backendPool,
+		Groups:     crossSeedService,
+		Routes:     crossSeedRoutes,
+		CrossSeeds: crossSeedService,
+		Peers:      peerAddresses,
+		Notifier:   notificationService,
+		Config:     transfer.DefaultConfig(),
+	})
+	automationService.SetExportRunner(transferService)
+	automationService.SetTransferRunner(transferService)
+	shareService := share.NewService(share.Deps{
+		Store:           share.NewStore(db),
+		Settings:        share.NewSettingsStore(db),
+		TrackerSettings: sharetracker.NewSettingsStore(db),
+		Helpers:         transfers,
+		Instances:       instanceStore,
+		Sync:            syncManager,
+		Peers:           peerAddresses,
+		Config:          share.DefaultConfig(),
+	})
+	syncManager.SetShareEnder(shareService)
+	shareCtx, shareCancel := context.WithCancel(context.Background())
+	defer shareCancel()
+	go shareService.Run(shareCtx)
 
 	arrSeedStore := models.NewArrSeedStore(db)
 	crossSeedService.InitArrSeed(arrSeedStore, arrInstanceStore)
 
 	syncManager.SetTorrentCompletionHandler(func(ctx context.Context, instanceID int, torrent qbt.Torrent) {
-		crossSeedService.HandleTorrentCompletion(ctx, instanceID, torrent)
 		notificationService.Notify(ctx, buildTorrentCompletedEvent(syncManager, instanceID, torrent))
-	})
+	}, crossSeedService.HandleTorrentCompletion)
 
-	syncManager.SetTorrentAddedHandler(func(ctx context.Context, instanceID int, torrent qbt.Torrent) {
-		notifyTorrentAddedWithDelay(ctx, syncManager, notificationService, instanceID, torrent)
+	syncManager.SetTorrentAddedHandler(func(ctx context.Context, instanceID int, torrents []*qbt.Torrent) {
+		notifyTorrentsAddedAfter(ctx, syncManager, notificationService, instanceID, torrents, torrentAddedNotificationDelay)
 	})
 
 	automationCtx, automationCancel := context.WithCancel(context.Background())
 	defer func() {
 		automationCancel()
 		crossSeedService.StopAutomation()
+		crossSeedService.StopCopyGroups()
 	}()
 	partialPoolCtx, partialPoolCancel := context.WithCancel(context.Background())
 	partialPoolDone := make(chan struct{})
@@ -835,7 +927,16 @@ func (app *Application) runServer() {
 	backupService.Start(context.Background())
 	defer backupService.Stop()
 
-	updateService := update.NewService(log.Logger, cfg.Config.CheckForUpdates, buildinfo.Version, buildinfo.UserAgent)
+	updateSettingsStore := models.NewUpdateSettingsStore(db)
+	updateChannel, err := updateSettingsStore.Channel(context.Background())
+	if err != nil {
+		log.Error().Err(err).Msg("could not read the update channel, so qui checks the channel of its build")
+	}
+	whatsNewPromptStore := models.NewWhatsNewPromptStore(db)
+	if err := whatsNewPromptStore.RecordStart(context.Background(), buildinfo.Version, db.FreshInstall()); err != nil {
+		log.Error().Err(err).Msg("could not record the running version, so no What's new prompt shows for it")
+	}
+	updateService := update.NewService(log.Logger, cfg.Config.CheckForUpdates, buildinfo.Version, buildinfo.UserAgent, cmp.Or(updateChannel, version.ChannelOf(buildinfo.Version)))
 	cfg.RegisterReloadListener(func(conf *domain.Config) {
 		updateService.SetEnabled(conf.CheckForUpdates)
 	})
@@ -843,7 +944,6 @@ func (app *Application) runServer() {
 	defer cancelUpdate()
 	updateService.Start(updateCtx)
 
-	// Initialize client connections for all active instances on startup
 	go func() {
 		listCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		instances, err := instanceStore.List(listCtx)
@@ -854,7 +954,6 @@ func (app *Application) runServer() {
 			return
 		}
 
-		// Connect to instances in parallel with separate timeouts
 		for _, instance := range instances {
 			if !instance.IsActive {
 				log.Debug().
@@ -865,12 +964,9 @@ func (app *Application) runServer() {
 			}
 
 			go func(instanceID int) {
-				// Use separate context for each connection attempt with longer timeout
 				connCtx, connCancel := context.WithTimeout(context.Background(), 60*time.Second)
 				defer connCancel()
 
-				// Trigger connection by trying to get client
-				// This will populate the pool for GetClientOffline calls
 				if _, err := clientPool.GetClient(connCtx, instanceID); err != nil {
 					log.Debug().Err(err).Int("instanceID", instanceID).Msg("Failed to connect to instance on startup")
 				}
@@ -878,10 +974,9 @@ func (app *Application) runServer() {
 		}
 	}()
 
-	// Initialize session manager
 	sessionManager := scs.New()
 	sessionManager.Store = sqlite3store.New(db)
-	sessionManager.Lifetime = 24 * time.Hour * 30 // 30 days
+	sessionManager.Lifetime = 24 * time.Hour * 30
 	sessionManager.Cookie.Name = "qui_user_session"
 	sessionManager.Cookie.HttpOnly = true
 	sessionManager.Cookie.SameSite = http.SameSiteLaxMode
@@ -891,15 +986,52 @@ func (app *Application) runServer() {
 
 	updateInputs := update.Measure(log.Logger, cfg.Config.DisableSelfUpdate, buildinfo.Version)
 	restarter := update.NewRestarter(updateInputs.BinaryPath)
+	updateAvailability := update.Decide(updateInputs)
+	var shrinkRestarter dbshrink.Restarter
+	if updateAvailability.Restart {
+		shrinkRestarter = restarter
+	}
+	databaseShrink := dbshrink.New(db, systemNotices, shrinkRestarter)
+	if shrinkRan {
+		databaseShrink.Report(startupShrink)
+	}
 	selfUpdater := update.NewUpdater(update.Config{
 		Repository: "autobrr/qui",
 		Version:    buildinfo.Version,
 		BinaryPath: updateInputs.BinaryPath,
+		Channel:    updateService.Channel,
 	})
 
-	// Start server in goroutine
+	startedAt := time.Now().UTC()
+	problemReports := problemreport.NewService(cfg.Config.ProblemReportsURL, &http.Client{}, problemReportStore, problemreport.Sources{
+		Qui: func() problemreport.QuiFacts {
+			return problemreport.QuiFacts{
+				Version:              buildinfo.Version,
+				Commit:               buildinfo.Commit,
+				StartedAt:            startedAt,
+				OS:                   runtime.GOOS,
+				Arch:                 runtime.GOARCH,
+				AppContainer:         updateInputs.AppContainer,
+				Database:             dbinterface.DialectOf(db),
+				LogLevel:             cfg.Config.LogLevel,
+				ExperimentalFeatures: experimentalFeatures.Names(),
+			}
+		},
+		Instances: instanceStore,
+		Pool:      clientPool,
+		Notices:   systemNotices,
+		Logs:      cfg.GetLogManager().GetHub(),
+		Releases:  updateService,
+		Search:    crossSeedService,
+		Secrets: problemreport.StoreSecrets{
+			Stored: storedSecrets,
+			Config: func() *domain.Config { return cfg.Config.Live() },
+		},
+	})
+
 	httpServer := api.NewServer(&api.Dependencies{
 		Config:                           cfg,
+		Experimental:                     experimentalFeatures,
 		Version:                          buildinfo.Version,
 		AuthService:                      authService,
 		SessionManager:                   sessionManager,
@@ -914,10 +1046,11 @@ func (app *Application) runServer() {
 		SyncManager:                      syncManager,
 		LicenseService:                   licenseService,
 		UpdateService:                    updateService,
-		UpdateAvailability:               update.Decide(updateInputs),
+		UpdateAvailability:               updateAvailability,
 		Restarter:                        restarter,
 		SelfUpdater:                      selfUpdater,
 		TrackerIconService:               trackerIconService,
+		PeerClientIconService:            peerClientIconService,
 		BackupService:                    backupService,
 		FilesManager:                     filesManagerService,
 		CrossSeedService:                 crossSeedService,
@@ -928,6 +1061,8 @@ func (app *Application) runServer() {
 		AutomationService:                automationService,
 		TrackerCustomizationStore:        trackerCustomizationStore,
 		DashboardSettingsStore:           dashboardSettingsStore,
+		UpdateSettingsStore:              updateSettingsStore,
+		WhatsNewPromptStore:              whatsNewPromptStore,
 		ClientSettingsStore:              clientSettingsStore,
 		ThemeSettingsStore:               themeSettingsStore,
 		FilterViewStore:                  filterViewStore,
@@ -936,10 +1071,19 @@ func (app *Application) runServer() {
 		NotificationService:              notificationService,
 		InstanceCrossSeedCompletionStore: instanceCrossSeedCompletionStore,
 		SeasonPackRunStore:               seasonPackRunStore,
+		CrossSeedRoutes:                  crossSeedRoutes,
+		Transfers:                        transfers,
+		TransferService:                  transferService,
 		OrphanScanStore:                  orphanScanStore,
 		OrphanScanService:                orphanScanService,
 		DiscScanStore:                    discScanStore,
 		DiscScanService:                  discScanService,
+		TransferHistory:                  transferHistory,
+		LiveSamples:                      liveSamples,
+		SystemNotices:                    systemNotices,
+		DatabaseShrink:                   databaseShrink,
+		ProblemReports:                   problemReports,
+		StartedAt:                        startedAt,
 		BackendPool:                      backendPool,
 		SSHPool:                          sshPool,
 		DirScanService:                   dirScanService,
@@ -947,13 +1091,13 @@ func (app *Application) runServer() {
 		ArrInstanceStore:                 arrInstanceStore,
 		ArrService:                       arrService,
 		ActivityHub:                      activityHub,
+		ShareService:                     shareService,
 	})
 
-	// Reconcile any cross-seed runs left in 'running' status from a previous crash/restart.
-	// Use a short timeout so a locked DB can't hang startup.
 	reconcileCtx, reconcileCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer reconcileCancel()
 	crossSeedService.ReconcileInterruptedRuns(reconcileCtx)
+	crossSeedService.StartHeldTitles(automationCtx, syncManager, clientPool, crossseed.NewArrAlternateTitles(arrService))
 
 	errorChannel := make(chan error)
 	serverReady := make(chan struct{}, 1)
@@ -966,6 +1110,8 @@ func (app *Application) runServer() {
 	select {
 	case <-serverReady:
 		crossSeedService.StartAutomation(automationCtx)
+		clientPool.AddSyncEventSink(crossSeedService.CopyGroupsSyncSink())
+		crossSeedService.StartCopyGroups(automationCtx)
 		go func() {
 			defer close(partialPoolDone)
 			crossSeedService.RunPartialPoolCoordinator(partialPoolCtx)
@@ -978,9 +1124,8 @@ func (app *Application) runServer() {
 	}
 
 	if cfg.Config.MetricsEnabled {
-		metricsManager := metrics.NewMetricsManager(syncManager, clientPool, trackerCustomizationStore)
+		metricsManager := metrics.NewMetricsManager(syncManager, clientPool, trackerCustomizationStore, crossSeedService.MetricsCollectors()...)
 
-		// Start metrics server on separate port
 		go func() {
 			metricsServer := metrics.NewMetricsServer(
 				metricsManager,
@@ -993,11 +1138,7 @@ func (app *Application) runServer() {
 		}()
 	}
 
-	// Start profiling server if enabled
 	if cfg.Config.PprofEnabled {
-		// Bind to loopback by default so pprof never collides with another listener
-		// sharing the network namespace (e.g. a Tailscale sidecar already serving
-		// :6060) and is not exposed on a wildcard address. Override with QUI__PPROF_ADDR.
 		pprofAddr := cfg.Config.PprofAddr
 		if pprofAddr == "" {
 			pprofAddr = "127.0.0.1:6060"
@@ -1015,11 +1156,9 @@ func (app *Application) runServer() {
 		}()
 	}
 
-	// Wait for interrupt signal to gracefully shutdown the server
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM)
 
-	// Graceful shutdown with timeout. A Restart runs the same steps as SIGTERM.
 	shutdown := func() error {
 		tray.Remove()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1031,18 +1170,21 @@ func (app *Application) runServer() {
 			log.Error().Msg("timed out waiting for partial completion coordinator shutdown")
 		}
 
-		// Deferred so it also runs when Shutdown returns an error. Stop
-		// ignores snapshots a request still hands in.
+		if err := transferHistoryAdapter.Shutdown(ctx); err != nil {
+			log.Error().Err(err).Msg("failed to write the transfer history at shutdown")
+		}
+
 		defer folderCleanup.Stop()
 		if err := httpServer.Shutdown(ctx); err != nil {
 			return err
 		}
 
-		// Closed here because os.Exit below means a defer would never fire. A
-		// job's next read gets ErrConnectionLost with ErrPoolClosed in its
-		// chain, a read in flight gets ErrConnectionLost, and either ends with
-		// the process.
-		sshPool.Close()
+		transfersStopped := transferService.Close(ctx) == nil
+		shareCancel()
+		shareService.Close()
+		if transfersStopped {
+			sshPool.Close()
+		}
 		return nil
 	}
 
@@ -1065,7 +1207,6 @@ func (app *Application) runServer() {
 	os.Exit(0)
 }
 
-// instanceListerAdapter implements filesmanager.InstanceLister
 type instanceListerAdapter struct {
 	store *models.InstanceStore
 }
@@ -1075,7 +1216,6 @@ func (a *instanceListerAdapter) ListInstanceIDs(ctx context.Context) ([]int, err
 	if err != nil {
 		return nil, fmt.Errorf("list instances: %w", err)
 	}
-	// Only return active instances - disabled ones can't be queried for current hashes
 	ids := make([]int, 0, len(instances))
 	for _, inst := range instances {
 		if inst.IsActive {
@@ -1085,25 +1225,22 @@ func (a *instanceListerAdapter) ListInstanceIDs(ctx context.Context) ([]int, err
 	return ids, nil
 }
 
-// torrentHashAdapter implements filesmanager.TorrentHashProvider
 type torrentHashAdapter struct {
 	syncManager *qbittorrent.SyncManager
 }
 
 func (a *torrentHashAdapter) GetAllTorrentHashes(ctx context.Context, instanceID int) ([]string, error) {
-	torrents, err := a.syncManager.GetAllTorrents(ctx, instanceID)
+	torrents, err := a.syncManager.GetTorrentRefs(ctx, instanceID, qbittorrent.TorrentRefFilter{WithHelperTorrents: true})
 	if err != nil {
 		return nil, fmt.Errorf("get torrents: %w", err)
 	}
 	hashes := make([]string, len(torrents))
-	for i := range torrents {
-		hashes[i] = torrents[i].Hash
+	for i, torrent := range torrents {
+		hashes[i] = torrent.Hash
 	}
 	return hashes, nil
 }
 
-// legacyCredentialRewriter is implemented by every store that seals credentials
-// with the key derived from sessionSecret.
 type legacyCredentialRewriter interface {
 	RewriteLegacyCredentials(ctx context.Context) (int, error)
 }
@@ -1113,9 +1250,6 @@ type legacyCredentialStore struct {
 	store legacyCredentialRewriter
 }
 
-// rewriteLegacyCredentials moves stored credentials to the versioned ciphertext
-// format. A failure leaves readable legacy rows behind, so it logs the rows that
-// did commit and lets startup continue.
 func rewriteLegacyCredentials(ctx context.Context, stores []legacyCredentialStore) {
 	for _, s := range stores {
 		rewritten, err := s.store.RewriteLegacyCredentials(ctx)

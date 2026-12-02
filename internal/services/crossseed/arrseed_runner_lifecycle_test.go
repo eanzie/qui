@@ -73,7 +73,7 @@ func newTestRunnerWithDB(t *testing.T) (*ArrSeedRunner, *models.ArrSeedStore, *m
 	t.Helper()
 
 	dbPath := filepath.Join(t.TempDir(), "lifecycle_test.db")
-	db, err := database.New(dbPath)
+	db, err := database.New(dbPath, "")
 	if err != nil {
 		t.Fatalf("database.New: %v", err)
 	}

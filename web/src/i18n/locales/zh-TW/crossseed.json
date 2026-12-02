@@ -13,6 +13,7 @@
     "seededSearch": {
       "gazelleFullDescription": "Gazelle 會對每個源種子檢查 RED/OPS。Torznab 查詢已選擇的非 OPS/RED 索引器。",
       "gazellePartialDescription": "Gazelle 會對每個源種子檢查已配置的站點。Torznab 查詢已選擇的索引器。",
+      "pickedDescription": "每次搜尋只查詢已選擇的站點。",
       "noGazelleDescription": "沒有 Gazelle，所有匹配依賴 Torznab 索引器。"
     }
   },
@@ -41,11 +42,12 @@
     "enableSwitch": "啟用 RSS 自動化",
     "intervalLabel": "RSS 執行間隔（分鐘）",
     "intervalTooltip": "自動化每次執行時會處理每個已啟用 Torznab 索引器的完整訂閱源。最小間隔為 {{min}} 分鐘，以避免對索引器造成過多請求。",
-    "targetInstances": "目標實例",
+    "instancesToSearch": "要搜尋的實例",
+    "instancesToSearchHelp": "RSS 自動化會在這些實例的種子中尋找相符項目。當實例有輔種實例時，qui 會把在該實例上找到的輔種新增到對應的輔種實例。",
     "selectInstances": "選擇 qBittorrent 實例",
     "noActiveInstances": "沒有可用的活躍實例",
     "noInstancesAvailable": "沒有可用的實例。",
-    "pickInstance": "請選擇至少一個實例來接收輔種。",
+    "pickInstance": "請選擇至少一個要搜尋的實例。",
     "instancesSelected": "已選擇 {{count}} 個實例。",
     "targetIndexers": "目標索引器",
     "allEnabledIndexers": "所有已啟用的索引器（留空表示全部）",
@@ -56,13 +58,13 @@
     "includeCategories": "包含分類",
     "allCategories": "所有分類（留空表示全部）",
     "typeToAddCategories": "輸入以新增分類",
-    "selectInstancesToLoadCategories": "選擇目標實例以載入分類",
+    "selectInstancesToLoadCategories": "選擇要搜尋的實例以載入分類",
     "allCategoriesIncluded": "將包含所有分類。",
     "selectedCategoriesMatched": "僅匹配已選擇的 {{count}} 個分類。",
     "includeTags": "包含標籤",
     "allTags": "所有標籤（留空表示全部）",
     "typeToAddTags": "輸入以新增標籤",
-    "selectInstancesToLoadTags": "選擇目標實例以載入標籤",
+    "selectInstancesToLoadTags": "選擇要搜尋的實例以載入標籤",
     "allTagsIncluded": "將包含所有標籤。",
     "selectedTagsMatched": "僅匹配已選擇的 {{count}} 個標籤。",
     "excludeCategories": "排除分類",
@@ -83,20 +85,25 @@
     "cancel": "取消",
     "runNow": "立即執行",
     "saveSettings": "儲存 RSS 自動化設定",
-    "reset": "重置",
     "requiresTorznabIndexer": "RSS 自動化執行需要至少一個 Torznab 索引器。",
     "items": "{{count}} 個項目",
     "failedCount": "{{count}} 個失敗",
     "runError": "錯誤：{{message}}",
     "runSummary": "{{runs}} 次執行 - +{{added}}",
     "runSummaryWithFailures": "{{runs}} 次執行 - +{{added}} - {{failed}} 次失敗",
-    "runDisabledAlreadyRunning": "自動化執行已在進行中。",
     "runDisabledCooldown": "手動執行的間隔限制為 {{minutes}} 分鐘。請在 {{remaining}} 後重試。"
   },
   "webhook": {
     "title": "Webhook / autobrr",
-    "description": "篩選當 autobrr 呼叫 /apply Webhook 端點時需要檢查的本機種子。",
-    "emptyFiltersNote": "空篩選器表示檢查所有種子。如果同時配置了分類和標籤篩選器，種子必須同時匹配兩者。"
+    "description": "autobrr 透過 /check 詢問 qui 您是否有與公告匹配的種子，並透過 /apply 新增輔種。",
+    "filters": {
+      "heading": "本機種子篩選器",
+      "description": "這些篩選器針對您的本機種子，而非公告中的釋出。篩選器為空時會檢查所有種子，如果同時設定了分類和標籤篩選器，種子必須同時匹配兩者。"
+    },
+    "seasonPacksOnly": {
+      "title": "在 autobrr 中跳過單集",
+      "description": "如果您在這裡排除單集，qui 就無法用它們組裝季度包。改為在用於 qui 的 autobrr 篩選器中將 Episodes 設為 0。將 Seasons 留空，因為電影沒有季數，填寫任何值都會過濾掉電影。"
+    }
   },
   "completion": {
     "title": "完成時",
@@ -110,11 +117,8 @@
   "scan": {
     "title": "做種庫掃描",
     "description": "遍歷您在所選實例上已做種的種子，將相同內容合併為最早的副本，並對每個唯一釋出進行一次 Torznab 查詢。如果啟用了 Gazelle，還會嘗試 RED/OPS API 匹配。",
-    "runSparingly": "請謹慎使用",
-    "runSparinglyDescription": "此深度掃描會遍歷您做種的每個種子，即使有內建冷卻時間也可能對 Tracker 造成壓力。日常覆蓋請優先使用 autobrr 公告或 RSS 自動化，將手動搜尋保留給偶爾的補充掃描。",
     "intervalLabel": "種子間掃描間隔（秒）",
     "waitTimeDescription": "掃描下一個做種種子前的等待時間。最小 {{min}} 秒。",
-    "gazelleOnlyNote": " 建議 10 秒以上；這是每個種子的節奏控制，每個種子可能觸發多個 Gazelle API 呼叫。",
     "cooldownLabel": "冷卻時間（分鐘）",
     "cooldownDescription": "跳過在此時間視窗內已搜尋過的做種種子。最小 {{min}} 分鐘。",
     "skipIndividualEpisodesLabel": "跳過單集",
@@ -122,24 +126,11 @@
     "skipIndividualEpisodesAutomationOff": "季度包自動組裝已關閉。本次執行不會搜尋季度包。",
     "maxAddedAgeLabel": "種子最長新增時間（天）",
     "maxAddedAgeDescription": "跳過新增時間超過該天數的種子。0 表示不限制。從未搜尋過某個種子的索引器始終包含在內。",
-    "categories": "分類",
-    "tags": "標籤",
-    "allCategoriesAll": "所有分類（留空表示全部）",
-    "allTagsAll": "所有標籤（留空表示全部）",
-    "selectInstanceToLoadCategories": "選擇一個實例以載入分類",
-    "selectInstanceToLoadTags": "選擇一個實例以載入標籤",
-    "categoriesLoadAfterInstance": "選擇實例後載入分類；您仍可手動輸入分類名稱。",
-    "allCategoriesIncluded": "所有分類都將包含在掃描中。",
-    "selectedCategoriesScanned": "僅掃描已選擇的 {{count}} 個分類。",
-    "tagsLoadAfterInstance": "選擇實例後載入標籤；您仍可手動輸入標籤。",
-    "allTagsIncluded": "所有標籤都將包含在掃描中。",
-    "selectedTagsScanned": "僅掃描已選擇的 {{count}} 個標籤。",
     "sourceInstance": "源實例",
     "selectAnInstance": "選擇一個實例",
     "addInstanceToSearch": "新增一個實例以搜尋您已做種的種子。",
     "torznabIndexers": "Torznab 索引器",
-    "torznabIndexersNonOpsRed": "Torznab 索引器（非 OPS/RED）",
-    "torznab": "Torznab",
+    "indexersAndRedOps": "索引器和 RED/OPS 站點",
     "status": "狀態",
     "currentlyProcessing": "目前處理：",
     "progress": "進度：",
@@ -152,6 +143,7 @@
     "started": "開始時間：",
     "estCompletion": "預計完成：",
     "etaDetail": "約 {{remaining}} 個候選待處理，間隔 {{interval}} 秒",
+    "etaPace": "約 {{remaining}} 個候選待處理，每個約 {{seconds}} 秒",
     "recentRuns": "最近的執行",
     "noRunsYet": "尚無執行記錄",
     "noSearchRunsRecorded": "尚無搜尋執行記錄。",
@@ -168,20 +160,11 @@
     "failedCount": "{{count}} 個失敗",
     "runError": "錯誤：{{message}}",
     "indexers": {
-      "placeholderTorznabDisabledGazelleOnly": "Torznab 已停用（僅限 Gazelle）",
-      "placeholderTorznabDisabledEnableGazelle": "Torznab 已停用（啟用 Gazelle）",
-      "placeholderAllEnabledNonOpsRed": "所有已啟用的非 OPS/RED 索引器（留空表示全部）",
       "placeholderAllEnabled": "所有已啟用的索引器（留空表示全部）",
-      "placeholderOnlyOpsRedEnabled": "僅啟用 OPS/RED（Gazelle）",
       "placeholderNoTorznabConfigured": "未配置 Torznab 索引器",
-      "helpTorznabDisabledGazelleCheck": "Torznab 已停用。Gazelle 將為每個源種子檢查 RED/OPS。",
-      "helpTorznabDisabledEnableGazelle": "Torznab 已停用。啟用 Gazelle (OPS/RED) 以在僅 Gazelle 模式下執行做種搜尋。",
-      "helpOnlyOpsRedEnabled": "僅啟用了 OPS/RED Torznab 索引器。Torznab 在此不起作用；Gazelle 仍在檢查 RED/OPS。",
-      "helpNoNonOpsRedTorznab": "沒有非 OPS/RED 的 Torznab 索引器。Gazelle 仍將為每個源種子檢查 RED/OPS。",
       "helpNoTorznabConfigured": "未配置 Torznab 索引器。",
       "helpAllEnabledNonOpsRedQueried": "將查詢所有已啟用的非 OPS/RED Torznab 索引器。Gazelle 也會檢查 RED/OPS。",
       "helpAllEnabledTorznabQueried": "將查詢所有已啟用的 Torznab 索引器以查詢匹配項。",
-      "helpSelectedTorznabQueriedGazelle_other": "將僅查詢 {{count}} 個選定的 Torznab 索引器。Gazelle 仍在檢查 RED/OPS。",
       "helpSelectedQueried_other": "將僅查詢 {{count}} 個選定的索引器。"
     },
     "gazelleStatus": {
@@ -191,7 +174,52 @@
       "enabledRedMissingOps": "Gazelle：已啟用（已設定 RED 金鑰，缺少 OPS）",
       "enabledKeysMissing": "Gazelle：已啟用（缺少金鑰）"
     },
-    "noMessageProvided": "未提供訊息"
+    "noMessageProvided": "未提供訊息",
+    "cancelDialog": {
+      "title": "取消做種庫掃描？",
+      "description": "這會停止目前的做種庫掃描。已加入的交叉做種會保留，但不會再搜尋更多種子。"
+    },
+    "gazelleSummary": {
+      "line": "RED/OPS：{{sites}}",
+      "site": "{{name}}：已查詢 {{asked}}，相符 {{matched}}，失敗 {{failed}}",
+      "siteWithNotAsked": "{{counts}}，未查詢 {{notAsked}}（{{reasons}}）",
+      "reasonCount": "{{count}} {{reason}}",
+      "reasons": {
+        "cooldown": "最近已搜尋",
+        "sourceSite": "來自該網站",
+        "alreadySeeded": "已在做種",
+        "notMusic": "不是音樂",
+        "other": "其他"
+      }
+    },
+    "schedule": {
+      "enableLabel": "依排程執行",
+      "enableHelp": "qui 每隔幾小時使用此卡片中已儲存的設定啟動一次排程執行。排程執行只搜尋最近新增的種子，從最新的開始，並在達到搜尋上限時停止。失敗的索引器仍保持待搜尋狀態，下一次排程執行會再次查詢它。「立即執行排程」會馬上啟動一次排程執行，並重新開始計時。",
+      "intervalLabel": "執行間隔（小時）",
+      "intervalHelp": "從一次排程執行開始到下一次排程執行開始的時間。qui 重新啟動後仍保留這段時間。",
+      "maxSearchesLabel": "每次執行的最大搜尋數",
+      "maxSearchesHelp": "當這麼多種子傳送過搜尋後，排程執行停止。被冷卻時間或篩選條件略過的種子不計入。剩餘的種子等待下一次執行。",
+      "maxAgeLabel": "只搜尋最近新增的種子（天）",
+      "maxAgeHelp": "排程執行會略過新增時間早於這麼多天的每個種子，對從未搜尋過它的索引器也是如此。「開始執行」不使用此限制。",
+      "runNow": "立即執行排程",
+      "runStarted": "排程執行已啟動",
+      "runAlreadyActive": "做種庫掃描已在執行。",
+      "nextRun": "下次排程執行：{{time}}",
+      "dueNow": "排程執行現在到期",
+      "dueAfterCurrentRun": "排程執行將在目前執行結束後開始",
+      "scheduledRunActive": "排程執行正在進行。"
+    },
+    "runKind": {
+      "scheduled": "排程",
+      "manual": "手動"
+    },
+    "stoppedAtLimit_other": "已在 {{limit}} 次搜尋的上限處停止。{{count}} 個種子等待下一次執行。",
+    "runFilters": {
+      "include": "包含：{{filters}}",
+      "exclude": "排除：{{filters}}",
+      "categories": "分類 {{list}}",
+      "tags": "標籤 {{list}}"
+    }
   },
   "rules": {
     "hardlinkReflink": "硬連結 / 引用連結模式",
@@ -199,7 +227,7 @@
     "hardlinkDescription": "為輔種建立硬連結或引用連結（寫時複製）檔案樹。每個實例可獨立配置。基礎目錄必須與實例的下載路徑位於同一檔案系統。",
     "reflinkNote": " 引用連結模式允許安全輔種包含額外/缺失檔案的種子。當存在額外檔案時，qui 會觸發重新檢查；如果低於閾值，種子將保持暫停狀態以供手動審查。",
     "crossSeedMode": "輔種模式",
-    "enableLocalFilesystem": "在實例設定中啟用「本機檔案系統存取」以使用硬連結或引用連結模式。",
+    "enableLocalFilesystem": "硬連結模式需要檔案系統寫入權限：請在實例設定中啟用「本機檔案系統存取」或設定 SSH 存取。引用連結模式需要「本機檔案系統存取」。",
     "regular": "一般",
     "regularDescription": "直接使用現有檔案。速度快，無額外磁碟空間佔用。",
     "hardlink": "硬連結",
@@ -216,7 +244,7 @@
     "fallbackToRegular": "出錯時回退到一般模式",
     "fallbackDescription": "如果 {{mode}} 失敗（例如不同檔案系統），則回退到使用現有檔案的一般模式。",
     "saveChanges": "儲存更改",
-    "noLocalAccess": "無本機存取權限",
+    "noLocalAccess": "無檔案系統寫入權限",
     "seasonPack": {
       "title": "季度包",
       "description": "當 autobrr 抓取季度包時，qui 會檢查您是否已有足夠的本機資料來注入它，然後讓 qBittorrent 下載仍然缺失的內容。",
@@ -335,7 +363,6 @@
       "title": "注入後行為",
       "description": "控制輔種成功注入後的操作。",
       "seededSearchDescription": "自動繼續做種搜尋和對話方塊注入的種子",
-      "webhookDescription": "自動繼續 /apply Webhook 種子",
       "pooledPartialCompletion": "自動彙集包含額外資料的種子",
       "pooledPartialCompletionDescription": "使用現有的自動開始最大下載量，並為每個相關輔種池協調一個下載任務，以處理輔種中的額外檔案。",
       "maxAutoResumeDownload": "自動開始的最大下載量（MiB）",
@@ -361,20 +388,20 @@
       "categories": "qui 為每個新交叉做種設定的分類和標籤。"
     }
   },
+  "run": {
+    "starting": "正在啟動執行。"
+  },
   "seasonPackRuns": {
     "title": "最近的季度包執行",
     "noRunsYet": "尚無執行記錄",
-    "runsCount_other": "{{count}} 次執行",
-    "appliedCount_other": "已應用 {{count}} 個",
-    "failedCount_other": "{{count}} 個失敗",
     "filterByName": "按名稱篩選…",
-    "showSkipped": "顯示已跳過",
     "refresh": "重新整理",
     "loadError": "載入季度包執行失敗。",
     "loading": "正在載入季度包執行...",
     "noActivity": "尚無季度包 Webhook 活動。",
     "noMatches": "沒有符合篩選條件的執行。",
-    "showSkippedCount_other": "顯示 {{count}} 個已跳過",
+    "statusFilter": "狀態篩選",
+    "showAll": "顯示全部（{{total}}）",
     "coverage": "覆蓋率",
     "episodes": "單集",
     "instance": "實例",
@@ -409,16 +436,16 @@
     "settingsSaved": "設定已儲存",
     "failedToSaveSettings": "儲存設定失敗",
     "cannotEnableMode": "無法啟用 {{mode}} 模式",
-    "noLocalFilesystemAccess": "實例「{{name}}」未啟用本機檔案系統存取。",
+    "noLocalFilesystemAccess": "實例「{{name}}」無法使用此模式。硬連結模式需要本機或透過 SSH 的檔案系統寫入權限；引用連結模式需要「本機檔案系統存取」。",
     "baseDirRequired": "必須先設定基礎目錄。",
     "unknownError": "未知錯誤",
     "noIndexersConfigured": "未配置 Torznab 索引器",
-    "pickInstanceBeforeRunning": "執行 RSS 自動化前請先選擇至少一個實例來接收輔種。",
+    "pickInstanceBeforeRunning": "執行 RSS 自動化前請先選擇至少一個要搜尋的實例。",
     "enableAutomationAfterIndexers": "請在配置 Torznab 索引器後再啟用 RSS 自動化。",
-    "saveSettingsFirst": "請先儲存 RSS 自動化設定以應用更新的目標實例後再執行。",
+    "saveSettingsFirst": "請先儲存 RSS 自動化設定以套用更新的要搜尋的實例後再執行。",
     "selectInstanceToRun": "請選擇一個要執行的實例",
-    "seededSearchNeedsGazelle": "做種搜尋需要 Gazelle",
-    "enableGazelleDescription": "在停用 Torznab 的情況下執行前，請先啟用 Gazelle 匹配（OPS/RED）。",
+    "seededSearchNeedsGazelle": "所選的 RED/OPS 站點沒有 API 金鑰",
+    "enableGazelleDescription": "請在 Gazelle (OPS/RED) 設定中新增 API 金鑰，或選擇其他站點。",
     "seededSearchNeedsTorznabOrGazelle": "做種搜尋需要 Torznab 或 Gazelle",
     "configureTorznabOrGazelle": "請配置至少一個 Torznab 索引器，或為 OPS/RED 種子啟用 Gazelle 匹配。",
     "selectAtLeastOneInstance": "請為 RSS 自動化選擇至少一個實例。",
@@ -439,7 +466,6 @@
       "failed": "識別輔種失敗"
     },
     "search": {
-      "noMatches": "未找到輔種匹配",
       "noIndexers": "請配置至少一個 Torznab 索引器以搜尋輔種",
       "completedOnly": "僅已完成的種子可以輔種",
       "selectTracker": "請選擇至少一個 Tracker 以執行自訂搜尋",
@@ -456,6 +482,7 @@
       "applyFailed": "{{completedPrefix}}{{failed}} 個失敗 - 請檢視結果瞭解詳情",
       "applyCompletedUnavailable": "輔種請求已完成（詳情不可用）",
       "applyNoChanges": "未新增任何輔種",
+      "applyAlreadyInClient": "已在用戶端中",
       "applyCompletedPart": "，{{count}} 個已完成",
       "applyCompletedPrefix": "{{count}} 個已完成，"
     }
@@ -463,32 +490,58 @@
   "validation": {
     "minInterval": "最少 {{min}} 分鐘",
     "minIntervalSeconds": "最少 {{min}} 秒",
-    "minCooldown": "最少 {{min}} 分鐘"
+    "minCooldown": "最少 {{min}} 分鐘",
+    "atLeast": "最少為 {{min}}"
   },
   "blocklist": {
-    "title": "輔種封鎖清單",
     "noInstancesDescription": "新增實例以管理已封鎖的輔種 infohash。",
-    "description": "按實例阻止特定 infohash 的注入。",
     "instanceLabel": "實例",
-    "selectInstance": "選擇實例",
     "infohashLabel": "Infohash",
     "infohashPlaceholder": "例如 63e07ff523710ca268567dad344ce1e0e6b7e8a3",
     "noteLabel": "備註（可選）",
     "notePlaceholder": "為什麼要封鎖此雜湊？",
-    "add": "新增",
-    "blockedHashes": "已封鎖的雜湊",
-    "blockedHashesDescription": "條目僅應用於所選實例。",
-    "noBlockedInfohashes": "沒有已封鎖的 infohash。",
-    "tableInfohash": "Infohash",
-    "tableNote": "備註",
-    "tableAdded": "新增時間",
-    "removeAriaLabel": "從封鎖清單中移除 {{hash}}",
+    "sectionTitle": "已封鎖的種子",
+    "sectionDescription": "交叉做種永遠不會把這些種子加入此實例。",
+    "blockHash": "封鎖雜湊",
+    "emptyTitle": "沒有已封鎖的種子",
+    "emptyDescription": "可在搜尋結果或刪除對話框中封鎖交叉做種，或在此加入雜湊。",
+    "blockedAt": "封鎖於 {{date}}",
+    "copyHash": "複製雜湊",
+    "remove": "移除",
+    "removeDialog": {
+      "title": "從封鎖清單中移除？",
+      "description": "交叉做種可以再次把 {{name}} 加入 {{instance}}。"
+    },
+    "addDialog": {
+      "title": "封鎖雜湊",
+      "description": "交叉做種永遠不會把帶有此雜湊的種子加入該實例。",
+      "submit": "封鎖"
+    },
+    "editDialog": {
+      "title": "編輯備註",
+      "save": "儲存"
+    },
     "toast": {
       "addedToBlocklist": "已新增到封鎖清單",
       "removedFromBlocklist": "已從封鎖清單移除",
-      "selectAnInstance": "請選擇一個實例",
-      "invalidInfohash": "Infohash 必須為 40 或 64 個十六進位制字元"
+      "invalidInfohash": "Infohash 必須為 40 或 64 個十六進位制字元",
+      "noteSaved": "備註已儲存",
+      "hashCopied": "雜湊已複製"
     }
+  },
+  "routeConfirm": {
+    "title": "停止保護已路由的檔案？",
+    "counting": "正在統計已路由的種子…",
+    "count_other": "{{crossSeed}} 上有 {{count}} 個已路由的種子使用 {{source}} 受影響基礎資料夾中的檔案。",
+    "countUnknown": "{{crossSeed}} 無法使用，因此 {{source}} 受影響基礎資料夾中已路由種子的數量未知。",
+    "orphanScan": "{{source}} 的孤立檔案掃描將不再保護這些種子的檔案。",
+    "clear": "{{crossSeed}} 會保留已路由的種子，其檔案仍留在 {{source}} 的基礎資料夾中。清除路由前，請先移動或刪除這些種子。",
+    "deleteSource": "刪除後，{{source}} 會再次把交叉做種加入自身。",
+    "routesUnknown": "qui 無法讀取輔種路由，因此無法列出此次刪除後失去保護的來源實例。",
+    "routeReadFailed": "qui 無法讀取 {{source}} 的輔種路由，因此未儲存此變更。",
+    "routeChanged": "{{source}} 的交叉做種路由已在另一個分頁中變更，因此 qui 未儲存此表單。請檢查路由後再次儲存。",
+    "confirm": "繼續",
+    "cancel": "取消"
   },
   "dirScan": {
     "title": "目錄掃描器",
@@ -496,7 +549,7 @@
     "settings": "設定",
     "enabled": "已啟用",
     "disabled": "已停用",
-    "noLocalAccessWarning": "沒有 qBittorrent 實例啟用了本機檔案系統存取。請在實例設定中啟用以使用目錄掃描器。",
+    "noLocalAccessWarning": "沒有 qBittorrent 實例具有檔案系統存取權限。要使用目錄掃描器，請在實例設定中啟用「本機檔案系統存取」或設定 SSH 存取。",
     "scanDirectories": "掃描目錄",
     "scanDirectoriesDescription": "配置要掃描輔種內容的目錄。",
     "addDirectory": "新增目錄",
@@ -608,7 +661,7 @@
       "defaultCategory": "預設分類",
       "defaultCategoryHelp": "掃描目錄未覆蓋時，注入種子使用的分類。",
       "tags": "標籤",
-      "noLocalInstances": "沒有具有本機存取權限的 qBittorrent 實例",
+      "noLocalInstances": "沒有具有檔案系統存取權限的 qBittorrent 實例",
       "typeToAddCategory": "輸入以新增分類",
       "noCategory": "無分類",
       "typeToAddTags": "輸入以新增標籤",
@@ -629,6 +682,7 @@
       "enabledLabel": "已啟用",
       "instanceLabel": "目標 qBittorrent 實例",
       "selectInstance": "選擇實例",
+      "remoteNoIdentityNote": "qui 無法判斷此遠端實例上哪些檔案已在做種，因此會對每個檔案搜尋一次。",
       "intervalLabel": "掃描間隔（分鐘）",
       "intervalHelp": "最小：60 分鐘（1 小時）。預設：1440 分鐘（24 小時）。",
       "skipIndividualEpisodesLabel": "跳過單集",
@@ -643,7 +697,7 @@
       "typeToAddTags": "輸入以新增標籤",
       "tagsLoadError": "無法從 qBittorrent 載入標籤。您仍可輸入自訂值。",
       "regularModeTitle": "此實例已啟用一般模式",
-      "regularModeHelp": "要避免此風險，請在 Cross-Seed > 規則 > 硬連結 / 引用連結模式中選擇<hardlink>硬連結</hardlink>或<reflink>引用連結</reflink>。請先在實例設定中啟用「本機檔案系統存取」。",
+      "regularModeHelp": "要避免此風險，請在輔種 > 注入後 > 硬連結 / 引用連結模式中選擇<hardlink>硬連結</hardlink>或<reflink>引用連結</reflink>。硬連結模式需要檔案系統寫入權限：請在實例設定中啟用「本機檔案系統存取」或設定 SSH 存取。引用連結模式需要「本機檔案系統存取」。",
       "regularModeAcknowledge": "我瞭解在媒體目錄中使用一般模式的風險",
       "cancel": "取消",
       "addButton": "新增目錄",
@@ -812,5 +866,41 @@
       "radarr": "Radarr",
       "unknown": "未知"
     }
+  },
+  "route": {
+    "foundOnAddedTo": "在 {{source}} 上找到，已新增到 {{crossSeed}}",
+    "foundOnRoutedTo": "在 {{source}} 上找到，已轉送到 {{crossSeed}}"
+  },
+  "routeStatus": {
+    "unavailable": "輔種實例無法使用",
+    "cannotSeeData": "輔種實例無法看到資料"
+  },
+  "routeForm": {
+    "crossSeedInstance": "輔種實例",
+    "crossSeedInstanceDescription": "qui 在此實例上找到的輔種只會新增到輔種實例。此實例永遠不會收到它們。qui 會在此實例的基礎目錄中以硬連結或引用連結方式建立檔案。",
+    "noCrossSeedInstance": "無輔種實例",
+    "receivesCrossSeeds": "此實例是 {{names}} 的輔種實例，因此不能把自己的輔種傳送到輔種實例。",
+    "needsLinkMode": "輔種實例需要硬連結或引用連結模式。請先選擇一種並儲存。",
+    "brokenRule": "此路由不再符合路由規則：{{reason}}",
+    "mappedPaths": "輔種實例上的路徑",
+    "mappedPathsDescription": "為每個基礎目錄輸入輔種實例看到它的路徑。如果兩個實例使用相同路徑，請將該列留空。",
+    "samePathPlaceholder": "相同路徑",
+    "overlap": "{{first}} 和 {{second}} 在輔種實例上指向同一資料夾或巢狀資料夾。",
+    "testRoute": "測試路由",
+    "saveRoute": "儲存路由",
+    "clearRoute": "清除路由",
+    "saved": "路由已儲存",
+    "cleared": "路由已清除",
+    "saveFailed": "儲存路由失敗",
+    "clearFailed": "清除路由失敗",
+    "testFailed": "測試路由失敗",
+    "testResultRow": "{{baseDir}} → {{listedPath}}：{{result}}",
+    "testResult": {
+      "sees": "輔種實例可以看到它",
+      "seesFolderNotMarker": "輔種實例能看到資料夾，但看不到標記",
+      "cannotSeeFolder": "輔種實例看不到該資料夾",
+      "cannotWrite": "qui 無法寫入此實例上的資料夾"
+    },
+    "markerHint": "網路掛載（NFS）最多可能在 60 秒內顯示舊的資料夾清單。請等待一分鐘後再測試。"
   }
 }

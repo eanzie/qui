@@ -1,13 +1,15 @@
 ---
 sidebar_position: 4
-title: Reannounce stalled qBittorrent torrents
+title: "What Does Force Reannounce Do in qBittorrent?"
 sidebar_label: Reannounce
-description: Automatically fix stalled torrents by reannouncing to trackers.
+description: Force reannounce tells the tracker you are still there. qui retries stalled qBittorrent announces automatically so new uploads start seeding without a manual Force Reannounce.
 ---
 
 # Tracker Reannounce
 
-qui reannounces stalled torrents to trackers. If a tracker fails to register a new upload immediately, qui helps your torrents start seeding without manual work.
+Force reannounce tells qBittorrent to contact the tracker again immediately instead of waiting for the next scheduled announce, which helps stalled torrents and newly uploaded releases start seeding.
+
+qui reannounces stalled torrents to trackers automatically. If a tracker fails to register a new upload immediately, qui helps your torrents start seeding without manual work.
 
 qBittorrent does not retry failed announces quickly. If a tracker registers a new upload slowly or returns an error, the torrent stays stalled. qui retries the announce for you.
 
@@ -15,7 +17,7 @@ qui never spams trackers. If a tracker update is in progress or a response is pe
 
 ## Quick start
 
-1. Open **Automations** in the main navigation.
+1. Open **Automations** in the main navigation, then select the **Reannounce** section.
 2. Find your instance in the **Reannounce** card.
 3. Turn on the switch next to the instance name. In the dialog that opens, click **Enable**.
 4. If you want to change settings, expand the instance row and click **Configure**. Adjust the values and click **Save Changes**.
@@ -56,7 +58,9 @@ Quick Retry helps on trackers that register new uploads slowly. Some sites need 
 
 If you want to view activity:
 
-1. Open **Automations** and find your instance in the **Reannounce** card.
-2. Expand the instance row, click **Configure**, then select the **Activity Log** tab.
+1. Open **Automations**, select the **Reannounce** section, and find your instance in the **Reannounce** card.
+2. Expand the instance row. The log shows under **Recent Activity**.
 
 The log displays a real-time feed of every checked torrent. It shows whether qui succeeded, failed, or skipped the reannounce, for example because the tracker already works.
+
+The tabs above the log show how many events have each outcome. Pick one to show only those events, or **All** for every event. qui remembers the pick for each instance.

@@ -57,7 +57,7 @@ func (h *ArrSeedHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	RespondJSON(w, http.StatusOK, settings)
+	RespondJSON(w, r, http.StatusOK, settings)
 }
 
 // ArrSeedSettingsPayload is the request body for updating settings.
@@ -122,7 +122,7 @@ func (h *ArrSeedHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	RespondJSON(w, http.StatusOK, updated)
+	RespondJSON(w, r, http.StatusOK, updated)
 }
 
 // --- Configs ---
@@ -154,7 +154,7 @@ func (h *ArrSeedHandler) ListConfigs(w http.ResponseWriter, r *http.Request) {
 		configs = []*models.ArrSeedInstanceConfig{}
 	}
 
-	RespondJSON(w, http.StatusOK, configs)
+	RespondJSON(w, r, http.StatusOK, configs)
 }
 
 // CreateConfig creates a new Arr Seed instance config.
@@ -205,7 +205,7 @@ func (h *ArrSeedHandler) CreateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusCreated, created)
+	RespondJSON(w, r, http.StatusCreated, created)
 }
 
 // GetConfig returns a single config.
@@ -227,7 +227,7 @@ func (h *ArrSeedHandler) GetConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusOK, cfg)
+	RespondJSON(w, r, http.StatusOK, cfg)
 }
 
 // ArrSeedConfigUpdatePayload is the request body for updating a config.
@@ -287,7 +287,7 @@ func (h *ArrSeedHandler) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusOK, updated)
+	RespondJSON(w, r, http.StatusOK, updated)
 }
 
 // DeleteConfig deletes an Arr Seed instance config.
@@ -308,7 +308,7 @@ func (h *ArrSeedHandler) DeleteConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusNoContent, nil)
+	RespondJSON(w, r, http.StatusNoContent, nil)
 }
 
 // --- Scan Operations ---
@@ -332,7 +332,7 @@ func (h *ArrSeedHandler) TriggerScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusOK, map[string]int64{"runId": runID})
+	RespondJSON(w, r, http.StatusOK, map[string]int64{"runId": runID})
 }
 
 // StopScan gracefully stops a running scan (finishes current item, then stops).
@@ -349,7 +349,7 @@ func (h *ArrSeedHandler) StopScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusNoContent, nil)
+	RespondJSON(w, r, http.StatusNoContent, nil)
 }
 
 // CancelScan immediately kills a running scan.
@@ -366,7 +366,7 @@ func (h *ArrSeedHandler) CancelScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusNoContent, nil)
+	RespondJSON(w, r, http.StatusNoContent, nil)
 }
 
 // GetScanStatus returns the live scan progress for a config.
@@ -405,7 +405,7 @@ func (h *ArrSeedHandler) ListRuns(w http.ResponseWriter, r *http.Request) {
 		runs = []*models.ArrSeedRun{}
 	}
 
-	RespondJSON(w, http.StatusOK, runs)
+	RespondJSON(w, r, http.StatusOK, runs)
 }
 
 // ListItems lists tracked items for a config.
@@ -447,7 +447,7 @@ func (h *ArrSeedHandler) ListItems(w http.ResponseWriter, r *http.Request) {
 		items = []*models.ArrSeedItem{}
 	}
 
-	RespondJSON(w, http.StatusOK, items)
+	RespondJSON(w, r, http.StatusOK, items)
 }
 
 // ResetItems resets all items for a config to allow re-scanning.
@@ -464,7 +464,7 @@ func (h *ArrSeedHandler) ResetItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusNoContent, nil)
+	RespondJSON(w, r, http.StatusNoContent, nil)
 }
 
 func parseConfigID(r *http.Request) (int, error) {

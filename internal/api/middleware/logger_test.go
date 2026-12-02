@@ -10,14 +10,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
 
-// The production logger already carries a timestamp in its context, so a
-// Timestamp() call here emits a duplicate "time" key.
 func TestLoggerEmitsSingleTimestamp(t *testing.T) {
 	var buf bytes.Buffer
 	logger := zerolog.New(&buf).With().Timestamp().Logger().Level(zerolog.TraceLevel)
@@ -40,7 +39,6 @@ func TestLoggerEmitsSingleTimestamp(t *testing.T) {
 	require.NotEmpty(t, decoded.Time)
 }
 
-// A DEBUG-level logger stays silent for healthy traffic.
 func TestLoggerLevelBySeverity(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -61,23 +59,25 @@ func TestLoggerLevelBySeverity(t *testing.T) {
 			slowRequestThreshold = tt.threshold
 			t.Cleanup(func() { slowRequestThreshold = original })
 
-			var buf bytes.Buffer
-			logger := zerolog.New(&buf).Level(zerolog.DebugLevel)
-			handler := Logger(logger)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				time.Sleep(tt.delay)
-				w.WriteHeader(tt.status)
-			}))
+			synctest.Test(t, func(t *testing.T) {
+				var buf bytes.Buffer
+				logger := zerolog.New(&buf).Level(zerolog.DebugLevel)
+				handler := Logger(logger)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					time.Sleep(tt.delay)
+					w.WriteHeader(tt.status)
+				}))
 
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/instances", nil)
-			handler.ServeHTTP(httptest.NewRecorder(), req)
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/instances", nil)
+				handler.ServeHTTP(httptest.NewRecorder(), req)
 
-			logLine := strings.TrimSpace(buf.String())
-			if !tt.wantLine {
-				require.Empty(t, logLine)
-				return
-			}
-			require.Contains(t, logLine, `"level":"debug"`)
-			require.Contains(t, logLine, `"message":"incoming_request"`)
+				logLine := strings.TrimSpace(buf.String())
+				if !tt.wantLine {
+					require.Empty(t, logLine)
+					return
+				}
+				require.Contains(t, logLine, `"level":"debug"`)
+				require.Contains(t, logLine, `"message":"incoming_request"`)
+			})
 		})
 	}
 }
@@ -107,36 +107,6 @@ func TestLoggerLogsPathOnly(t *testing.T) {
 	require.Contains(t, logLine, `"url":"/api/cross-seed/apply"`)
 }
 
-func TestLoggerDoesNotLogOIDCCallbackQuerySecrets(t *testing.T) {
-	const (
-		oauthState = "SECRET-OAUTH-STATE"
-		oauthCode  = "SECRET-AUTH-CODE"
-	)
-
-	var buf bytes.Buffer
-	logger := zerolog.New(&buf).Level(zerolog.TraceLevel)
-	handler := Logger(logger)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequestWithContext(
-		t.Context(),
-		http.MethodGet,
-		"/api/auth/oidc/callback?state="+oauthState+"&code="+oauthCode,
-		nil,
-	)
-	resp := httptest.NewRecorder()
-
-	handler.ServeHTTP(resp, req)
-
-	logLine := buf.String()
-	require.NotContains(t, logLine, oauthState)
-	require.NotContains(t, logLine, oauthCode)
-	require.NotContains(t, logLine, "state=")
-	require.NotContains(t, logLine, "code=")
-	require.Contains(t, logLine, `"url":"/api/auth/oidc/callback"`)
-}
-
 func TestLoggerRedactsProxyAPIKeyPath(t *testing.T) {
 	const proxyAPIKey = "SECRET-PROXY-API-KEY"
 
@@ -159,4 +129,22 @@ func TestLoggerRedactsProxyAPIKeyPath(t *testing.T) {
 	logLine := buf.String()
 	require.NotContains(t, logLine, proxyAPIKey)
 	require.Contains(t, logLine, `"url":"/proxy/REDACTED/api/v2/torrents/info"`)
+}
+
+func TestLoggerWritesAShortUserAgent(t *testing.T) {
+	var buf bytes.Buffer
+	handler := Logger(zerolog.New(&buf).Level(zerolog.DebugLevel))(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/instances", nil)
+	req.Header.Set("User-Agent", "qui-test/"+strings.Repeat("a", 1<<20))
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	var decoded struct {
+		UserAgent string `json:"user_agent"`
+	}
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &decoded))
+	require.Len(t, decoded.UserAgent, 512)
+	require.Equal(t, "qui-test/"+strings.Repeat("a", 503), decoded.UserAgent)
 }

@@ -13,7 +13,7 @@ import (
 func TestShouldAcceptDirScanMatch_PiecePercentThreshold(t *testing.T) {
 	parsed := &ParsedTorrent{
 		Name:        "Example",
-		InfoHash:    "deadbeef",
+		InfoHash:    "deadbeef00000000000000000000000000000000",
 		PieceLength: 4,
 		Files: []TorrentFile{
 			{Path: "Example/a.bin", Size: 8, Offset: 0},
@@ -35,7 +35,7 @@ func TestShouldAcceptDirScanMatch_PiecePercentThreshold(t *testing.T) {
 
 	settings := &models.DirScanSettings{
 		AllowPartial:                 true,
-		MinPieceRatio:                70, // percent
+		MinPieceRatio:                70,
 		SkipPieceBoundarySafetyCheck: true,
 	}
 
@@ -54,7 +54,7 @@ func TestShouldAcceptDirScanMatch_PiecePercentThreshold(t *testing.T) {
 func TestShouldAcceptDirScanMatch_NoFilesMatched(t *testing.T) {
 	parsed := &ParsedTorrent{
 		Name:        "Example",
-		InfoHash:    "deadbeef",
+		InfoHash:    "deadbeef00000000000000000000000000000000",
 		PieceLength: 4,
 		Files: []TorrentFile{
 			{Path: "Example/a.bin", Size: 8, Offset: 0},
@@ -95,7 +95,7 @@ func TestRefineDirScanMatchDecision_RejectsFlexibleSingleFilePerfectWithoutCorro
 	}
 	parsed := &ParsedTorrent{
 		Name:        "Totally.Different.Movie.2023.1080p.BluRay.x264-GROUP",
-		InfoHash:    "deadbeef",
+		InfoHash:    "deadbeef00000000000000000000000000000000",
 		PieceLength: 4,
 		Files: []TorrentFile{
 			{Path: "Totally.Different.Movie.2023.1080p.BluRay.x264-GROUP.mkv", Size: 1000, Offset: 0},
@@ -143,7 +143,7 @@ func TestRefineDirScanMatchDecision_AcceptsFlexibleSingleFilePerfectWithIMDbCorr
 	}
 	parsed := &ParsedTorrent{
 		Name:        "John.Wick.Chapter.4.2023.1080p.WEB-DL.DDP5.1.Atmos.H.264-WDYM",
-		InfoHash:    "deadbeef",
+		InfoHash:    "deadbeef00000000000000000000000000000000",
 		PieceLength: 4,
 		Files: []TorrentFile{
 			{Path: "John.Wick.Chapter.4.2023.1080p.WEB-DL.DDP5.1.Atmos.H.264-WDYM.mkv", Size: 1000, Offset: 0},
@@ -189,7 +189,7 @@ func TestRefineDirScanMatchDecision_AcceptsFlexibleSingleFilePerfectWithSearchIM
 	}
 	parsed := &ParsedTorrent{
 		Name:        "The.Count.of.Monte.Cristo.2024.1080p.WEB-DL.x264-GROUP",
-		InfoHash:    "deadbeef",
+		InfoHash:    "deadbeef00000000000000000000000000000000",
 		PieceLength: 4,
 		Files: []TorrentFile{
 			{Path: "The.Count.of.Monte.Cristo.2024.1080p.WEB-DL.x264-GROUP.mkv", Size: 1000, Offset: 0},
@@ -232,7 +232,7 @@ func TestRefineDirScanMatchDecision_AcceptsFlexibleSingleFilePerfectWithTVDbCorr
 	}
 	parsed := &ParsedTorrent{
 		Name:        "The.Bureau.S01E01.1080p.WEB-DL.x264-GROUP",
-		InfoHash:    "deadbeef",
+		InfoHash:    "deadbeef00000000000000000000000000000000",
 		PieceLength: 4,
 		Files: []TorrentFile{
 			{Path: "The.Bureau.S01E01.1080p.WEB-DL.x264-GROUP.mkv", Size: 1000, Offset: 0},
@@ -274,7 +274,7 @@ func TestRefineDirScanMatchDecision_AcceptsFlexibleSingleFilePerfectWithTMDbCorr
 	}
 	parsed := &ParsedTorrent{
 		Name:        "Avatar.Fire.and.Ash.2025.2160p.WEB-DL.x265-GROUP",
-		InfoHash:    "deadbeef",
+		InfoHash:    "deadbeef00000000000000000000000000000000",
 		PieceLength: 4,
 		Files: []TorrentFile{
 			{Path: "Avatar.Fire.and.Ash.2025.2160p.WEB-DL.x265-GROUP.mkv", Size: 1000, Offset: 0},
@@ -316,7 +316,7 @@ func TestRefineDirScanMatchDecision_AcceptsFlexibleSingleFilePerfectWithResultTM
 	}
 	parsed := &ParsedTorrent{
 		Name:        "Avatar.Fire.and.Ash.2025.2160p.WEB-DL.x265-GROUP",
-		InfoHash:    "deadbeef",
+		InfoHash:    "deadbeef00000000000000000000000000000000",
 		PieceLength: 4,
 		Files: []TorrentFile{
 			{Path: "Avatar.Fire.and.Ash.2025.2160p.WEB-DL.x265-GROUP.mkv", Size: 1000, Offset: 0},
@@ -358,7 +358,7 @@ func TestRefineDirScanMatchDecision_RejectsFlexibleSingleFilePerfectForWrongEpis
 	}
 	parsed := &ParsedTorrent{
 		Name:        "The.Office.S01E02.1080p.WEB-DL.x264-GROUP",
-		InfoHash:    "deadbeef",
+		InfoHash:    "deadbeef00000000000000000000000000000000",
 		PieceLength: 4,
 		Files: []TorrentFile{
 			{Path: "The.Office.S01E02.1080p.WEB-DL.x264-GROUP.mkv", Size: 1000, Offset: 0},
@@ -405,5 +405,102 @@ func TestDescribeDirScanDecisionHints_FlexibleCorroborationFailure(t *testing.T)
 	}
 	if len(hints) == 0 {
 		t.Fatal("expected at least one hint")
+	}
+}
+
+func TestRefineDirScanMatchDecision_TitlesMatch(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		searchee   string
+		candidate  string
+		wantAccept bool
+	}{
+		{
+			name:       "an AKA title on the candidate",
+			searchee:   "Kaiju Harbor (2020)",
+			candidate:  "Neon Tide AKA Kaiju Harbor 2020 1080p WEB-DL x264-GRP",
+			wantAccept: true,
+		},
+		{
+			name:       "each side of a slash title",
+			searchee:   "Neon strange Tide S01E01",
+			candidate:  "Neon/strange Tide S01E01 1080p WEB-DL x264-GRP",
+			wantAccept: true,
+		},
+		{
+			name:       "the title without a Season numeral that equals the season",
+			searchee:   "Kaiju Squad 100 III S03E01",
+			candidate:  "Kaiju Squad 100 S03E01 1080p WEB-DL x264-GRP",
+			wantAccept: true,
+		},
+		{
+			name:       "a title numeral that names the season",
+			searchee:   "Kaiju Squad 100 S02E01",
+			candidate:  "Kaiju Squad 100 II 1080p WEB-DL x264-GRP",
+			wantAccept: true,
+		},
+		{
+			name:       "an apostrophe only on one name",
+			searchee:   "Bob's Burgers S01E01",
+			candidate:  "Bobs.Burgers.S01E01.1080p.WEB-DL.x264-GRP",
+			wantAccept: true,
+		},
+		{
+			name:      "an AKA title of another year",
+			searchee:  "Kaiju Harbor (2020)",
+			candidate: "Neon Tide AKA Kaiju Harbor 2019 1080p WEB-DL x264-GRP",
+		},
+		{
+			name:      "no shared title",
+			searchee:  "Kaiju Harbor (2020)",
+			candidate: "Neon Tide 2020 1080p WEB-DL x264-GRP",
+		},
+		{
+			name:      "names without a parsed title",
+			searchee:  "Season 2 {imdb-tt1234567}",
+			candidate: "Season 2 [tvdb-123]",
+		},
+		{
+			name:      "two yearless sequels",
+			searchee:  "Neon Tide II",
+			candidate: "Neon Tide III 1080p WEB-DL x264-GRP",
+		},
+		{
+			name:      "a title numeral of another season",
+			searchee:  "Kaiju Squad 100 S03E01",
+			candidate: "Kaiju Squad 100 II 1080p WEB-DL x264-GRP",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			searchee := &Searchee{
+				Name:  tt.searchee,
+				Files: []*ScannedFile{{Path: "/media/" + tt.searchee + ".mkv", RelPath: tt.searchee + ".mkv", Size: 1000}},
+			}
+			parsed := &ParsedTorrent{
+				Name:        tt.candidate,
+				InfoHash:    "deadbeef00000000000000000000000000000000",
+				PieceLength: 4,
+				Files:       []TorrentFile{{Path: "candidate.mkv", Size: 1000}},
+				TotalSize:   1000,
+			}
+			match := &MatchResult{
+				MatchedFiles:   []MatchedFilePair{{SearcheeFile: searchee.Files[0], TorrentFile: parsed.Files[0]}},
+				IsPerfectMatch: true,
+				IsMatch:        true,
+			}
+			settings := &models.DirScanSettings{MatchMode: models.MatchModeFlexible}
+			decision := refineDirScanMatchDecision(searchee, NewParser(nil).Parse(tt.searchee), parsed,
+				&jackett.SearchResult{Title: tt.candidate}, settings, match, shouldAcceptDirScanMatch(match, parsed, settings))
+
+			if decision.Accept != tt.wantAccept {
+				t.Fatalf("accept = %v, want %v (reason %q)", decision.Accept, tt.wantAccept, decision.Reason)
+			}
+		})
 	}
 }

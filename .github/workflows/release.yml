@@ -7,6 +7,7 @@ on:
       - "develop"
     tags:
       - "v*"
+      - "!v*-nightly.*"
     paths-ignore:
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/images/**"
@@ -19,6 +20,12 @@ on:
   # skips the build and test jobs when only ignored files change. A skipped
   # job reports success, so "Run tests" can be a required check.
   pull_request:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && 'nightly' || format('release-{0}', github.run_id) }}
 
 env:
   REGISTRY: ghcr.io
@@ -31,17 +38,56 @@ permissions:
   actions: write
 
 jobs:
+  nightly-schedule:
+    name: Start the nightly
+    if: github.event_name == 'schedule' && vars.NIGHTLY_PAUSED != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the nightly on develop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref develop
+
   changes:
     name: Find code changes
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.files.outputs.code }}
+      nightly: ${{ steps.release.outputs.build == 'true' }}
+      release_tag: ${{ steps.release.outputs.tag }}
+      previous_tag: ${{ steps.release.outputs.previous }}
     steps:
+      - name: Checkout
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Pick the release tag and the tag before it
+        id: release
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        run: |
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            if [[ $GITHUB_REF != refs/heads/develop ]]; then
+              echo "::error::A nightly builds develop. Run the workflow on develop."
+              exit 1
+            fi
+            python3 -B .github/scripts/nightly.py plan
+          else
+            echo "tag=$GITHUB_REF_NAME" >>"$GITHUB_OUTPUT"
+            python3 -B .github/scripts/nightly.py previous "$GITHUB_REF_NAME"
+          fi
+
       - id: files
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
+          NIGHTLY_BUILD: ${{ steps.release.outputs.build }}
         run: |
           # Keep this list the same as paths-ignore above.
           ignored='^(\.github/ISSUE_TEMPLATE/|\.github/images/|documentation/)|^(config\.toml|distrib/docker/docker-compose\.yml|Makefile)$|\.md$'
@@ -50,7 +96,9 @@ jobs:
           # "Run tests" counts as a pass. The API returns at most 3000
           # files, so a larger PR also runs everything.
           code=true
-          if [[ $GITHUB_EVENT_NAME == pull_request ]] && ((CHANGED < 3000)) &&
+          if [[ $NIGHTLY_BUILD == false ]]; then
+            code=false
+          elif [[ $GITHUB_EVENT_NAME == pull_request ]] && ((CHANGED < 3000)) &&
             files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename') &&
             ! grep -qvE "$ignored" <<<"$files"; then
             code=false
@@ -74,14 +122,14 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Set up pnpm
-        uses: pnpm/action-setup@v6.1.0
+        uses: pnpm/action-setup@v6.1.1
         with:
           package_json_file: web/package.json
 
       - name: Get pnpm store directory
         shell: bash
         run: |
-          echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
+          echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
 
       - name: Setup pnpm cache
         uses: actions/cache@v6.1.0
@@ -95,13 +143,9 @@ jobs:
         working-directory: web
         run: pnpm install --frozen-lockfile
 
-      - name: Run frontend tests
-        working-directory: web
-        run: pnpm test
-
       - name: Type check and build frontend
         working-directory: web
-        run: CI= pnpm run build
+        run: CI='' pnpm run build
 
       - name: Upload web production build
         uses: actions/upload-artifact@v7
@@ -109,17 +153,107 @@ jobs:
           name: web-dist
           path: web/dist
 
-  goreleaserbuild:
-    name: Build distribution binaries
-    if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/develop'
-    # The MSI needs wixl 0.105 or later for Environment. Ubuntu 24.04 ships 0.103.
-    runs-on: ubuntu-26.04
-    needs: [test, web]
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      # This job has node_modules, and the notices list the npm packages.
+      - name: Write the notices file
+        run: go run ./scripts/notices
+
+      - name: Upload the notices file
+        uses: actions/upload-artifact@v7
+        with:
+          name: notices
+          path: THIRD_PARTY_NOTICES
+          if-no-files-found: error
+
+  # A separate job, so the Docker builds do not wait for the frontend tests.
+  web-test:
+    name: Run frontend tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
+
+      - name: Set up Node
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          package_json_file: web/package.json
+
+      - name: Get pnpm store directory
+        shell: bash
+        run: |
+          echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
+
+      - name: Setup pnpm cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Install dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build the outside network block
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          go build -o "$RUNNER_TEMP/noegress" ./scripts/noegress
+
+      - name: Run frontend tests
+        working-directory: web
+        run: '"$RUNNER_TEMP/noegress" pnpm test'
+
+  # A tag publishes the release, so it waits for every test. A develop
+  # snapshot publishes nothing and builds alongside the tests.
+  goreleaserbuild:
+    name: Build distribution binaries
+    if: startsWith(github.ref, 'refs/tags/') || needs.changes.outputs.nightly == 'true'
+    # The MSI needs wixl 0.105 or later for Environment. Ubuntu 24.04 ships 0.103.
+    runs-on: ubuntu-26.04
+    needs: [changes, test, web, web-test]
+    # The release environment holds the signing keys and allows develop and v* tags.
+    environment: release
+    env:
+      RELEASE_TAG: ${{ needs.changes.outputs.release_tag }}
+      PREVIOUS_TAG: ${{ needs.changes.outputs.previous_tag }}
+      NIGHTLY: ${{ needs.changes.outputs.nightly }}
+    steps: &goreleaser-steps
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Tag the nightly
+        if: env.NIGHTLY == 'true'
+        run: git tag "$RELEASE_TAG"
+
+      - name: Write the nightly changelog from local git
+        if: env.NIGHTLY == 'true'
+        run: |
+          config="$RUNNER_TEMP/goreleaser.nightly.yml"
+          yq '.changelog.use = "git"' .goreleaser.release.yml >"$config"
+          echo "RELEASE_CONFIG=$config" >>"$GITHUB_ENV"
 
       - name: Download web production build
         uses: actions/download-artifact@v8
@@ -127,32 +261,16 @@ jobs:
           name: web-dist
           path: web/dist
 
+      - name: Download the notices file
+        uses: actions/download-artifact@v8
+        with:
+          name: notices
+
       - name: Create web dist tarball
         run: tar -czf web-dist.tar.gz -C . web/dist
 
-      # A step "if" cannot read secrets. Dependabot runs get no token and skip the premium themes.
-      - name: Check for premium themes token
-        id: themes
-        env:
-          TOKEN: ${{ secrets.THEMES_REPO_TOKEN }}
-        run: echo "enabled=${TOKEN:+true}" >> "$GITHUB_OUTPUT"
-
-      - name: Fetch premium themes
-        if: steps.themes.outputs.enabled == 'true'
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: autobrr/qui-premium-themes
-          token: ${{ secrets.THEMES_REPO_TOKEN }}
-          path: .themes-temp
-          sparse-checkout: themes
-          persist-credentials: false
-
-      - name: Copy premium themes
-        if: steps.themes.outputs.enabled == 'true'
-        run: cp .themes-temp/themes/*.css internal/themes/assets/premium/
-
       - name: Set up Go
-        uses: actions/setup-go@v7.0.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: true
@@ -161,47 +279,69 @@ jobs:
       - name: Install wixl
         run: sudo apt-get update && sudo apt-get install -y wixl
 
-      - name: Prepare release signing key
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Pick the release signing key for the updater cert of the previous release
+        if: env.RELEASE_TAG != ''
         env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
+          RELEASE_SIGNING_PRIVATE_KEY_NEXT: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY_NEXT }}
         run: |
-          test -n "$RELEASE_SIGNING_PRIVATE_KEY"
+          set -o pipefail
+          # The updater picks the highest version, and gh lists by creation date.
+          channel=(--exclude-pre-releases)
+          [[ $NIGHTLY == true ]] && channel=()
+          previous_tag="$(gh release list --exclude-drafts "${channel[@]}" --limit 20 --json tagName \
+            --jq ".[].tagName | select(. != \"$RELEASE_TAG\")" | sort -V | tail -n 1)"
+          if [[ -z $previous_tag ]]; then
+            echo "::error::No earlier published release found"
+            exit 1
+          fi
+          previous_cert="$(git show "$previous_tag:internal/update/release_signing_cert.pem" | openssl x509 -pubkey -noout)"
+          current_cert="$(openssl x509 -in internal/update/release_signing_cert.pem -pubkey -noout)"
+
+          signing_key=
+          current_cert_has_key=false
+          for key in "$RELEASE_SIGNING_PRIVATE_KEY" "$RELEASE_SIGNING_PRIVATE_KEY_NEXT"; do
+            [[ -n $key ]] || continue
+            public_key="$(printf '%s' "$key" | openssl pkey -pubout)"
+            [[ $public_key == "$previous_cert" ]] && signing_key=$key
+            [[ $public_key == "$current_cert" ]] && current_cert_has_key=true
+          done
+
+          if [[ -z $signing_key ]]; then
+            echo "::error::No release signing key matches internal/update/release_signing_cert.pem of $previous_tag"
+            exit 1
+          fi
+          if [[ $current_cert_has_key != true ]]; then
+            echo "::error::No release signing key matches internal/update/release_signing_cert.pem of this release"
+            exit 1
+          fi
+
+          umask 077
           key_file="$RUNNER_TEMP/release-signing-key.pem"
-          printf '%s' "$RELEASE_SIGNING_PRIVATE_KEY" > "$key_file"
-          chmod 600 "$key_file"
+          printf '%s' "$signing_key" > "$key_file"
           echo "RELEASE_SIGNING_KEY_FILE=$key_file" >> "$GITHUB_ENV"
 
       - name: Prepare ephemeral release signing key
-        if: "!startsWith(github.ref, 'refs/tags/')"
+        if: env.RELEASE_TAG == ''
         run: |
           key_file="$RUNNER_TEMP/release-signing-key.pem"
           openssl ecparam -name prime256v1 -genkey -noout -out "$key_file"
           chmod 600 "$key_file"
           echo "RELEASE_SIGNING_KEY_FILE=$key_file" >> "$GITHUB_ENV"
 
-      - name: Verify release signing key matches embedded updater cert
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          cert_public_key_file="$RUNNER_TEMP/release-signing-cert.pub.der"
-          signing_public_key_file="$RUNNER_TEMP/release-signing-key.pub.der"
-
-          openssl x509 -in internal/update/release_signing_cert.pem -pubkey -noout |
-            openssl pkey -pubin -outform DER > "$cert_public_key_file"
-          openssl pkey -in "$RELEASE_SIGNING_KEY_FILE" -pubout -outform DER > "$signing_public_key_file"
-
-          if ! cmp -s "$cert_public_key_file" "$signing_public_key_file"; then
-            echo "::error::RELEASE_SIGNING_PRIVATE_KEY does not match internal/update/release_signing_cert.pem"
-            exit 1
-          fi
-
       - name: Run GoReleaser build and publish tags
-        uses: goreleaser/goreleaser-action@v7.2.3
+        uses: goreleaser/goreleaser-action@v7.3.0
         with:
           distribution: goreleaser-pro
           version: "~> v2"
-          args: ${{ startsWith(github.ref, 'refs/tags/') && 'release --clean --config .goreleaser.release.yml' || 'release --skip=publish --snapshot --clean --config .goreleaser.release.yml' }}
+          args: >-
+            ${{ env.RELEASE_TAG != '' && 'release --clean' || 'release --skip=publish --snapshot --clean' }}
+            --config ${{ env.RELEASE_CONFIG || '.goreleaser.release.yml' }}
         env:
+          GORELEASER_CURRENT_TAG: ${{ env.RELEASE_TAG }}
+          GORELEASER_PREVIOUS_TAG: ${{ env.PREVIOUS_TAG }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
           BUILDER: ${{ github.actor }}@github-actions
@@ -228,30 +368,13 @@ jobs:
             dist/msi/*/*.msi
           if-no-files-found: error
 
-  # GoReleaser makes a draft. This job adds the Highlights and publishes it.
-  # It has its own job so that only this job can read the Claude token. The
-  # claude environment holds the token and allows develop and v* tags.
-  highlights:
-    name: Write Highlights and publish the release
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    needs: goreleaserbuild
-    environment: claude
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
-        with:
-          # The script finds the previous tag with git describe.
-          fetch-depth: 0
-
-      - name: Install Claude Code
-        run: npm install -g @anthropic-ai/claude-code@2.1.280
-
-      - name: Write Highlights and publish the release
-        run: .github/scripts/release-highlights.sh "$GITHUB_REF_NAME"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+  goreleaser-snapshot:
+    name: Build distribution binaries (snapshot)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-26.04
+    needs: web
+    environment: release
+    steps: *goreleaser-steps
 
   docker-matrix:
     name: Determine Docker platforms
@@ -272,7 +395,7 @@ jobs:
   docker:
     name: Build Docker images
     runs-on: ubuntu-latest
-    needs: [web, docker-matrix]
+    needs: [changes, web, docker-matrix]
     strategy:
       fail-fast: true
       matrix:
@@ -282,7 +405,7 @@ jobs:
         uses: actions/checkout@v7.0.1
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v4.6.0
+        uses: docker/login-action@v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.repository_owner }}
@@ -294,26 +417,10 @@ jobs:
           name: web-dist
           path: web/dist
 
-      # A step "if" cannot read secrets. Dependabot runs get no token and skip the premium themes.
-      - name: Check for premium themes token
-        id: themes
-        env:
-          TOKEN: ${{ secrets.THEMES_REPO_TOKEN }}
-        run: echo "enabled=${TOKEN:+true}" >> "$GITHUB_OUTPUT"
-
-      - name: Fetch premium themes
-        if: steps.themes.outputs.enabled == 'true'
-        uses: actions/checkout@v7.0.1
+      - name: Download the notices file
+        uses: actions/download-artifact@v8
         with:
-          repository: autobrr/qui-premium-themes
-          token: ${{ secrets.THEMES_REPO_TOKEN }}
-          path: .themes-temp
-          sparse-checkout: themes
-          persist-credentials: false
-
-      - name: Copy premium themes
-        if: steps.themes.outputs.enabled == 'true'
-        run: cp .themes-temp/themes/*.css internal/themes/assets/premium/
+          name: notices
 
       - name: Extract metadata
         id: meta
@@ -323,8 +430,10 @@ jobs:
           tags: |
             type=semver,pattern={{version}},prefix=v
             type=semver,pattern={{major}}.{{minor}},prefix=v
-            type=ref,event=branch
+            type=ref,event=branch,enable=${{ github.event_name == 'push' }}
             type=ref,event=pr
+            type=raw,value=nightly,enable=${{ needs.changes.outputs.nightly == 'true' }}
+            type=raw,value=${{ needs.changes.outputs.release_tag }},priority=1000,enable=${{ needs.changes.outputs.nightly == 'true' }}
           flavor: |
             latest=auto
 
@@ -370,15 +479,15 @@ jobs:
 
   docker-merge:
     name: Publish Docker multi-arch manifest
-    # On a tag, the image tags go out only after GoReleaser succeeds. A failed
-    # release then pushes no image, and a retag gives no image tag a new digest.
     if: >-
       !cancelled() &&
       needs.docker.result == 'success' && needs.test.result == 'success' &&
-      (!startsWith(github.ref, 'refs/tags/') || needs.goreleaserbuild.result == 'success') &&
+      needs.web-test.result == 'success' &&
+      (needs.changes.outputs.release_tag == '' || needs.goreleaserbuild.result == 'success') &&
+      (needs.changes.outputs.nightly != 'true' || needs.nightly-notes.result == 'success') &&
       (github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request')
     runs-on: ubuntu-latest
-    needs: [docker, test, goreleaserbuild]
+    needs: [changes, docker, test, web-test, goreleaserbuild, nightly-notes]
     steps:
       - name: Download image digests
         uses: actions/download-artifact@v8
@@ -391,7 +500,7 @@ jobs:
         uses: docker/setup-buildx-action@v4.4.1
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v4.6.0
+        uses: docker/login-action@v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.repository_owner }}
@@ -405,26 +514,36 @@ jobs:
           tags: |
             type=semver,pattern={{version}},prefix=v
             type=semver,pattern={{major}}.{{minor}},prefix=v
-            type=ref,event=branch
+            type=ref,event=branch,enable=${{ github.event_name == 'push' }}
             type=ref,event=pr
+            type=raw,value=nightly,enable=${{ needs.changes.outputs.nightly == 'true' }}
+            type=raw,value=${{ needs.changes.outputs.release_tag }},priority=1000,enable=${{ needs.changes.outputs.nightly == 'true' }}
           flavor: |
             latest=auto
 
       - name: Create manifest list and push
         working-directory: /tmp/digests
         run: |
-          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf '${{ env.REGISTRY_IMAGE }}@sha256:%s ' *)
+          mapfile -t tags < <(jq -r '.tags[] | "-t", .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          sources=()
+          for digest in *; do
+            sources+=("${{ env.REGISTRY_IMAGE }}@sha256:$digest")
+          done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
 
       - name: Inspect image
         run: |
           docker buildx imagetools inspect ${{ env.REGISTRY_IMAGE }}:${{ steps.meta.outputs.version }}
 
-  test:
-    name: Run tests
+  test-shard:
+    name: Go tests (${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [crossseed, api, rest]
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -433,7 +552,7 @@ jobs:
         run: mkdir -p web/dist && touch web/dist/.gitkeep
 
       - name: Set up Go
-        uses: actions/setup-go@v7.0.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -441,13 +560,64 @@ jobs:
       - name: Install dependencies
         run: go mod download
 
-      - name: Run tests
+      - name: Build the outside network block
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            go test -v -coverprofile=coverage.out ./...
-          else
-            go test -v -race -coverprofile=coverage.out ./...
-          fi
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          go build -o "$RUNNER_TEMP/noegress" ./scripts/noegress
+
+      - name: Run tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          crossseed=(./internal/services/crossseed)
+          api=(./internal/api ./internal/api/handlers ./internal/database)
+          case "$SHARD" in
+            crossseed) packages=("${crossseed[@]}") ;;
+            api) packages=("${api[@]}") ;;
+            rest)
+              all=$(go list ./...)
+              sharded=$(go list "${crossseed[@]}" "${api[@]}")
+              mapfile -t packages < <(grep -vxF "$sharded" <<<"$all")
+              ;;
+          esac
+          "$RUNNER_TEMP/noegress" go test -v -race -timeout 20m -coverprofile="coverage-$SHARD.out" "${packages[@]}"
+
+      - name: Upload coverage profile
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-shard-${{ matrix.shard }}
+          path: coverage-${{ matrix.shard }}.out
+
+  test:
+    name: Run tests
+    needs: [changes, test-shard]
+    if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the test shards
+        if: needs.test-shard.result != 'success'
+        run: |
+          echo "A Go test shard ended with: ${{ needs.test-shard.result }}"
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Download coverage profiles
+        uses: actions/download-artifact@v8
+        with:
+          pattern: coverage-shard-*
+          merge-multiple: true
+
+      - name: Merge coverage profiles
+        run: |
+          { echo "mode: atomic"; tail -qn +2 coverage-*.out; } > coverage.out
           go tool cover -html=coverage.out -o coverage.html
 
       - name: Upload coverage reports
@@ -457,3 +627,110 @@ jobs:
           path: |
             coverage.out
             coverage.html
+
+  nightly-notes:
+    name: Write the nightly release notes
+    needs: changes
+    if: needs.changes.outputs.nightly == 'true' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    environment: claude
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: List the pull requests for users
+        id: sweep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_TAG: ${{ needs.changes.outputs.previous_tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/nightly"
+          touch "$RUNNER_TEMP/nightly/sections.md"
+          python3 -B .github/scripts/nightly.py sweep "$PREVIOUS_TAG" "$GITHUB_SHA" "$RUNNER_TEMP/nightly/prs.md"
+
+      - name: Install the Claude Agent SDK
+        if: steps.sweep.outputs.prs != '0'
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix .github/scripts/triage
+
+      - name: Write the Breaking changes and Highlights
+        if: steps.sweep.outputs.prs != '0'
+        env:
+          AGENT_PROFILE: release-notes
+          REPORT_FILE: ${{ runner.temp }}/nightly/sections.md
+          ANTHROPIC_FEDERATION_RULE_ID: fdrl_01L8QqdNNYxgrowGMDCkwF2C
+          ANTHROPIC_ORGANIZATION_ID: 7e6f6244-271b-4543-8e58-21e1ad204aae
+          ANTHROPIC_SERVICE_ACCOUNT_ID: svac_013uKKXN8FTGVnEZVPHQoW69
+          ANTHROPIC_WORKSPACE_ID: wrkspc_01TSR9QMRQGxTyymwXyR53KG
+          NOTES_DIR: ${{ runner.temp }}/nightly
+        run: |
+          RELEASE_NOTES_PROMPT="$(cat .github/release-notes/highlights-brief.md)
+
+          This release is a nightly build. Read $NOTES_DIR/prs.md, the pull requests since the previous nightly. Reply with the Markdown of the sections and nothing else. Do not edit any file."
+          export RELEASE_NOTES_PROMPT
+          node .github/scripts/triage/run.mjs
+
+      - name: Check the sections
+        run: |
+          sections="$RUNNER_TEMP/nightly/sections.md"
+          if grep -q '[^[:space:]]' "$sections"; then
+            cat "$sections"
+            python3 -B .github/scripts/nightly.py check "$sections"
+          else
+            echo "No change in this nightly is visible to users."
+          fi
+
+      - name: Upload the sections
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-notes
+          path: ${{ runner.temp }}/nightly/sections.md
+          if-no-files-found: error
+
+  nightly-publish:
+    name: Publish the nightly
+    needs: [changes, goreleaserbuild, docker-merge, nightly-notes]
+    if: needs.changes.outputs.nightly == 'true'
+    runs-on: ubuntu-latest
+    environment: claude
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the sections
+        uses: actions/download-artifact@v8
+        with:
+          name: nightly-notes
+          path: ${{ runner.temp }}/nightly
+
+      - name: Create the app token for the release tags
+        id: app-token
+        uses: actions/create-github-app-token@v3.4.0
+        with:
+          app-id: ${{ vars.RATCHET_APP_ID }}
+          private-key: ${{ secrets.RATCHET_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_TAG: ${{ needs.changes.outputs.release_tag }}
+        run: python3 -B .github/scripts/nightly.py publish "$RELEASE_TAG" "$RUNNER_TEMP/nightly/sections.md"
+
+      - name: Delete the old nightlies
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PACKAGES_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/nightly.py prune

@@ -16,9 +16,12 @@ import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { useCrossSeedInstanceOf } from "@/hooks/useCrossSeedInstanceOf"
 import { useDebounce } from "@/hooks/useDebounce"
 import { useInstanceMetadata } from "@/hooks/useInstanceMetadata"
 import { api } from "@/lib/api"
+import { crossSeedRouteStatusKeys } from "@/lib/cross-seed-utils"
+import { useIncognito } from "@/lib/incognito"
 import { fileToBase64, overlapPercent } from "@/lib/manual-cross-seed"
 import { formatBytes } from "@/lib/utils"
 import type { ManualCrossSeedProposal } from "@/types"
@@ -47,15 +50,17 @@ export function ManualCrossSeedDialog({
   onApplied,
 }: ManualCrossSeedDialogProps) {
   const { t } = useTranslation("torrents")
+  const incognito = useIncognito()
+  const targetName = (target: { hash: string; name: string }) => target.name ? incognito.torrentName(target) : incognito.hash(target.hash)
   const queryClient = useQueryClient()
   const { data: metadata } = useInstanceMetadata(instanceId)
+  const crossSeedInstance = useCrossSeedInstanceOf(instanceId, open)
 
   const [file, setFile] = useState<File | null>(null)
   const [torrentData, setTorrentData] = useState<string | null>(null)
   const [selectedHashes, setSelectedHashes] = useState<string[] | null>(null)
   const [pickedTargets, setPickedTargets] = useState<{ hash: string; name: string }[]>([])
   const [pinnedHash, setPinnedHash] = useState<string | null>(null)
-  // null = not edited for the current selection; prefill wins until then.
   const [categoryEdit, setCategoryEdit] = useState<string | null>(null)
   const [tagsEdit, setTagsEdit] = useState<string[] | null>(null)
   const [newTag, setNewTag] = useState("")
@@ -64,7 +69,6 @@ export function ManualCrossSeedDialog({
 
   const activeFile = file ?? initialFile
 
-  // FileReader is an external system: derive the base64 payload when the file changes.
   useEffect(() => {
     if (!open || !activeFile) {
       setTorrentData(null)
@@ -93,8 +97,6 @@ export function ManualCrossSeedDialog({
     enabled: open && Boolean(torrentData),
     staleTime: 60_000,
     retry: false,
-    // Keep proposals visible while a picker pin refetches, but blank on a
-    // file swap so the list never shows another torrent's proposals.
     placeholderData: (previousData, previousQuery) =>
       previousQuery?.queryKey[2] === fileKey ? previousData : undefined,
   })
@@ -153,8 +155,6 @@ export function ManualCrossSeedDialog({
     queryFn: ({ signal }) => api.getTorrents(instanceId, { search: debouncedPickerSearch, limit: 20, preferCached: true }, signal),
     enabled: open && showPicker && debouncedPickerSearch.trim().length > 0,
     staleTime: 30_000,
-    // Keep the old list while the next term loads so the picker never
-    // flickers empty between searches.
     placeholderData: keepPreviousData,
   })
 
@@ -181,23 +181,27 @@ export function ManualCrossSeedDialog({
       if (response.success) {
         const dropped = response.assembly?.targets.filter(target => target.reason) ?? []
         if (dropped.length > 0) {
-          toast.warning(t("manualCrossSeed.pack.dropped", { names: dropped.map(target => target.name || target.hash).join(", ") }), { duration: 15_000 })
+          toast.warning(t("manualCrossSeed.pack.dropped", { names: dropped.map(targetName).join(", ") }), { duration: 15_000 })
         } else {
           toast.success(t("manualCrossSeed.applySuccess"))
         }
-        // Same post-add delay as AddTorrentDialog: give qBittorrent a beat to
-        // register the torrent before the list refetch.
+        const queryKey = firstResult ? ["torrents-list", firstResult.crossSeedInstanceId ?? instanceId] : ["torrents-list"]
         setTimeout(() => {
-          void queryClient.invalidateQueries({ queryKey: ["torrents-list", instanceId] })
+          void queryClient.invalidateQueries({ queryKey })
         }, 500)
         handleOpenChange(false)
         onApplied?.()
       } else {
-        toast.error(t("manualCrossSeed.applyFailed", { message: response.assembly ? assemblyReason(response.assembly.reason) : firstResult?.message ?? firstResult?.status ?? "" }))
+        const routeStatusKey = crossSeedRouteStatusKeys[firstResult?.status ?? ""]
+        if (!response.assembly && routeStatusKey) {
+          toast.error(t("manualCrossSeed.applyFailed", { message: t(routeStatusKey) }), { description: firstResult?.message && incognito.reason(firstResult.message) })
+          return
+        }
+        toast.error(t("manualCrossSeed.applyFailed", { message: response.assembly ? assemblyReason(response.assembly.reason) : firstResult?.message ? incognito.reason(firstResult.message) : firstResult?.status ?? "" }))
       }
     },
     onError: error => {
-      toast.error(t("manualCrossSeed.applyFailed", { message: error instanceof Error ? error.message : "" }))
+      toast.error(t("manualCrossSeed.applyFailed", { message: error instanceof Error ? incognito.reason(error.message) : "" }))
     },
   })
 
@@ -235,8 +239,6 @@ export function ManualCrossSeedDialog({
     handleSelectTarget(hash)
   }
 
-  // Only complete torrents can serve as Manual match targets; the apply rejects
-  // incomplete ones, so the picker does not offer them.
   const completePickerTorrents = (pickerQuery.data?.torrents ?? []).filter(torrent => torrent.progress >= 1)
 
   const zeroOverlap = selectedProposal !== undefined && selectedProposal.overlapBytes === 0
@@ -246,12 +248,13 @@ export function ManualCrossSeedDialog({
     ...(proposalsQuery.data?.defaultTags ?? []),
     ...selectedTags,
   ])).sort()
-  const assemblyReason = (reason: string) => t(`manualCrossSeed.pack.reasons.${reason}`, { defaultValue: t("manualCrossSeed.pack.checkFailed") })
+  const assemblyReason = (reason: string) => {
+    const routeStatusKey = crossSeedRouteStatusKeys[reason]
+    return routeStatusKey ? t(routeStatusKey) : t(`manualCrossSeed.pack.reasons.${reason}`, { defaultValue: t("manualCrossSeed.pack.checkFailed") })
+  }
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      {/* Top-pinned with dvh so the footer stays reachable when the iOS
-          keyboard opens (same mitigation as AddTorrentDialog). */}
       <DialogContent className="sm:max-w-2xl max-h-[90dvh] sm:max-h-[85dvh] flex flex-col !translate-y-0 !top-[5vh] sm:!top-[7.5vh]">
         <DialogHeader>
           <DialogTitle>{t("manualCrossSeed.title")}</DialogTitle>
@@ -284,7 +287,7 @@ export function ManualCrossSeedDialog({
             <div className="flex items-start gap-2 rounded-md border p-3 text-sm">
               <FileUp className="h-4 w-4 mt-0.5 shrink-0 text-muted-foreground" />
               <div className="min-w-0">
-                <p className="truncate font-medium">{source.sourceName}</p>
+                <p className="truncate font-medium">{incognito.torrentName({ hash: "", name: source.sourceName })}</p>
                 <p className="text-muted-foreground">
                   {t("manualCrossSeed.sourceSummary", {
                     size: formatBytes(source.sourceSize),
@@ -300,7 +303,7 @@ export function ManualCrossSeedDialog({
           )}
           {activeFile && proposalsQuery.isError && (
             <p className="text-sm text-destructive">
-              {proposalsQuery.error instanceof Error ? proposalsQuery.error.message : t("manualCrossSeed.proposalsFailed")}
+              {proposalsQuery.error instanceof Error ? incognito.reason(proposalsQuery.error.message) : t("manualCrossSeed.proposalsFailed")}
             </p>
           )}
 
@@ -331,7 +334,7 @@ export function ManualCrossSeedDialog({
                         {packMode && (
                           <input
                             type="checkbox"
-                            aria-label={proposal.name}
+                            aria-label={incognito.torrentName(proposal)}
                             checked={isSelected}
                             disabled={Boolean(assemblyUnavailable) || applyMutation.isPending}
                             onChange={() => handleSelectTarget(proposal.hash)}
@@ -347,7 +350,7 @@ export function ManualCrossSeedDialog({
                             isSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted"
                           }`}
                         >
-                          <span className="block truncate">{proposal.name}</span>
+                          <span className="block truncate">{incognito.torrentName(proposal)}</span>
                           {proposal.size > 0 && <span className="block text-xs text-muted-foreground">
                             {formatBytes(proposal.size)} · {t("manualCrossSeed.overlap", { percent: overlapPercent(proposal.overlapFraction) })}
                           </span>}
@@ -383,7 +386,7 @@ export function ManualCrossSeedDialog({
                           onClick={() => handlePickFromSearch(torrent.hash, torrent.name)}
                           className="w-full rounded-sm px-2 py-1.5 text-left text-sm hover:bg-muted"
                         >
-                          <span className="block truncate">{torrent.name}</span>
+                          <span className="block truncate">{incognito.torrentName(torrent)}</span>
                           <span className="block text-xs text-muted-foreground">{formatBytes(torrent.size)}</span>
                         </button>
                       ))}
@@ -395,8 +398,8 @@ export function ManualCrossSeedDialog({
           )}
 
           {zeroOverlap && !assembling && (
-            <div className="flex items-start gap-2 rounded-md border border-yellow-500/50 bg-yellow-500/10 p-3 text-sm">
-              <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-yellow-600 dark:text-yellow-500" />
+            <div className="flex items-start gap-2 rounded-md border border-warning/50 bg-warning/10 p-3 text-sm">
+              <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-warning" />
               <p>{t("manualCrossSeed.zeroOverlapWarning")}</p>
             </div>
           )}
@@ -417,7 +420,7 @@ export function ManualCrossSeedDialog({
                     </Link>
                   )}
                   {preview.targets.filter(target => target.reason).map(target => (
-                    <p key={target.hash} className="text-destructive">{t("manualCrossSeed.pack.rejected", { name: target.name || target.hash, reason: assemblyReason(target.reason) })}</p>
+                    <p key={target.hash} className="text-destructive">{t("manualCrossSeed.pack.rejected", { name: targetName(target), reason: assemblyReason(target.reason) })}</p>
                   ))}
                 </>
               )}
@@ -441,16 +444,16 @@ export function ManualCrossSeedDialog({
                       <SelectItem value="__none__">{t("manualCrossSeed.noCategory")}</SelectItem>
                     )}
                     {categoryNames.map(name => (
-                      <SelectItem key={name} value={name}>{name}</SelectItem>
+                      <SelectItem key={name} value={name}>{incognito.category(name)}</SelectItem>
                     ))}
                     {categoryValue !== "" && !categoryNames.includes(categoryValue) && (
-                      <SelectItem value={categoryValue}>{categoryValue}</SelectItem>
+                      <SelectItem value={categoryValue}>{incognito.category(categoryValue)}</SelectItem>
                     )}
                   </SelectContent>
                 </Select>
                 {pinnedCategory !== "" && (
                   <p className="text-xs text-muted-foreground">
-                    {t("manualCrossSeed.pinnedCategory", { category: pinnedCategory })}
+                    {t("manualCrossSeed.pinnedCategory", { category: incognito.category(pinnedCategory) })}
                   </p>
                 )}
               </div>
@@ -467,7 +470,7 @@ export function ManualCrossSeedDialog({
                         variant={isActive ? "default" : "outline"}
                         className="cursor-pointer select-none min-h-[44px] px-3 text-sm sm:min-h-0 sm:px-2 sm:text-xs"
                       >
-                        <button type="button" onClick={() => toggleTag(tag)}>{tag}</button>
+                        <button type="button" onClick={() => toggleTag(tag)}>{incognito.tag(tag)}</button>
                       </Badge>
                     )
                   })}
@@ -494,8 +497,11 @@ export function ManualCrossSeedDialog({
               <div className="space-y-1">
                 <Label>{t("manualCrossSeed.savePath")}</Label>
                 <p className="rounded-md border bg-muted/40 px-3 py-2 font-mono text-xs break-all">
-                  {assembling ? preview?.destination : selectedProposal?.effectiveSavePath}
+                  {incognito.savePath((assembling ? preview?.destination : selectedProposal?.effectiveSavePath) ?? "")}
                 </p>
+                {crossSeedInstance && (
+                  <p className="text-xs text-muted-foreground">{t("manualCrossSeed.routedTo", { instance: crossSeedInstance.name })}</p>
+                )}
               </div>
             </div>
           )}

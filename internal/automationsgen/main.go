@@ -1,9 +1,6 @@
 // Copyright (c) 2025-2026, s0up and the autobrr contributors.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Command automationsgen writes the automation rule JSON reference for the docs
-// and the condition field table for the query builder.
-// Run it from the repository root with make generate.
 package main
 
 import (
@@ -24,18 +21,18 @@ import (
 )
 
 const (
-	labelsPath    = "web/src/i18n/locales/en/automations.json"
-	referencePath = "documentation/docs/_partials/_automations-json-reference.mdx"
-	fieldsPath    = "web/src/components/query-builder/fields.generated.ts"
+	labelsPath          = "web/src/i18n/locales/en/automations.json"
+	referencePath       = "documentation/docs/_partials/_automations-json-reference.mdx"
+	fieldsPath          = "web/src/components/query-builder/fields.generated.ts"
+	permissionAreasPath = "web/src/lib/api-key-permissions.generated.ts"
 )
 
 func main() {
-	out, err := generate(".")
-	if err == nil {
-		err = os.WriteFile(filepath.FromSlash(referencePath), out, 0o644) //nolint:gosec // docs source file
-	}
-	if err == nil {
-		err = os.WriteFile(filepath.FromSlash(fieldsPath), generateFields(), 0o644) //nolint:gosec // frontend source file
+	files, err := outputs(".")
+	for path, out := range files {
+		if err == nil {
+			err = os.WriteFile(filepath.FromSlash(path), out, 0o600)
+		}
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "automationsgen:", err)
@@ -43,31 +40,53 @@ func main() {
 	}
 }
 
-// keyValues lists the allowed values of each string key that has a fixed set, by struct name and JSON key.
-var keyValues = map[string][]string{
-	"RuleCondition.groupId":                automations.BuiltinGroupIDs,
-	"GroupingConfig.defaultGroupId":        automations.BuiltinGroupIDs,
-	"GroupDefinition.keys":                 automations.GroupKeys,
-	"GroupDefinition.ambiguousPolicy":      automations.GroupAmbiguousPolicies,
-	"DeleteAction.mode":                    automations.DeleteModes,
-	"DeleteAction.groupId":                 automations.BuiltinGroupIDs,
-	"DeleteAction.atomic":                  {"all"},
-	"TagAction.mode":                       automations.TagModes,
-	"CategoryAction.groupId":               automations.BuiltinGroupIDs,
-	"MoveAction.groupId":                   automations.BuiltinGroupIDs,
-	"MoveAction.atomic":                    {"all"},
-	"ShareLimitsAction.shareLimitAction":   automations.ShareLimitActions,
-	"ShareLimitsAction.shareLimitsMode":    automations.ShareLimitsModes,
-	"ExportToInstanceAction.contentLayout": automations.ContentLayouts,
-	"SortingConfig.field":                  conditionFieldNames(func(f models.ConditionField) bool { return f.IsNumeric() || f.IsString() }),
-	"FieldMultiplierScoreRule.field":       conditionFieldNames(models.ConditionField.IsNumeric),
-	"FreeSpaceSource.type":                 {string(models.FreeSpaceSourceQBittorrent), string(models.FreeSpaceSourcePath)},
-	"SortingConfig.type":                   {string(models.SortingTypeSimple), string(models.SortingTypeScore)},
-	"SortingConfig.direction":              {string(models.SortDirectionASC), string(models.SortDirectionDESC)},
-	"ScoreRule.type":                       {string(models.ScoreRuleTypeFieldMultiplier), string(models.ScoreRuleTypeConditional)},
+func outputs(root string) (map[string][]byte, error) {
+	reference, err := generate(root)
+	if err != nil {
+		return nil, err
+	}
+	closedSets, err := generateClosedSets(root)
+	if err != nil {
+		return nil, err
+	}
+	return map[string][]byte{
+		referencePath:       reference,
+		fieldsPath:          generateFields(),
+		permissionAreasPath: generatePermissionAreas(),
+		closedSetsPath:      closedSets,
+	}, nil
 }
 
-// operatorDocs lists every operator in the order the reference shows them.
+type keyList struct {
+	values []string
+	tsName string
+}
+
+var keyValues = map[string]keyList{
+	"RuleCondition.groupId":                {automations.BuiltinGroupIDs, ""},
+	"GroupingConfig.defaultGroupId":        {automations.BuiltinGroupIDs, ""},
+	"GroupDefinition.keys":                 {automations.GroupKeys, "GroupKey"},
+	"GroupDefinition.ambiguousPolicy":      {automations.GroupAmbiguousPolicies, "GroupAmbiguousPolicy"},
+	"DeleteAction.mode":                    {automations.DeleteModes, "DeleteMode"},
+	"DeleteAction.groupId":                 {automations.BuiltinGroupIDs, ""},
+	"DeleteAction.atomic":                  {[]string{"all"}, ""},
+	"TagAction.mode":                       {automations.TagModes, "TagMode"},
+	"CategoryAction.groupId":               {automations.BuiltinGroupIDs, ""},
+	"MoveAction.groupId":                   {automations.BuiltinGroupIDs, ""},
+	"MoveAction.atomic":                    {[]string{"all"}, ""},
+	"ShareLimitsAction.shareLimitAction":   {automations.ShareLimitActions, "ShareLimitAction"},
+	"ShareLimitsAction.shareLimitsMode":    {automations.ShareLimitsModes, "ShareLimitsMode"},
+	"ExportToInstanceAction.contentLayout": {automations.ContentLayouts, "ContentLayout"},
+	"TransferToInstanceAction.after":       {automations.TransferAfters, "TransferAfter"},
+	"TransferToInstanceAction.way":         {automations.TransferWays, "TransferWayChoice"},
+	"SortingConfig.field":                  {conditionFieldNames(automations.FieldSpec.Sortable), ""},
+	"FieldMultiplierScoreRule.field":       {conditionFieldNames(automations.FieldSpec.Scorable), ""},
+	"FreeSpaceSource.type":                 {[]string{string(models.FreeSpaceSourceQBittorrent), string(models.FreeSpaceSourcePath), string(models.FreeSpaceSourceQbitPath), string(models.FreeSpaceSourceAllowance)}, "FreeSpaceSourceType"},
+	"SortingConfig.type":                   {[]string{string(models.SortingTypeSimple), string(models.SortingTypeScore)}, "SortingType"},
+	"SortingConfig.direction":              {[]string{string(models.SortDirectionASC), string(models.SortDirectionDESC)}, "SortDirection"},
+	"ScoreRule.type":                       {[]string{string(models.ScoreRuleTypeFieldMultiplier), string(models.ScoreRuleTypeConditional)}, "ScoreRuleType"},
+}
+
 var operatorDocs = []struct {
 	op  models.ConditionOperator
 	doc string
@@ -105,22 +124,19 @@ const (
 
 var (
 	conditionType = reflect.TypeFor[models.RuleCondition]()
-	// namedTypes are the Go types that the reference names in place of their JSON type, with the section that describes them.
-	namedTypes = map[reflect.Type]struct{ name, section string }{
+	namedTypes    = map[reflect.Type]struct{ name, section string }{
 		conditionType:                               {"condition", conditionTitle},
 		reflect.TypeFor[models.ConditionField]():    {"condition field", fieldsTitle},
 		reflect.TypeFor[models.ConditionOperator](): {"operator", operatorsTitle},
 	}
-	quoted = regexp.MustCompile(`'([^'\s][^']*)'`)
-	// markdownChars change the output in MDX or in a Markdown table. Doc text and labels cannot contain them outside quotes.
+	quoted        = regexp.MustCompile(`'([^'\s][^']*)'`)
 	markdownChars = "`|<>{}[]*_#\\'"
 )
 
-// conditionFieldNames returns the sorted names of the current condition fields for which keep returns true.
-func conditionFieldNames(keep func(models.ConditionField) bool) []string {
+func conditionFieldNames(keep func(automations.FieldSpec) bool) []string {
 	var names []string
 	for field, spec := range automations.ConditionFields {
-		if !spec.Legacy && keep(field) {
+		if !spec.Legacy && keep(spec) {
 			names = append(names, string(field))
 		}
 	}
@@ -167,15 +183,13 @@ func generate(root string) ([]byte, error) {
 type generator struct {
 	buf  bytes.Buffer
 	used map[string]bool
-	err  error // the first text that markdown or plain rejected
+	err  error
 }
 
 func (g *generator) line(s string) { g.buf.WriteString(s + "\n") }
 
-// text writes doc text as a paragraph.
 func (g *generator) text(s string) { g.line(g.markdown(s)) }
 
-// markdown returns doc text as Markdown. Text in single quotes becomes inline code.
 func (g *generator) markdown(s string) string {
 	var b strings.Builder
 	last := 0
@@ -188,7 +202,6 @@ func (g *generator) markdown(s string) string {
 	return b.String()
 }
 
-// plain returns s unchanged. It records an error when s has a character that changes the Markdown.
 func (g *generator) plain(s string) string {
 	if strings.ContainsAny(s, markdownChars) && g.err == nil {
 		g.err = fmt.Errorf("%q: use single quotes only around code, and none of %s outside them", s, markdownChars)
@@ -206,8 +219,6 @@ func codeList(values []string) string {
 	return strings.Join(out, ", ")
 }
 
-// structSection writes a table of the JSON keys of t, then a section for each nested object.
-// path is the JSON path of t, empty for the rule itself.
 func (g *generator) structSection(t reflect.Type, path, title, intro string) error {
 	type nested struct {
 		t    reflect.Type
@@ -261,7 +272,7 @@ func (g *generator) structSection(t reflect.Type, path, title, intro string) err
 		key := t.Name() + "." + name
 		values := ""
 		if v, ok := keyValues[key]; ok {
-			values = codeList(v)
+			values = codeList(v.values)
 			g.used[key] = true
 		}
 		g.line(fmt.Sprintf("| %s | %s | %s | %s |", code(name), typeName, values, g.markdown(doc)))
@@ -300,7 +311,7 @@ func (g *generator) conditionSections(labels map[string]string) error {
 		return err
 	}
 
-	fields := conditionFieldNames(func(models.ConditionField) bool { return true })
+	fields := conditionFieldNames(func(automations.FieldSpec) bool { return true })
 	usedOperators := map[models.ConditionOperator]bool{models.OperatorAnd: true, models.OperatorOr: true}
 	for _, field := range fields {
 		for _, op := range automations.ConditionFields[automations.ConditionField(field)].Operators {
@@ -342,13 +353,11 @@ func (g *generator) conditionSections(labels map[string]string) error {
 			operators[i] = string(op)
 		}
 		g.line(fmt.Sprintf("| %s | %s | %s | %s | %s | %s |",
-			code(field), g.plain(label), typeName, codeList(operators), codeList(spec.Values), g.plain(string(spec.Requires))))
+			code(field), g.plain(label), typeName, codeList(operators), codeList(spec.Values), g.plain(spec.Requires.Label)))
 	}
 	return nil
 }
 
-// generateFields writes the condition field table as TypeScript for the query builder.
-// It keeps the legacy fields, because the rule builder still shows them in stored rules.
 func generateFields() []byte {
 	var b bytes.Buffer
 	b.WriteString(`/*
@@ -359,7 +368,7 @@ func generateFields() []byte {
 // Code generated by internal/automationsgen from the Go condition field table. DO NOT EDIT.
 // Run "make generate" to update it.
 
-import type { ConditionField, ConditionOperator } from "@/types"
+import type { ConditionField, ConditionOperator, InstanceCapabilities } from "@/types"
 
 export const CONDITION_FIELDS = {
 `)
@@ -377,11 +386,20 @@ export const CONDITION_FIELDS = {
 		if len(spec.Values) > 0 {
 			props = append(props, "values: "+tsArray(spec.Values))
 		}
-		if spec.Requires != "" {
-			props = append(props, "requires: "+tsString(string(spec.Requires)))
+		if spec.Requires.Key != "" {
+			props = append(props, "requires: "+tsString(spec.Requires.Key))
 		}
 		if spec.Legacy {
 			props = append(props, "legacy: true")
+		}
+		if field.WrapsBetween() {
+			props = append(props, "wrapsBetween: true")
+		}
+		switch {
+		case spec.Sort.Number != nil:
+			props = append(props, `sort: "number"`)
+		case spec.Sort.Text != nil:
+			props = append(props, `sort: "text"`)
 		}
 		fmt.Fprintf(&b, "  %s: { %s },\n", field, strings.Join(props, ", "))
 	}
@@ -390,14 +408,47 @@ export const CONDITION_FIELDS = {
   unit?: string
   operators: readonly ConditionOperator[]
   values?: readonly string[]
-  requires?: string
+  // A field of the instance capabilities response, or an instance capability.
+  requires?: keyof InstanceCapabilities | "read" | "trustedIdentity"
   legacy?: boolean
+  wrapsBetween?: boolean
+  sort?: "number" | "text"
 }>
 `)
 	return b.Bytes()
 }
 
-// tsString returns s as a TypeScript string literal. A JSON string is one.
+func generatePermissionAreas() []byte {
+	var b bytes.Buffer
+	b.WriteString(`/*
+ * Copyright (c) 2025-2026, s0up and the autobrr contributors.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+// Code generated by internal/automationsgen from the Go API key area and template tables. DO NOT EDIT.
+// Run "make generate" to update it.
+
+export const API_KEY_PERMISSION_AREAS = [
+`)
+	for _, info := range models.PermissionAreas {
+		levels := make([]string, len(info.Levels))
+		for i, level := range info.Levels {
+			levels[i] = string(level)
+		}
+		fmt.Fprintf(&b, "  { area: %s, levels: %s },\n", tsString(string(info.Area)), tsArray(levels))
+	}
+	b.WriteString("] as const\n\nexport const API_KEY_TEMPLATES = [\n")
+	for _, template := range models.PermissionTemplates {
+		perms := make([]string, len(template.Permissions))
+		for i, p := range template.Permissions {
+			perms[i] = fmt.Sprintf("{ area: %s, level: %s }", tsString(string(p.Area)), tsString(string(p.Level)))
+		}
+		fmt.Fprintf(&b, "  { id: %s, permissions: [%s], allowsInstanceLimit: %t },\n", tsString(template.ID), strings.Join(perms, ", "), template.AllowsInstanceLimit)
+	}
+	b.WriteString("] as const\n")
+	return b.Bytes()
+}
+
 func tsString(s string) string {
 	out, err := json.Marshal(s)
 	if err != nil {

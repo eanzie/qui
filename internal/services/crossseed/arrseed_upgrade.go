@@ -13,6 +13,7 @@ import (
 
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/services/arr"
+	"github.com/autobrr/qui/pkg/infohash"
 )
 
 // arrSeedMonitorPartialUpgrade polls qBit for a partial season pack torrent and triggers
@@ -46,7 +47,7 @@ func (r *ArrSeedRunner) monitorPartialUpgrade(
 		case <-ticker.C:
 		}
 
-		torrent, found, err := r.svc.syncManager.HasTorrentByAnyHash(ctx, instanceID, []string{torrentHash})
+		torrent, found, err := r.svc.syncManager.HasTorrentByAnyHash(ctx, instanceID, infohash.ParseAll([]string{torrentHash}))
 		if err != nil {
 			l.Debug().Err(err).Msg("arrseed: failed to check torrent status")
 			continue

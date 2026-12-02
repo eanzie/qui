@@ -3,17 +3,14 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-// Production checkout URL (hardcoded canonical Dodo buy URL).
-// Test checkout URL can be provided via Vite env for local/dev builds:
-// `VITE_DODO_TEST_CHECKOUT_URL="https://test.checkout.dodopayments.com/buy/<product_id>?quantity=1"`
 export const DODO_CHECKOUT_URL =
   import.meta.env.DEV && import.meta.env.VITE_DODO_TEST_CHECKOUT_URL? import.meta.env.VITE_DODO_TEST_CHECKOUT_URL: "https://checkout.dodopayments.com/buy/pdt_0NWpVDU3kVcVuB10ycNiQ?quantity=1"
 export const LICENSE_PORTAL_URL = "https://licenses.getqui.com"
 
-// Supporter subscription. Deliberately keyless: it issues no license key and grants
-// only the qui-patron Discord role. A keyed product here would grant premium themes,
-// since license activation cannot tell Dodo products apart.
-export const DODO_SUPPORTER_MONTHLY_URL = "https://checkout.dodopayments.com/buy/pdt_0NkFecY5CvwgHGP6TgDIZ?quantity=1"
-export const DODO_SUPPORTER_MONTHLY_PRICE = "$5"
-export const DODO_SUPPORTER_YEARLY_URL = "https://checkout.dodopayments.com/buy/pdt_0NkFeqcJL7YVFgj8p4vYg?quantity=1"
-export const DODO_SUPPORTER_YEARLY_PRICE = "$50"
+export const DODO_SUPPORTER_PLANS = [
+  { id: "24", price: "$24", monthlyPrice: "$2", url: "https://checkout.dodopayments.com/buy/pdt_0NsEXpOuhHMsJwbdagrM9?quantity=1" },
+  { id: "48", price: "$48", monthlyPrice: "$4", url: "https://checkout.dodopayments.com/buy/pdt_0NsEXpSFgcjPNVB6CI98V?quantity=1" },
+] as const
+export const SUPPORTER_PRODUCT_NAME = "supporter"
+export const DODO_CUSTOMER_PORTAL_URL = "https://customer.dodopayments.com/login/bus_0NWnkOye8uJm3odwDQQIO"
+export const THEME_LICENSE_MIN_PRICE = "$9.99"

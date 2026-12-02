@@ -4,6 +4,7 @@
 package sshtest
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
@@ -12,6 +13,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,148 +25,104 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// ExecMode selects what the test server's exec channel does, so a test can
-// stand up the servers the capability probe has to tell apart.
 type ExecMode int
 
 const (
-	// ExecGNU answers --version with GNU findutils/coreutils banners, and runs
-	// every other command through the local sh.
 	ExecGNU ExecMode = iota
-	// ExecBSD answers --version without any GNU banner.
 	ExecBSD
-	// ExecNonPOSIX is a login shell with the GNU tools that quotes like fish:
-	// a backslash before the closing quote escapes it, so the quote stays
-	// open and the command fails on an unbalanced quote.
 	ExecNonPOSIX
-	// ExecSplitQuote is a login shell with the GNU tools that quotes like
-	// nushell: it fails on the '\'' that closes a quote, escapes one and
-	// opens another.
 	ExecSplitQuote
-	// ExecCsh is a login shell with the GNU tools that quotes like tcsh: it
-	// fails on a newline in single quotes, which it reads as an unmatched
-	// quote whatever its history settings.
 	ExecCsh
-	// ExecSFTPOnly is a key restricted to sftp: every command is refused with
-	// a message and a non-zero exit status, the way a seedbox does it.
+	ExecRestrictedBash
+	ExecLoginBanner
+	ExecNoSh
 	ExecSFTPOnly
-	// ExecHang accepts the command and never answers it, the way a wedged or
-	// tarpitting host does. Only the client's own deadline ends the session.
 	ExecHang
-	// ExecStallOpen accepts the first session channel of a connection, the
-	// one sftp opens, and never answers the open of any later one.
 	ExecStallOpen
-	// ExecOneSession runs commands like ExecGNU but refuses a session channel
-	// while another is open, the way sshd does with MaxSessions 1.
 	ExecOneSession
-	// ExecTwoSessions refuses a session channel while two are open, the way
-	// sshd does with MaxSessions 2: sftp and one command fill it. The refusal
-	// arrives late, as over a real network, so a session can end before it.
 	ExecTwoSessions
-	// ExecRefuseEveryOtherSession runs commands like ExecGNU but refuses every
-	// second session channel, the sftp one never, the way sshd refuses an open
-	// that arrives before it counts the close of the session before it.
 	ExecRefuseEveryOtherSession
+	ExecUutils
 )
 
-// SFTPMode selects what the test server does with an sftp subsystem request.
 type SFTPMode int
 
 const (
-	// SFTPServe serves the subsystem through pkg/sftp.
 	SFTPServe SFTPMode = iota
-	// SFTPRefuse refuses the subsystem request.
 	SFTPRefuse
-	// SFTPStall accepts the subsystem request and never speaks sftp.
 	SFTPStall
-	// SFTPDropOnNextRequest serves sftp but closes the connection when the
-	// next request arrives, so that request is cut off in flight.
 	SFTPDropOnNextRequest
-	// SFTPCloseChannelOnNextRequest closes only the sftp channel when the
-	// next request arrives, the way sshd does when its sftp-server exits,
-	// and leaves the connection up.
 	SFTPCloseChannelOnNextRequest
-	// SFTPStallReadDir serves an empty in-memory tree whose directory
-	// listings hang, the way sftp-server does on a hung network mount. Every
-	// other request is answered. The first listing to arrive starts a timer
-	// that ends the stall on its own, so a client that ignores its deadline
-	// fails the test instead of hanging it. ReleaseStall ends it sooner.
 	SFTPStallReadDir
-	// SFTPStatEOF serves an empty in-memory tree and answers every stat and
-	// lstat with SSH_FX_EOF, which pkg/sftp hands its caller as io.EOF.
 	SFTPStatEOF
-	// SFTPNoHardlink serves sftp from a server that does not advertise
-	// hardlink@openssh.com, the way a non-OpenSSH server does. pkg/sftp's
-	// extension list is process-global, so the version reply is edited on
-	// its way out instead.
 	SFTPNoHardlink
-	// SFTPHoldNextMutation serves sftp but holds the next mkdir, remove, rmdir
-	// or hardlink request before the server sees it, until ReleaseStall or
-	// the stall timer. Requests after that one pass. HeldMutations counts
-	// the hold, so a test can cancel its caller while the request is held.
 	SFTPHoldNextMutation
-	// SFTPRefuseRemove serves an empty in-memory tree that refuses every
-	// remove with "permission denied" and every rmdir with a bare failure,
-	// the way two different errnos reach a client. pkg/sftp's Client.Remove
-	// then names the error from a link-following Stat.
 	SFTPRefuseRemove
+	SFTPStatVFS
+	SFTPRefuseLinkAndLstat
+	SFTPHoldNextWrite
 )
 
-const hardlinkExtension = "hardlink@openssh.com"
+const (
+	hardlinkExtension = "hardlink@openssh.com"
+	fsyncExtension    = "fsync@openssh.com"
+)
 
-// stallTimeout is how long a stalled listing waits before it releases itself.
 const stallTimeout = 3 * time.Second
 
-const versionBannerGNU = "find (GNU findutils) 4.8.0\nstat (GNU coreutils) 8.32\n"
+const (
+	versionBannerGNU    = "find (GNU findutils) 4.8.0\nstat (GNU coreutils) 8.32\n"
+	versionBannerUutils = "find (GNU findutils) 4.10.0\nstat (uutils coreutils) 0.10.0\n"
+)
 
-// Server is an in-process SSH server listening on loopback. It serves the sftp
-// subsystem through pkg/sftp and answers exec requests per its ExecMode, and it
-// counts handshakes and session channels so a test can assert that a refused
-// host key opened nothing.
 type Server struct {
 	Addr    string
 	HostKey ssh.PublicKey
 
 	exec ExecMode
 
-	mu              sync.Mutex
-	latency         time.Duration
-	sftpMode        SFTPMode
-	dials           int
-	auths           int
-	accepts         int
-	channels        int
-	stalledReadDirs int
-	heldMutations   int
-	commands        [][]string
-	live            map[*ssh.ServerConn]struct{}
+	mu             sync.Mutex
+	latency        time.Duration
+	maxConns       int
+	fsync          bool
+	stderr         int
+	sftpMode       SFTPMode
+	dials          int
+	auths          int
+	accepts        int
+	channels       int
+	keepalives     int
+	inFlight       int
+	maxInFlight    int
+	commands       [][]string
+	live           map[*ssh.ServerConn]struct{}
+	admitted       map[*ssh.ServerConn]int
+	reads          []ReadRange
+	readIndex      map[readKey]int
+	sessionWaiters []chan struct{}
+	dropOnExec     *execDrop
 
-	// wg tracks every goroutine the server starts, so Cleanup waits for all.
 	wg sync.WaitGroup
 
 	stallStart   sync.Once
 	stallTimer   *time.Timer
 	stallRelease chan struct{}
 	releaseStall func()
+	stalled      chan struct{}
+	markStalled  func()
 }
 
-// NewServer starts a server on 127.0.0.1 with hostKey and stops it when the
-// test ends.
 func NewServer(t testing.TB, hostKey ssh.Signer, exec ExecMode) *Server {
 	t.Helper()
 
-	server := &Server{exec: exec, HostKey: hostKey.PublicKey(), live: map[*ssh.ServerConn]struct{}{}, stallRelease: make(chan struct{})}
+	server := &Server{exec: exec, HostKey: hostKey.PublicKey(), live: map[*ssh.ServerConn]struct{}{},
+		admitted: map[*ssh.ServerConn]int{}, readIndex: map[readKey]int{}, stallRelease: make(chan struct{}), stalled: make(chan struct{})}
 	server.releaseStall = sync.OnceFunc(func() { close(server.stallRelease) })
+	server.markStalled = sync.OnceFunc(func() { close(server.stalled) })
 	config := &ssh.ServerConfig{
-		// Any key authenticates: these tests exercise host-key verification,
-		// not server-side authorization.
 		PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
 			return &ssh.Permissions{}, nil
 		},
-		// Counted here rather than in PublicKeyCallback: that callback must stay
-		// stateless (gosec G408), and the log hook sees every attempt anyway.
-		// A success also counts as an accept: x/crypto calls this hook before it
-		// answers, so the count is in place before the client's dial returns.
 		AuthLogCallback: func(_ ssh.ConnMetadata, method string, err error) {
 			if method != "publickey" {
 				return
@@ -201,8 +160,6 @@ func NewServer(t testing.TB, hostKey ssh.Signer, exec ExecMode) *Server {
 		server.ReleaseStall()
 		_ = listener.Close()
 		server.wg.Wait()
-		// The stall that set it ran on a goroutine Wait covered, so this read
-		// follows the write.
 		if server.stallTimer != nil {
 			server.stallTimer.Stop()
 		}
@@ -211,57 +168,54 @@ func NewServer(t testing.TB, hostKey ssh.Signer, exec ExecMode) *Server {
 	return server
 }
 
-// Dials returns the number of TCP connections the server accepted, whether or
-// not a handshake followed: a refused host key still counts here, which is how
-// a test proves a refusal was answered from the memo rather than redialled.
 func (s *Server) Dials() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.dials
 }
 
-// Auths returns the number of public-key authentication attempts, which is
-// how a test proves a rejected host key stopped the client before it
-// authenticated.
 func (s *Server) Auths() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.auths
 }
 
-// Accepts returns the number of SSH handshakes that passed authentication.
 func (s *Server) Accepts() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.accepts
 }
 
-// Channels returns the number of session channels the client opened.
 func (s *Server) Channels() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.channels
 }
 
-// StalledReadDirs returns the number of directory listings that reached the
-// stall, which is how a test proves its deadline covered the stall and not
-// something before it.
-func (s *Server) StalledReadDirs() int {
+func (s *Server) Keepalives() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.stalledReadDirs
+	return s.keepalives
 }
 
-// HeldMutations returns the number of mutation requests SFTPHoldNextMutation
-// has held, so a test can wait for the hold before it cancels.
-func (s *Server) HeldMutations() int {
+func (s *Server) Stalled() <-chan struct{} {
+	return s.stalled
+}
+
+func (s *Server) SessionOpened() <-chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.heldMutations
+	opened := make(chan struct{})
+	s.sessionWaiters = append(s.sessionWaiters, opened)
+	return opened
 }
 
-// ReleaseStall ends an SFTPStallReadDir or SFTPHoldNextMutation stall. Safe
-// to call more than once.
+func (s *Server) MaxInFlight() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxInFlight
+}
+
 func (s *Server) ReleaseStall() {
 	s.releaseStall()
 }
@@ -271,11 +225,7 @@ func (s *Server) serve(conn net.Conn, config *ssh.ServerConfig) {
 
 	s.mu.Lock()
 	s.dials++
-	latency := s.latency
 	s.mu.Unlock()
-	if latency > 0 {
-		conn = newLatencyConn(conn, latency, &s.wg)
-	}
 
 	sshConn, chans, reqs, err := ssh.NewServerConn(conn, config)
 	if err != nil {
@@ -283,22 +233,31 @@ func (s *Server) serve(conn net.Conn, config *ssh.ServerConfig) {
 	}
 	defer func() { _ = sshConn.Close() }()
 
-	s.mu.Lock()
-	s.live[sshConn] = struct{}{}
-	s.mu.Unlock()
+	if !s.admit(sshConn) {
+		return
+	}
 	defer func() {
 		s.mu.Lock()
 		delete(s.live, sshConn)
 		s.mu.Unlock()
 	}()
 
-	s.wg.Go(func() { ssh.DiscardRequests(reqs) })
+	s.wg.Go(func() {
+		for req := range reqs {
+			if req.Type == "keepalive@openssh.com" {
+				s.mu.Lock()
+				s.keepalives++
+				s.mu.Unlock()
+			}
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+		}
+	})
 
 	var sessions sync.WaitGroup
 	defer sessions.Wait()
 
-	// Closed before the sessions are waited on, which is what lets an ExecHang
-	// session stop hanging once the client has gone.
 	stalled := make(chan struct{})
 	defer close(stalled)
 
@@ -337,11 +296,28 @@ func (s *Server) serve(conn net.Conn, config *ssh.ServerConfig) {
 		}
 
 		open.Add(1)
+		s.mu.Lock()
+		for _, waiter := range s.sessionWaiters {
+			close(waiter)
+		}
+		s.sessionWaiters = nil
+		s.mu.Unlock()
 		sessions.Go(func() {
 			defer open.Add(-1)
 			s.handleSession(sshConn, channel, requests, stalled)
 		})
 	}
+}
+
+func (s *Server) admit(conn *ssh.ServerConn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.maxConns > 0 && len(s.live) >= s.maxConns {
+		return false
+	}
+	s.live[conn] = struct{}{}
+	s.admitted[conn] = len(s.admitted) + 1
+	return true
 }
 
 func (s *Server) handleSession(conn *ssh.ServerConn, channel ssh.Channel, requests <-chan *ssh.Request, stalled <-chan struct{}) {
@@ -362,7 +338,7 @@ func (s *Server) handleSession(conn *ssh.ServerConn, channel ssh.Channel, reques
 			switch mode {
 			case SFTPStall:
 				<-stalled
-			case SFTPStallReadDir, SFTPStatEOF, SFTPRefuseRemove:
+			case SFTPStallReadDir, SFTPStatEOF, SFTPRefuseRemove, SFTPStatVFS, SFTPRefuseLinkAndLstat:
 				s.serveInMemSFTP(channel, mode)
 			default:
 				s.serveSFTP(conn, channel)
@@ -376,10 +352,11 @@ func (s *Server) handleSession(conn *ssh.ServerConn, channel ssh.Channel, reques
 			}
 			_ = req.Reply(true, nil)
 			if s.execMode() == ExecHang {
+				s.markStalled()
 				<-stalled
 				return
 			}
-			s.sendExitStatus(channel, s.runCommand(channel, payload.Value))
+			s.runSession(conn, channel, payload.Value)
 			return
 
 		default:
@@ -390,6 +367,21 @@ func (s *Server) handleSession(conn *ssh.ServerConn, channel ssh.Channel, reques
 
 func (s *Server) serveSFTP(conn *ssh.ServerConn, channel ssh.Channel) {
 	cutter := &requestCutter{Channel: channel, conn: conn, server: s}
+	s.mu.Lock()
+	latency := s.latency
+	cutter.fsync = s.fsync
+	stderr := s.stderr
+	s.mu.Unlock()
+	if _, err := channel.Stderr().Write(bytes.Repeat([]byte("x"), stderr)); err != nil {
+		return
+	}
+	if cutter.fsync {
+		cutter.Channel = &requestRewriter{Channel: channel, fsync: cutter.fsync}
+	}
+	if latency > 0 {
+		cutter.latency = newLatencyWriter(channel, latency, s, &s.wg)
+		defer cutter.latency.close()
+	}
 	server, err := sftp.NewServer(cutter)
 	if err != nil {
 		return
@@ -398,22 +390,36 @@ func (s *Server) serveSFTP(conn *ssh.ServerConn, channel ssh.Channel) {
 	_ = server.Serve()
 }
 
-// serveInMemSFTP serves the modes built on pkg/sftp's in-memory tree. Serve
-// returns once its workers have, so a listing still stalled holds the session
-// until the stall ends.
 func (s *Server) serveInMemSFTP(channel ssh.Channel, mode SFTPMode) {
 	handlers := sftp.InMemHandler()
 	handlers.FileList = inMemLister{inner: handlers.FileList, server: s, mode: mode}
 	if mode == SFTPRefuseRemove {
 		handlers.FileCmd = removeRefuser{handlers.FileCmd}
 	}
+	if mode == SFTPRefuseLinkAndLstat {
+		handlers.FileCmd = linkRefuser{handlers.FileCmd}
+	}
+	if mode == SFTPStatVFS {
+		handlers.FileCmd = statVFSCmd{handlers.FileCmd}
+	}
 	server := sftp.NewRequestServer(channel, handlers)
 	defer func() { _ = server.Close() }()
 	_ = server.Serve()
 }
 
-// inMemLister answers from the in-memory tree, except for the requests its
-// mode is about.
+type statVFSCmd struct{ sftp.FileCmder }
+
+func (c statVFSCmd) StatVFS(r *sftp.Request) (*sftp.StatVFS, error) {
+	hostPath := r.Filepath
+	if native := strings.TrimPrefix(hostPath, "/"); filepath.VolumeName(native) != "" {
+		hostPath = native
+	}
+	if _, err := os.Stat(hostPath); err != nil {
+		return nil, err
+	}
+	return &sftp.StatVFS{Bsize: 4096, Frsize: 4096, Blocks: 1000, Bfree: 100, Bavail: 50, Fsid: 7}, nil
+}
+
 type inMemLister struct {
 	inner  sftp.FileLister
 	server *Server
@@ -430,16 +436,25 @@ func (l inMemLister) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	return l.inner.Filelist(r)
 }
 
-// Lstat keeps the in-memory tree's own lstat: without it pkg/sftp answers an
-// lstat as a link-following stat.
 func (l inMemLister) Lstat(r *sftp.Request) (sftp.ListerAt, error) {
+	if l.mode == SFTPRefuseLinkAndLstat {
+		return nil, sftp.ErrSSHFxPermissionDenied
+	}
 	if l.mode == SFTPStatEOF {
 		return nil, io.EOF
 	}
 	return l.inner.(sftp.LstatFileLister).Lstat(r)
 }
 
-// removeRefuser implements SFTPRefuseRemove.
+type linkRefuser struct{ sftp.FileCmder }
+
+func (c linkRefuser) Filecmd(r *sftp.Request) error {
+	if r.Method == "Link" {
+		return sftp.ErrSSHFxPermissionDenied
+	}
+	return c.FileCmder.Filecmd(r)
+}
+
 type removeRefuser struct{ sftp.FileCmder }
 
 func (c removeRefuser) Filecmd(r *sftp.Request) error {
@@ -452,42 +467,77 @@ func (c removeRefuser) Filecmd(r *sftp.Request) error {
 	return c.FileCmder.Filecmd(r)
 }
 
-// ListAt is the stalled listing.
 func (l inMemLister) ListAt([]os.FileInfo, int64) (int, error) {
 	s := l.server
-	s.mu.Lock()
-	s.stalledReadDirs++
-	s.mu.Unlock()
+	s.markStalled()
 	s.stallStart.Do(func() { s.stallTimer = time.AfterFunc(stallTimeout, s.releaseStall) })
 	<-s.stallRelease
 	return 0, io.EOF
 }
 
-func (s *Server) runCommand(channel ssh.Channel, command string) uint32 {
+func (s *Server) runSession(conn *ssh.ServerConn, channel ssh.Channel, request string) {
+	if status, refused := s.loginShell(channel, request); refused {
+		s.sendExitStatus(channel, status)
+		return
+	}
+	stdin, err := io.ReadAll(channel)
+	if err != nil {
+		return
+	}
+	script := string(stdin)
+	if drop := s.takeExecDrop(script); drop != nil {
+		_, _ = io.WriteString(channel, drop.output)
+		if drop.cleanExit {
+			s.sendExitStatus(channel, 0)
+		} else {
+			_ = conn.Close()
+		}
+		return
+	}
+	s.sendExitStatus(channel, s.runCommand(channel, request, script))
+}
+
+func (s *Server) loginShell(channel ssh.Channel, request string) (status uint32, refused bool) {
 	mode := s.execMode()
 	if mode == ExecSFTPOnly {
 		_, _ = io.WriteString(channel.Stderr(), "This service allows sftp connections only.\n")
-		return 1
+		return 1, true
 	}
-	// A real login writes shell and motd noise to stderr while the command
-	// writes its own output to stdout, so both streams are busy at once.
 	_, _ = io.WriteString(channel.Stderr(), strings.Repeat("welcome to the test host\n", 64))
+	commandName, _, _ := strings.Cut(request, " ")
 	switch {
-	case mode == ExecNonPOSIX && quotedAny(command, func(q string) bool { return strings.HasSuffix(q, `\`) }):
+	case mode == ExecNonPOSIX && quotedAny(request, func(q string) bool { return strings.HasSuffix(q, `\`) }):
 		_, _ = io.WriteString(channel.Stderr(), "fish: Unexpected end of string, quotes are not balanced\n")
-		return 127
-	case mode == ExecSplitQuote && strings.Contains(command, `'\''`):
+		return 127, true
+	case mode == ExecSplitQuote && strings.Contains(request, `'\''`):
 		_, _ = io.WriteString(channel.Stderr(), "Error: nu::parser::unexpected_eof\n")
-		return 1
-	case mode == ExecCsh && quotedAny(command, func(q string) bool { return strings.Contains(q, "\n") }):
+		return 1, true
+	case mode == ExecCsh && quotedAny(request, func(q string) bool { return strings.Contains(q, "\n") }):
 		_, _ = io.WriteString(channel.Stderr(), "Unmatched '''.\n")
-		return 1
-	case strings.Contains(command, "--version") && mode != ExecBSD:
+		return 1, true
+	case mode == ExecRestrictedBash && strings.Contains(commandName, "/"):
+		_, _ = io.WriteString(channel.Stderr(), "bash: "+commandName+": restricted: cannot specify `/' in command names\n")
+		return 1, true
+	case mode == ExecNoSh && commandName == "sh":
+		_, _ = io.WriteString(channel.Stderr(), "bash: sh: command not found\n")
+		return 127, true
+	case mode == ExecLoginBanner:
+		_, _ = io.WriteString(channel, "Welcome to the test host\n")
+	}
+	return 0, false
+}
+
+func (s *Server) runCommand(channel ssh.Channel, request, script string) uint32 {
+	mode := s.execMode()
+	switch {
+	case strings.Contains(script, "--version") && mode == ExecUutils:
+		_, _ = io.WriteString(channel, versionBannerUutils)
+	case strings.Contains(script, "--version") && mode != ExecBSD:
 		_, _ = io.WriteString(channel, versionBannerGNU)
-	case strings.Contains(command, "--version"):
+	case strings.Contains(script, "--version"):
 		_, _ = io.WriteString(channel, "find: unknown option --version\nstat: unknown option --version\n")
 	default:
-		return s.runShell(channel, command)
+		return s.runShell(channel, request, script)
 	}
 	return 0
 }
@@ -498,37 +548,74 @@ func (s *Server) execMode() ExecMode {
 	return s.exec
 }
 
-// SetExec changes what the exec channel does for commands from now on, the
-// way an edit of authorized_keys changes what a key may run.
 func (s *Server) SetExec(mode ExecMode) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.exec = mode
 }
 
+type execDrop struct {
+	match, output string
+	cleanExit     bool
+}
+
+func (s *Server) DropOnExec(match, output string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dropOnExec = &execDrop{match: match, output: output}
+}
+
+func (s *Server) TruncateOnExec(match, output string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dropOnExec = &execDrop{match: match, output: output, cleanExit: true}
+}
+
+func (s *Server) takeExecDrop(command string) *execDrop {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	drop := s.dropOnExec
+	if drop == nil || !strings.Contains(command, drop.match) {
+		return nil
+	}
+	s.dropOnExec = nil
+	return drop
+}
+
 func (s *Server) sendExitStatus(channel ssh.Channel, status uint32) {
 	_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
 }
 
-// SetLatency delays every byte the server sends on connections accepted from
-// now on by d, the way a distant host does. Delivery is deferred, not
-// serialised: requests the client pipelines still overlap, so a test can
-// show what concurrency buys against a round trip rather than a slow server.
 func (s *Server) SetLatency(d time.Duration) {
 	s.mu.Lock()
 	s.latency = d
 	s.mu.Unlock()
 }
 
-// SetSFTP sets what later sftp subsystem requests get.
+func (s *Server) SetMaxConnections(n int) {
+	s.mu.Lock()
+	s.maxConns = n
+	s.mu.Unlock()
+}
+
+func (s *Server) SetFsync(advertise bool) {
+	s.mu.Lock()
+	s.fsync = advertise
+	s.mu.Unlock()
+}
+
+func (s *Server) SetStderr(n int) {
+	s.mu.Lock()
+	s.stderr = n
+	s.mu.Unlock()
+}
+
 func (s *Server) SetSFTP(mode SFTPMode) {
 	s.mu.Lock()
 	s.sftpMode = mode
 	s.mu.Unlock()
 }
 
-// DropConnections closes every live connection, the way a host that reboots or
-// an idle timeout that fires does, so a test can assert the client redials.
 func (s *Server) DropConnections() {
 	s.mu.Lock()
 	conns := make([]*ssh.ServerConn, 0, len(s.live))
@@ -542,9 +629,6 @@ func (s *Server) DropConnections() {
 	}
 }
 
-// DeadAddr returns a 127.0.0.1 address that was listening a moment ago and is
-// closed now, so a dial to it is refused rather than left to whatever the host
-// happens to run on a fixed port.
 func DeadAddr(t testing.TB) string {
 	t.Helper()
 
@@ -557,9 +641,12 @@ func DeadAddr(t testing.TB) string {
 	return addr
 }
 
-// NewHangingListener accepts TCP connections and never speaks SSH, so a dial
-// against it blocks in the handshake until the caller's context gives up.
-func NewHangingListener(t testing.TB) string {
+type HangingListener struct {
+	Addr     string
+	Accepted <-chan struct{}
+}
+
+func NewHangingListener(t testing.TB) *HangingListener {
 	t.Helper()
 
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -567,6 +654,7 @@ func NewHangingListener(t testing.TB) string {
 		t.Fatalf("listen: %v", err)
 	}
 
+	accepted := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		var conns []net.Conn
@@ -580,6 +668,9 @@ func NewHangingListener(t testing.TB) string {
 			if err != nil {
 				return
 			}
+			if conns == nil {
+				close(accepted)
+			}
 			conns = append(conns, conn)
 		}
 	})
@@ -589,10 +680,9 @@ func NewHangingListener(t testing.TB) string {
 		wg.Wait()
 	})
 
-	return listener.Addr().String()
+	return &HangingListener{Addr: listener.Addr().String(), Accepted: accepted}
 }
 
-// NewSigner returns a fresh ed25519 host key signer.
 func NewSigner() ssh.Signer {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -605,9 +695,6 @@ func NewSigner() ssh.Signer {
 	return signer
 }
 
-// NewRSASigner returns a fresh RSA host key signer, for the tests that need a
-// host to change key type. 2048 bits keeps key generation off the critical
-// path of the test run.
 func NewRSASigner() ssh.Signer {
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -620,18 +707,15 @@ func NewRSASigner() ssh.Signer {
 	return signer
 }
 
-// requestCutter cuts off the next request once mode asks for it. It closes the
-// connection, or only the channel, on the first bytes a client sends, before
-// the sftp server sees them.
 type requestCutter struct {
 	ssh.Channel
-	conn        *ssh.ServerConn
-	versionSent bool
-	server      *Server
-	// bodyLeft is how many bytes of the current request body are still to
-	// be read; zero means the next read is a 4-byte length header. pkg/sftp
-	// reads a request as exactly those two reads.
+	conn              *ssh.ServerConn
+	versionSent       bool
+	server            *Server
+	latency           *latencyWriter
+	fsync             bool
 	bodyLen, bodyLeft int
+	answerLeft        int
 }
 
 func (t *requestCutter) mode() SFTPMode {
@@ -650,36 +734,119 @@ func (t *requestCutter) Read(p []byte) (int, error) {
 		_ = t.conn.Close()
 	case SFTPCloseChannelOnNextRequest:
 		_ = t.Close()
-	case SFTPHoldNextMutation:
-		t.holdMutation(p[:n])
 	default:
-		// Every other mode lets the request through.
+	}
+	if t.readRequestType(p[:n]) {
+		t.server.requested()
+		if p[0] == fxpRead {
+			t.server.read(t.conn, p[:n])
+		}
+		switch t.mode() {
+		case SFTPHoldNextMutation:
+			t.holdMutation(p[0])
+		case SFTPHoldNextWrite:
+			if p[0] == fxpWrite {
+				t.hold()
+			}
+		default:
+		}
 	}
 	return n, err
 }
 
-// latencyConn defers each write by a fixed delay through an ordered queue, so
-// bytes arrive late but in order and later writes do not wait for earlier ones.
-type latencyConn struct {
-	net.Conn
-	delay time.Duration
-	queue chan delayed
-	done  chan struct{}
-	once  sync.Once
+func (t *requestCutter) readRequestType(b []byte) bool {
+	if t.bodyLeft == 0 {
+		if len(b) == 4 {
+			t.bodyLen = int(binary.BigEndian.Uint32(b))
+			t.bodyLeft = t.bodyLen
+		}
+		return false
+	}
+	first := t.bodyLeft == t.bodyLen
+	t.bodyLeft = max(t.bodyLeft-len(b), 0)
+	return first
+}
+
+type ReadRange struct {
+	Conn     int
+	From, To int64
+}
+
+type readKey struct {
+	conn   *ssh.ServerConn
+	handle string
+}
+
+const (
+	fxpRead  = 5
+	fxpWrite = 6
+)
+
+func (s *Server) ReadRanges() []ReadRange {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.reads)
+}
+
+func (s *Server) read(conn *ssh.ServerConn, body []byte) {
+	if len(body) < 9 {
+		return
+	}
+	handleLen := int(binary.BigEndian.Uint32(body[5:9]))
+	rest := body[9:]
+	if len(rest) < handleLen+12 {
+		return
+	}
+	offset := int64(binary.BigEndian.Uint64(rest[handleLen:]))
+	end := offset + int64(binary.BigEndian.Uint32(rest[handleLen+8:]))
+	key := readKey{conn: conn, handle: string(rest[:handleLen])}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i, ok := s.readIndex[key]
+	if !ok {
+		s.readIndex[key] = len(s.reads)
+		s.reads = append(s.reads, ReadRange{Conn: s.admitted[conn], From: offset, To: end})
+		return
+	}
+	s.reads[i].From, s.reads[i].To = min(s.reads[i].From, offset), max(s.reads[i].To, end)
+}
+
+func (s *Server) requested() {
+	s.mu.Lock()
+	s.inFlight++
+	s.maxInFlight = max(s.maxInFlight, s.inFlight)
+	s.mu.Unlock()
+}
+
+func (s *Server) answered() {
+	s.mu.Lock()
+	s.inFlight--
+	s.mu.Unlock()
+}
+
+type latencyWriter struct {
+	w      io.Writer
+	server *Server
+	delay  time.Duration
+	queue  chan delayed
+	done   chan struct{}
+	once   sync.Once
 }
 
 type delayed struct {
-	at   time.Time
-	data []byte
+	at     time.Time
+	data   []byte
+	answer bool
 }
 
-func newLatencyConn(conn net.Conn, delay time.Duration, wg *sync.WaitGroup) *latencyConn {
-	c := &latencyConn{Conn: conn, delay: delay, queue: make(chan delayed, 1024), done: make(chan struct{})}
+func newLatencyWriter(w io.Writer, delay time.Duration, server *Server, wg *sync.WaitGroup) *latencyWriter {
+	c := &latencyWriter{w: w, server: server, delay: delay, queue: make(chan delayed, 1024), done: make(chan struct{})}
 	wg.Go(c.forward)
 	return c
 }
 
-func (c *latencyConn) forward() {
+func (c *latencyWriter) forward() {
 	for {
 		select {
 		case <-c.done:
@@ -692,9 +859,10 @@ func (c *latencyConn) forward() {
 				timer.Stop()
 				return
 			}
-			if _, err := c.Conn.Write(d.data); err != nil {
-				// A dead peer must surface as a write error, not a queue that
-				// accepts 1024 more writes and then blocks.
+			if d.answer {
+				c.server.answered()
+			}
+			if _, err := c.w.Write(d.data); err != nil {
 				c.once.Do(func() { close(c.done) })
 				return
 			}
@@ -702,60 +870,97 @@ func (c *latencyConn) forward() {
 	}
 }
 
-func (c *latencyConn) Write(p []byte) (int, error) {
-	data := append([]byte(nil), p...)
+func (c *latencyWriter) write(p []byte, answer bool) error {
 	select {
-	case c.queue <- delayed{at: time.Now().Add(c.delay), data: data}:
-		return len(p), nil
+	case c.queue <- delayed{at: time.Now().Add(c.delay), data: bytes.Clone(p), answer: answer}:
+		return nil
 	case <-c.done:
-		return 0, net.ErrClosed
+		return net.ErrClosed
 	}
 }
 
-func (c *latencyConn) Close() error {
+func (c *latencyWriter) close() {
 	c.once.Do(func() { close(c.done) })
-	return c.Conn.Close()
 }
 
-// holdMutation follows the request framing and blocks on the first byte of a
-// mutation's body, which is its type, until the stall is released. One hold
-// only: the mode is cleared so rollback after the hold runs unhindered.
-func (t *requestCutter) holdMutation(b []byte) {
-	if t.bodyLeft == 0 {
-		if len(b) == 4 {
-			t.bodyLen = int(binary.BigEndian.Uint32(b))
-			t.bodyLeft = t.bodyLen
+type requestRewriter struct {
+	ssh.Channel
+	fsync   bool
+	pending []byte
+}
+
+func (c *requestRewriter) Read(p []byte) (int, error) {
+	if len(c.pending) == 0 {
+		var header [4]byte
+		if _, err := io.ReadFull(c.Channel, header[:]); err != nil {
+			return 0, err
 		}
-		return
+		packet := make([]byte, 4+int(binary.BigEndian.Uint32(header[:])))
+		copy(packet, header[:])
+		body := packet[4:]
+		if _, err := io.ReadFull(c.Channel, body); err != nil {
+			return 0, err
+		}
+		c.pending = packet
+		if handle, ok := fsyncHandle(body); ok && c.fsync {
+			c.pending = binary.BigEndian.AppendUint32(nil, uint32(1+4+len(handle)+4))
+			c.pending = append(c.pending, 10)
+			c.pending = append(c.pending, body[1:5]...)
+			c.pending = append(c.pending, handle...)
+			c.pending = binary.BigEndian.AppendUint32(c.pending, 0)
+		}
 	}
-	first := t.bodyLeft == t.bodyLen
-	t.bodyLeft = max(t.bodyLeft-len(b), 0)
-	if !first {
-		return
+	n := copy(p, c.pending)
+	c.pending = c.pending[n:]
+	return n, nil
+}
+
+func fsyncHandle(body []byte) ([]byte, bool) {
+	if len(body) < 9 || body[0] != 200 {
+		return nil, false
 	}
-	switch b[0] {
-	case 13, 14, 15, 200: // REMOVE, MKDIR, RMDIR, EXTENDED (hardlink)
+	name := body[9:]
+	nameLen := binary.BigEndian.Uint32(body[5:9])
+	if uint32(len(name)) < nameLen || string(name[:nameLen]) != fsyncExtension {
+		return nil, false
+	}
+	return name[nameLen:], true
+}
+
+func (t *requestCutter) holdMutation(requestType byte) {
+	switch requestType {
+	case 13, 14, 15, 200:
 	default:
 		return
 	}
+	t.hold()
+}
+
+func (t *requestCutter) hold() {
 	s := t.server
 	s.mu.Lock()
-	s.heldMutations++
 	s.sftpMode = SFTPServe
 	s.mu.Unlock()
+	s.markStalled()
 	s.stallStart.Do(func() { s.stallTimer = time.AfterFunc(stallTimeout, s.releaseStall) })
 	<-s.stallRelease
 }
 
-// Write strips the hardlink extension from the server's SSH_FXP_VERSION reply
-// when the mode asks for it. Only the first write is looked at: the version
-// packet is always the server's first send, and later writes may be payload
-// chunks (file data, names) whose bytes mean nothing to this parser.
 func (t *requestCutter) Write(p []byte) (int, error) {
+	answer := t.answerLeft == 0 && len(p) >= 4
+	if answer {
+		t.answerLeft = 4 + int(binary.BigEndian.Uint32(p))
+	}
+	t.answerLeft = max(t.answerLeft-len(p), 0)
+
 	first := !t.versionSent
 	t.versionSent = true
-	if !first || t.mode() != SFTPNoHardlink || len(p) < 9 || p[4] != 2 {
-		return t.Channel.Write(p)
+	stripHardlink := t.mode() == SFTPNoHardlink
+	if !first || (!stripHardlink && !t.fsync) || len(p) < 9 || p[4] != 2 {
+		if err := t.send(p, answer); err != nil {
+			return 0, err
+		}
+		return len(p), nil
 	}
 	out := append([]byte(nil), p[:9]...)
 	rest := p[9:]
@@ -765,13 +970,30 @@ func (t *requestCutter) Write(p []byte) (int, error) {
 		dataLen := binary.BigEndian.Uint32(rest[4+nameLen:])
 		pair := rest[:8+nameLen+dataLen]
 		rest = rest[len(pair):]
-		if string(name) != hardlinkExtension {
+		if !stripHardlink || string(name) != hardlinkExtension {
 			out = append(out, pair...)
 		}
 	}
+	if t.fsync {
+		out = binary.BigEndian.AppendUint32(out, uint32(len(fsyncExtension)))
+		out = append(out, fsyncExtension...)
+		out = binary.BigEndian.AppendUint32(out, 1)
+		out = append(out, '1')
+	}
 	binary.BigEndian.PutUint32(out, uint32(len(out)-4))
-	if _, err := t.Channel.Write(out); err != nil {
+	if err := t.send(out, answer); err != nil {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+func (t *requestCutter) send(p []byte, answer bool) error {
+	if t.latency != nil {
+		return t.latency.write(p, answer)
+	}
+	if answer {
+		t.server.answered()
+	}
+	_, err := t.Channel.Write(p)
+	return err
 }

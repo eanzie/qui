@@ -4,6 +4,7 @@
 package dirscan
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -17,19 +18,34 @@ import (
 type trackedFilesIndex struct {
 	byPath   map[string]*models.DirScanFile
 	byFileID map[fsops.FileKey]*models.DirScanFile
+	instance *models.Instance
+	endpoint []byte
+}
+
+func (idx *trackedFilesIndex) storedFileID(id hardlink.FileID) []byte {
+	if id.IsZero() {
+		return nil
+	}
+	stored := id.Bytes()
+	if idx != nil {
+		stored = append(stored, idx.endpoint...)
+	}
+	return stored
 }
 
 func (idx *trackedFilesIndex) keyOf(id hardlink.FileID) (fsops.FileKey, bool) {
-	return fsops.FileKeyOf(id, nil)
+	return fsops.FileKeyOf(id, idx.instance)
 }
 
-// keyOfStored decodes a dir_scan_files.file_id value. A row from before the
-// tagged form decodes to no identity and is never indexed.
 func (idx *trackedFilesIndex) keyOfStored(stored []byte) (fsops.FileKey, bool) {
-	return idx.keyOf(hardlink.FileIDFromBytes(stored))
+	raw, ok := bytes.CutSuffix(stored, idx.endpoint)
+	if !ok {
+		return fsops.FileKey{}, false
+	}
+	return idx.keyOf(hardlink.FileIDFromBytes(raw))
 }
 
-func (s *Service) loadTrackedFilesIndex(ctx context.Context, directoryID int) (*trackedFilesIndex, error) {
+func (s *Service) loadTrackedFilesIndex(ctx context.Context, directoryID int, instance *models.Instance) (*trackedFilesIndex, error) {
 	if s == nil || s.store == nil {
 		return nil, nil
 	}
@@ -39,6 +55,8 @@ func (s *Service) loadTrackedFilesIndex(ctx context.Context, directoryID int) (*
 	idx := &trackedFilesIndex{
 		byPath:   make(map[string]*models.DirScanFile),
 		byFileID: make(map[fsops.FileKey]*models.DirScanFile),
+		instance: instance,
+		endpoint: fsops.WalkedEndpointTag(instance),
 	}
 
 	offset := 0
@@ -72,6 +90,7 @@ func (s *Service) loadTrackedFilesIndex(ctx context.Context, directoryID int) (*
 func (s *Service) refreshTrackedFilesFromScan(
 	ctx context.Context,
 	directoryID int,
+	instance *models.Instance,
 	scanResult *ScanResult,
 	fileIDIndex *seedingIndex,
 	l *zerolog.Logger,
@@ -80,7 +99,7 @@ func (s *Service) refreshTrackedFilesFromScan(
 		return nil, nil
 	}
 
-	idx, err := s.loadTrackedFilesIndex(ctx, directoryID)
+	idx, err := s.loadTrackedFilesIndex(ctx, directoryID, instance)
 	if err != nil {
 		return nil, err
 	}
@@ -94,8 +113,7 @@ func (s *Service) refreshTrackedFilesFromScan(
 				continue
 			}
 
-			alreadySeeding := isFileAlreadySeedingByFileID(scanned, fileIDIndex)
-			fileModel, err := buildTrackedFileUpsert(directoryID, scanned, idx, alreadySeeding, l)
+			fileModel, err := buildTrackedFileUpsert(directoryID, scanned, idx, fileIDIndex, l)
 			if err != nil {
 				return nil, err
 			}
@@ -106,7 +124,6 @@ func (s *Service) refreshTrackedFilesFromScan(
 				return nil, fmt.Errorf("upsert tracked file: %w", err)
 			}
 
-			// Keep the in-memory index in sync for eligibility filtering.
 			idx.byPath[fileModel.FilePath] = fileModel
 			if key, ok := idx.keyOfStored(fileModel.FileID); ok {
 				idx.byFileID[key] = fileModel
@@ -129,17 +146,15 @@ func buildTrackedFileUpsert(
 	directoryID int,
 	scanned *ScannedFile,
 	idx *trackedFilesIndex,
-	alreadySeeding bool,
+	seeding *seedingIndex,
 	l *zerolog.Logger,
 ) (*models.DirScanFile, error) {
 	if directoryID <= 0 || scanned == nil {
 		return nil, nil
 	}
+	alreadySeeding := isFileAlreadySeedingByFileID(scanned, seeding)
 
-	var fileID []byte
-	if !scanned.FileID.IsZero() {
-		fileID = scanned.FileID.Bytes()
-	}
+	fileID := idx.storedFileID(scanned.FileID)
 
 	existing, matchedBy := lookupTrackedFile(scanned, idx)
 
@@ -150,7 +165,7 @@ func buildTrackedFileUpsert(
 	unchanged := false
 
 	if existing != nil {
-		unchanged = existing.FileSize == scanned.Size && existing.FileModTime.Equal(scanned.ModTime)
+		unchanged = existing.FileSize == scanned.Size && existing.FileModTime.Unix() == scanned.ModTime.Unix()
 		if unchanged {
 			status = existing.Status
 			matchedTorrentHash = existing.MatchedTorrentHash
@@ -159,8 +174,6 @@ func buildTrackedFileUpsert(
 		}
 	}
 
-	// If the file is already seeding, treat it as final (unless it was already finalized
-	// to a different status like matched).
 	if alreadySeeding && (existing == nil || !isFinalFileStatus(existing.Status)) {
 		status = models.DirScanFileStatusAlreadySeeding
 		matchedTorrentHash = ""
@@ -168,17 +181,15 @@ func buildTrackedFileUpsert(
 		searchedIndexerIDs = nil
 	}
 
-	// If the torrent disappeared since the last scan, clear already_seeding so the file becomes eligible again.
-	if existing != nil && existing.Status == models.DirScanFileStatusAlreadySeeding && !alreadySeeding {
-		status = models.DirScanFileStatusPending
-		matchedTorrentHash = ""
-		matchedIndexerID = nil
-		searchedIndexerIDs = nil
+	if existing != nil && existing.Status == models.DirScanFileStatusAlreadySeeding {
+		if alreadySeeding || !seeding.knowsNotSeeding(scanned.FileID) {
+			status = models.DirScanFileStatusAlreadySeeding
+		} else {
+			status = models.DirScanFileStatusPending
+		}
 	}
 
-	// If the file changed on disk, clear any prior match and reprocess.
 	if existing != nil && status != existing.Status {
-		// status already pending; ensure match info isn't carried forward.
 		matchedTorrentHash = ""
 		matchedIndexerID = nil
 		searchedIndexerIDs = nil

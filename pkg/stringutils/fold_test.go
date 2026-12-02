@@ -10,9 +10,6 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// The fold helpers exist only because they avoid allocating, so every one of
-// them has to return exactly what the strings.ToLower spelling returns.
-
 var foldSamples = []string{
 	"",
 	"a",
@@ -31,9 +28,6 @@ var foldSamples = []string{
 	"İ",
 }
 
-// The Kelvin sign and capital sharp s lower-case to FEWER bytes ("k", "ß"),
-// and the dotted capital I to MORE ("i" plus a combining dot), so they catch
-// any byte-length arithmetic that runs before the non-ASCII fallback.
 var foldNeedles = []string{"", "s01", "S01", "release", "ø", "æbler", "  ", "grpa", "nomatch", "a", "K", "ẞ", "İ"}
 
 func TestContainsFoldMatchesLowerContains(t *testing.T) {
@@ -54,7 +48,6 @@ func TestCompareFoldMatchesLowerCompare(t *testing.T) {
 		}
 	}
 
-	// Prefix and case-boundary cases the sample list does not cover.
 	extra := [][2]string{
 		{"abc", "ABCD"}, {"ABCD", "abc"}, {"abc", "abc"}, {"", "a"}, {"a", ""},
 		{"Zebra", "apple"}, {"apple", "Zebra"}, {"a", "Æ"}, {"Æ", "a"}, {"æ", "Æ"},
@@ -76,4 +69,21 @@ func TestHasPrefixSuffixFoldMatchLowerForms(t *testing.T) {
 			assert.Equal(t, strings.HasSuffix(strings.ToLower(s), lower), HasSuffixFold(s, strings.ToUpper(needle)), "upper suffix %q in %q", needle, s)
 		}
 	}
+}
+
+func FuzzFoldMatchesLowerCase(f *testing.F) {
+	for _, s := range foldSamples {
+		for _, needle := range []string{"", "s01", "K", "ẞ", "\xff"} {
+			f.Add(s, needle)
+		}
+	}
+	f.Add("Ab\xffc", "AB")
+	f.Add("K", "k")
+	f.Fuzz(func(t *testing.T, s, sub string) {
+		lowerS, lowerSub := strings.ToLower(s), strings.ToLower(sub)
+		assert.Equal(t, strings.Contains(lowerS, lowerSub), ContainsFold(s, sub), "ContainsFold(%q, %q)", s, sub)
+		assert.Equal(t, strings.HasPrefix(lowerS, lowerSub), HasPrefixFold(s, sub), "HasPrefixFold(%q, %q)", s, sub)
+		assert.Equal(t, strings.HasSuffix(lowerS, lowerSub), HasSuffixFold(s, sub), "HasSuffixFold(%q, %q)", s, sub)
+		assert.Equal(t, strings.Compare(lowerS, lowerSub), CompareFold(s, sub), "CompareFold(%q, %q)", s, sub)
+	})
 }

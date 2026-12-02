@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/autobrr/qui/internal/buildinfo"
 )
 
 func TestAvailability(t *testing.T) {
@@ -46,7 +48,7 @@ func TestAvailability(t *testing.T) {
 			got := Decide(Inputs{
 				AppContainer:      appContainer(exists, tt.pid, tt.kubernetes),
 				DisableSelfUpdate: tt.disabled,
-				ReleaseVersion:    isReleaseVersion(tt.version),
+				ReleaseVersion:    buildinfo.IsRelease(tt.version),
 				DirWritable:       tt.dirWritable,
 			})
 			require.Equal(t, Availability{SelfUpdate: tt.wantSelfUpdate, Restart: tt.wantRestart, SelfUpdateUnavailableReason: tt.wantReason}, got)
@@ -63,6 +65,23 @@ func TestProbeWritable(t *testing.T) {
 	require.Empty(t, entries, "the probe file must be deleted")
 
 	require.Error(t, probeWritable(filepath.Join(dir, "missing")))
+}
+
+func TestDirWritableSkipsTheProbeInAContainer(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing")
+
+	writable, err := dirWritable(true, missing)
+	require.NoError(t, err)
+	require.False(t, writable)
+
+	writable, err = dirWritable(false, missing)
+	require.Error(t, err)
+	require.False(t, writable)
+
+	writable, err = dirWritable(false, dir)
+	require.NoError(t, err)
+	require.True(t, writable)
 }
 
 func TestAvailabilityReasonPriority(t *testing.T) {

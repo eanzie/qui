@@ -87,7 +87,7 @@ func BenchmarkFullMigrationTestDB(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		db, err := database.New(filepath.Join(parent, fmt.Sprintf("full-%d.db", i)))
+		db, err := database.New(filepath.Join(parent, fmt.Sprintf("full-%d.db", i)), "")
 		if err != nil {
 			b.Fatalf("create full migration db: %v", err)
 		}
@@ -112,7 +112,7 @@ func BenchmarkClonedMigratedTestDB(b *testing.B) {
 		if err := copyFile(templatePath, dbPath); err != nil {
 			b.Fatalf("clone migrated template: %v", err)
 		}
-		db, err := database.New(dbPath)
+		db, err := database.New(dbPath, "")
 		if err != nil {
 			b.Fatalf("open cloned migration db: %v", err)
 		}
@@ -239,7 +239,6 @@ func disableBenchmarkLogs(b *testing.B) {
 	})
 }
 
-// Two tests that start in the same clock tick must not claim the same schema.
 func TestSchemaNamesDifferWithinOneClockTick(t *testing.T) {
 	now := time.Now()
 	first := testSchemaName("filesmanager", now)
@@ -249,9 +248,6 @@ func TestSchemaNamesDifferWithinOneClockTick(t *testing.T) {
 	}
 }
 
-// cloneHelperEnv makes TestTemplateSharedAcrossProcesses act as the subprocess
-// that clones the template, the way another package process would. The
-// cross-process tests start it with cloneHelperCmd.
 const cloneHelperEnv = "QUI_TESTDB_CLONE_HELPER"
 
 func TestTemplateSharedAcrossProcesses(t *testing.T) {
@@ -354,7 +350,6 @@ func runCloneHelper(t *testing.T, cacheDir, tmpDir string) {
 	}
 }
 
-// onlyTemplate fails unless dir holds exactly one finished template file.
 func onlyTemplate(t *testing.T, dir string) os.FileInfo {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -377,8 +372,6 @@ func TestTemplateCacheDirFallsBackToTempDir(t *testing.T) {
 	t.Setenv("TMP", tmp)
 	t.Setenv("TEMP", tmp)
 
-	// A regular file where the cache directory should be makes it impossible
-	// to create, even for root.
 	blocker := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -508,5 +501,30 @@ func TestEnsurePrivateDir(t *testing.T) {
 				t.Fatalf("ensurePrivateDir() error = %v, want substring %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestTemplateFolderGetsNoPreMigrationCopy(t *testing.T) {
+	disableTestLogs(t)
+
+	templatePath, err := migratedTemplatePath()
+	if err != nil {
+		t.Fatalf("migrated template path: %v", err)
+	}
+	clone := NewMigratedSQLite(t, "no-copy")
+	if err := clone.Close(); err != nil {
+		t.Fatalf("close clone: %v", err)
+	}
+
+	for _, dir := range []string{filepath.Dir(templatePath), filepath.Dir(clone.SQLitePath())} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("read %s: %v", dir, err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "qui-") || strings.HasPrefix(entry.Name(), ".qui-pre-migration-") {
+				t.Fatalf("%s holds a Pre-migration copy %s", dir, entry.Name())
+			}
+		}
 	}
 }

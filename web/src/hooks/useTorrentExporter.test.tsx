@@ -30,16 +30,17 @@ vi.mock("react-i18next", () => ({
   }),
 }))
 
-vi.mock("@/lib/incognito", () => ({
-  getLinuxIsoName: vi.fn((hash: string) => `linux-${hash}.iso`),
-  getLinuxCategory: vi.fn((hash: string) => `linux-category-${hash}`),
+const incognito = vi.hoisted(() => ({ on: false }))
+vi.mock("@/lib/incognito/mode", () => ({
+  useIncognitoMode: () => [incognito.on, () => {}],
 }))
 
 import { api } from "@/lib/api"
-import { getLinuxIsoName } from "@/lib/incognito"
 import { useTorrentExporter } from "@/hooks/useTorrentExporter"
 import { makeTorrent } from "@/test/mockTorrent"
 import { makeFilters } from "@/test/mockFilters"
+import type { ActionTarget } from "@/lib/torrent-selection"
+import type { Torrent, TorrentFilters } from "@/types"
 import { toast } from "sonner"
 
 const mockedApi = vi.mocked(api, true)
@@ -47,8 +48,6 @@ const mockedToast = vi.mocked(toast, true)
 
 const INSTANCE_ID = 7
 
-// Records the `download` attribute of every anchor that gets clicked so we can
-// assert the filenames produced by buildDownloadName / ensureUniqueFilename.
 let clickedDownloads: string[]
 let clickSpy: ReturnType<typeof vi.spyOn>
 
@@ -59,7 +58,6 @@ function makeExportResult(filename: string | null) {
 beforeEach(() => {
   clickedDownloads = []
 
-  // jsdom does not implement these — stub them so triggerBrowserDownload runs.
   vi.stubGlobal("URL", {
     createObjectURL: vi.fn(() => "blob:mock-url"),
     revokeObjectURL: vi.fn(),
@@ -73,6 +71,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  incognito.on = false
   clickSpy.mockRestore()
   vi.unstubAllGlobals()
   vi.clearAllMocks()
@@ -80,9 +79,24 @@ afterEach(() => {
 
 afterEach(cleanup)
 
-function setupHook(incognitoMode = false) {
+function exportArgs({ hashes, torrents, isAllSelected, filters = makeFilters(), search = "", excludeHashes, sortField, sortOrder }: {
+  hashes: string[]
+  torrents: Torrent[]
+  isAllSelected: boolean
+  filters?: TorrentFilters
+  search?: string
+  excludeHashes?: string[]
+  sortField?: string
+  sortOrder?: "asc" | "desc"
+}): [ActionTarget, string?, ("asc" | "desc")?] {
+  const target: ActionTarget = isAllSelected? { kind: "selectAll", selectAll: { filters, search, excludeHashes }, count: 0, previewTorrents: torrents }: { kind: "ticks", hashes, count: hashes.length, previewTorrents: torrents }
+  return [target, sortField, sortOrder]
+}
+
+function setupHook(incognitoOn = false) {
+  incognito.on = incognitoOn
   return renderHook(() =>
-    useTorrentExporter({ instanceId: INSTANCE_ID, incognitoMode }))
+    useTorrentExporter({ instanceId: INSTANCE_ID }))
 }
 
 describe("useTorrentExporter", () => {
@@ -100,15 +114,13 @@ describe("useTorrentExporter", () => {
 
       let pending: Promise<void>
       act(() => {
-        pending = result.current.exportTorrents({
+        pending = result.current.exportTorrents(...exportArgs({
           hashes: ["aaa"],
           torrents: [makeTorrent({ hash: "aaa", name: "alpha" })],
           isAllSelected: false,
-          totalSelected: 1,
-        })
+        }))
       })
 
-      // In-flight: the awaited export promise has not resolved yet.
       await waitFor(() => expect(result.current.isExporting).toBe(true))
 
       await act(async () => {
@@ -132,12 +144,11 @@ describe("useTorrentExporter", () => {
       const { result } = setupHook()
       let pending: Promise<void>
       act(() => {
-        pending = result.current.exportTorrents({
+        pending = result.current.exportTorrents(...exportArgs({
           hashes: torrents.map(torrent => torrent.hash),
           torrents,
           isAllSelected: false,
-          totalSelected: torrents.length,
-        })
+        }))
       })
 
       await waitFor(() => expect(mockedToast.loading).toHaveBeenCalledWith(
@@ -161,12 +172,11 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: torrents.map(torrent => torrent.hash),
           torrents,
           isAllSelected: false,
-          totalSelected: torrents.length,
-        })
+        }))
       })
 
       expect(mockedApi.exportTorrentsArchive).toHaveBeenCalledOnce()
@@ -191,39 +201,36 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: torrents.map(torrent => torrent.hash),
           torrents,
           isAllSelected: false,
-          totalSelected: torrents.length,
-        })
+        }))
       })
 
       expect(mockedApi.exportTorrent).toHaveBeenCalledTimes(10)
       expect(mockedApi.exportTorrentsArchive).not.toHaveBeenCalled()
     })
 
-    it("disguises archive filenames and categories in incognito mode", async () => {
+    it("exports archive entries with real categories and no fake filename in incognito mode", async () => {
       mockedApi.exportTorrentsArchive.mockResolvedValue(makeExportResult("qui-torrents.zip"))
       const torrents = Array.from({ length: 11 }, (_, index) =>
         makeTorrent({ hash: `hash-${index}`, category: "Secret" }))
 
       const { result } = setupHook(true)
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: torrents.map(torrent => torrent.hash),
           torrents,
           isAllSelected: false,
-          totalSelected: torrents.length,
-        })
+        }))
       })
 
       expect(mockedApi.exportTorrentsArchive).toHaveBeenCalledWith(torrents.map(torrent => ({
         instanceId: INSTANCE_ID,
         instanceName: "",
         hash: torrent.hash,
-        category: `linux-category-${torrent.hash}`,
-        filename: `linux-${torrent.hash}.torrent`,
+        category: "Secret",
       })))
     })
 
@@ -238,13 +245,11 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
-          // hash order requested differs from array order -> assert ordering
+        await result.current.exportTorrents(...exportArgs({
           hashes: ["aaa", "ccc"],
           torrents,
           isAllSelected: false,
-          totalSelected: 2,
-        })
+        }))
       })
 
       expect(mockedApi.exportTorrent).toHaveBeenCalledTimes(2)
@@ -261,12 +266,11 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: ["aaa"],
           torrents: [makeTorrent({ hash: "aaa", name: "alpha" })],
           isAllSelected: false,
-          totalSelected: 1,
-        })
+        }))
       })
 
       expect(mockedToast.success).toHaveBeenCalledWith("contextMenu.toast.torrentExported")
@@ -278,12 +282,11 @@ describe("useTorrentExporter", () => {
       const { result } = setupHook()
 
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: ["", "", ""],
           torrents: [],
           isAllSelected: false,
-          totalSelected: 0,
-        })
+        }))
       })
 
       expect(result.current.isExporting).toBe(false)
@@ -297,60 +300,14 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: ["aaa", "aaa", "aaa"],
           torrents: [makeTorrent({ hash: "aaa", name: "alpha" })],
           isAllSelected: false,
-          totalSelected: 1,
-        })
+        }))
       })
 
       expect(mockedApi.exportTorrent).toHaveBeenCalledTimes(1)
-    })
-  })
-
-  describe("excludeHashes", () => {
-    it("skips excluded targets and reflects only non-excluded in the count", async () => {
-      mockedApi.exportTorrent.mockResolvedValue(makeExportResult("x.torrent"))
-
-      const torrents = [
-        makeTorrent({ hash: "aaa", name: "alpha" }),
-        makeTorrent({ hash: "bbb", name: "beta" }),
-      ]
-
-      const { result } = setupHook()
-      await act(async () => {
-        await result.current.exportTorrents({
-          hashes: ["aaa", "bbb"],
-          torrents,
-          isAllSelected: false,
-          totalSelected: 2,
-          excludeHashes: ["bbb"],
-        })
-      })
-
-      expect(mockedApi.exportTorrent).toHaveBeenCalledTimes(1)
-      expect(mockedApi.exportTorrent).toHaveBeenCalledWith(INSTANCE_ID, "aaa")
-      expect(mockedToast.success).toHaveBeenCalledWith("contextMenu.toast.torrentExported")
-    })
-
-    it("emits noTorrentsExported info toast when every target is excluded", async () => {
-      const torrents = [makeTorrent({ hash: "aaa", name: "alpha" })]
-
-      const { result } = setupHook()
-      await act(async () => {
-        await result.current.exportTorrents({
-          hashes: ["aaa"],
-          torrents,
-          isAllSelected: false,
-          totalSelected: 1,
-          excludeHashes: ["aaa"],
-        })
-      })
-
-      expect(mockedApi.exportTorrent).not.toHaveBeenCalled()
-      expect(mockedToast.info).toHaveBeenCalledWith("contextMenu.toast.noTorrentsExported")
-      expect(mockedToast.success).not.toHaveBeenCalled()
     })
   })
 
@@ -360,12 +317,11 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: ["aaa"],
           torrents: [makeTorrent({ hash: "aaa", name: "alpha" })],
           isAllSelected: false,
-          totalSelected: 1,
-        })
+        }))
       })
 
       expect(clickedDownloads).toEqual(["plainname.torrent"])
@@ -376,12 +332,11 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: ["aaa"],
           torrents: [makeTorrent({ hash: "aaa", name: "alpha" })],
           isAllSelected: false,
-          totalSelected: 1,
-        })
+        }))
       })
 
       expect(clickedDownloads).toEqual(["Movie.TORRENT"])
@@ -394,36 +349,32 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: ["aaa", "bbb"],
           torrents: [
             makeTorrent({ hash: "aaa", name: "named-torrent" }),
             makeTorrent({ hash: "bbb", name: "" }),
           ],
           isAllSelected: false,
-          totalSelected: 2,
-        })
+        }))
       })
 
       expect(clickedDownloads).toEqual(["named-torrent.torrent", "bbb.torrent"])
     })
 
-    it("uses getLinuxIsoName (stripping .iso) in incognito mode", async () => {
+    it("keeps the real file name in incognito mode", async () => {
       mockedApi.exportTorrent.mockResolvedValue(makeExportResult("real-name.torrent"))
 
       const { result } = setupHook(true)
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: ["aaa"],
           torrents: [makeTorrent({ hash: "aaa", name: "secret" })],
           isAllSelected: false,
-          totalSelected: 1,
-        })
+        }))
       })
 
-      expect(getLinuxIsoName).toHaveBeenCalledWith("aaa")
-      // getLinuxIsoName mock returns "linux-aaa.iso"; .iso stripped, .torrent added.
-      expect(clickedDownloads).toEqual(["linux-aaa.torrent"])
+      expect(clickedDownloads).toEqual(["real-name.torrent"])
     })
   })
 
@@ -433,15 +384,14 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: ["aaa", "bbb"],
           torrents: [
             makeTorrent({ hash: "aaa", name: "alpha" }),
             makeTorrent({ hash: "bbb", name: "beta" }),
           ],
           isAllSelected: false,
-          totalSelected: 2,
-        })
+        }))
       })
 
       expect(clickedDownloads).toEqual(["dupe.torrent", "dupe (2).torrent"])
@@ -449,7 +399,7 @@ describe("useTorrentExporter", () => {
   })
 
   describe("isAllSelected pagination", () => {
-    it("paginates getTorrents (limit 300), dedupes by hash, and honors the totalSelected cap", async () => {
+    it("paginates getTorrents (limit 300) until hasMore is false, and dedupes by hash", async () => {
       const filters = makeFilters({ status: ["downloading"] })
 
       mockedApi.getTorrents
@@ -462,26 +412,24 @@ describe("useTorrentExporter", () => {
         } as never)
         .mockResolvedValueOnce({
           torrents: [
-            // h2 duplicate across pages -> deduped
             makeTorrent({ hash: "h2", name: "two" }),
             makeTorrent({ hash: "h3", name: "three" }),
           ],
-          hasMore: true,
+          hasMore: false,
         } as never)
       mockedApi.exportTorrent.mockResolvedValue(makeExportResult("p.torrent"))
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: [],
           torrents: [],
           isAllSelected: true,
-          totalSelected: 3, // cap reached after h1,h2,h3 -> stops before more pages
           filters,
           search: "linux",
           sortField: "name",
           sortOrder: "asc",
-        })
+        }))
       })
 
       expect(mockedApi.getTorrents).toHaveBeenNthCalledWith(1, INSTANCE_ID, {
@@ -500,7 +448,6 @@ describe("useTorrentExporter", () => {
         sort: "name",
         order: "asc",
       })
-      // Cap hit on page 1; no third page fetched.
       expect(mockedApi.getTorrents).toHaveBeenCalledTimes(2)
       expect(mockedApi.exportTorrent).toHaveBeenCalledTimes(3)
       const exportedHashes = mockedApi.exportTorrent.mock.calls.map((c) => c[1])
@@ -508,10 +455,8 @@ describe("useTorrentExporter", () => {
     })
 
     it("falls back to length===limit when hasMore is undefined and skips excluded hashes", async () => {
-      // First page exactly fills the limit but hasMore is omitted -> fetch again.
       const fullPage = Array.from({ length: 300 }, (_, i) =>
         makeTorrent({ hash: `g${i}`, name: `iso-${i}` }))
-      // Mark one as excluded to verify excludeSet skip during fetch.
       fullPage[0] = makeTorrent({ hash: "excluded", name: "skip-me" })
 
       mockedApi.getTorrents
@@ -521,13 +466,12 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: [],
           torrents: [],
           isAllSelected: true,
-          totalSelected: 0, // no cap
           excludeHashes: ["excluded"],
-        })
+        }))
       })
 
       expect(mockedApi.getTorrents).toHaveBeenCalledTimes(2)
@@ -542,12 +486,11 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: [],
           torrents: [],
           isAllSelected: true,
-          totalSelected: 5,
-        })
+        }))
       })
 
       expect(mockedApi.exportTorrent).not.toHaveBeenCalled()
@@ -565,12 +508,11 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: torrents.map(torrent => torrent.hash),
           torrents,
           isAllSelected: false,
-          totalSelected: torrents.length,
-        })
+        }))
       })
 
       expect(mockedToast.error).toHaveBeenCalledWith(
@@ -584,12 +526,11 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: ["aaa"],
           torrents: [makeTorrent({ hash: "aaa", name: "alpha" })],
           isAllSelected: false,
-          totalSelected: 1,
-        })
+        }))
       })
 
       expect(mockedToast.error).toHaveBeenCalledWith("export failed")
@@ -603,12 +544,11 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: ["aaa"],
           torrents: [makeTorrent({ hash: "aaa", name: "alpha" })],
           isAllSelected: false,
-          totalSelected: 1,
-        })
+        }))
       })
 
       expect(mockedToast.error).toHaveBeenCalledWith("contextMenu.toast.exportFailed")
@@ -620,12 +560,11 @@ describe("useTorrentExporter", () => {
 
       const { result } = setupHook()
       await act(async () => {
-        await result.current.exportTorrents({
+        await result.current.exportTorrents(...exportArgs({
           hashes: [],
           torrents: [],
           isAllSelected: true,
-          totalSelected: 10,
-        })
+        }))
       })
 
       expect(mockedToast.error).toHaveBeenCalledWith("fetch boom")

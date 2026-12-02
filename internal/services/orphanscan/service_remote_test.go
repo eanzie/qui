@@ -5,6 +5,8 @@ package orphanscan
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -24,20 +26,25 @@ import (
 	"github.com/autobrr/qui/internal/fsops"
 	"github.com/autobrr/qui/internal/fsops/remote"
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/internal/services/activity"
 	"github.com/autobrr/qui/internal/services/notifications"
 	"github.com/autobrr/qui/internal/sshpool"
 	"github.com/autobrr/qui/internal/testutil/sshtest"
 	"github.com/autobrr/qui/internal/testutil/testdb"
+	"github.com/autobrr/qui/pkg/hardlink"
 )
 
-// switchableInstance is instance 1 as both the pool and the service read it,
-// so a test can change its filesystem mode between two steps.
 type switchableInstance struct {
-	mu   sync.Mutex
-	inst models.Instance
+	mu    sync.Mutex
+	inst  models.Instance
+	onGet func()
 }
 
 func (s *switchableInstance) Get(_ context.Context, _ int) (*models.Instance, error) {
+	if s.onGet != nil {
+		s.onGet()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	inst := s.inst
@@ -54,16 +61,54 @@ func (s *switchableInstance) set(mode models.FilesystemMode) {
 	}
 }
 
-// countingBackend is a backend that can really delete, so a refusal that
-// fails to hold shows up as a Remove call and a missing file.
 type countingBackend struct {
 	fsops.Backend
 	removes *atomic.Int32
+	batches *atomic.Int32
 }
+
+var _ fsops.BatchStater = countingBackend{}
 
 func (b countingBackend) Remove(ctx context.Context, path string, opts fsops.RemoveOptions) error {
 	b.removes.Add(1)
 	return b.Backend.Remove(ctx, path, opts)
+}
+
+func (b countingBackend) StatBatch(ctx context.Context, paths []string) ([]*fsops.LstatInfo, []error) {
+	if _, ok := b.Backend.(fsops.BatchStater); ok && b.batches != nil {
+		b.batches.Add(1)
+	}
+	return fsops.StatAll(ctx, b.Backend, paths)
+}
+
+func (b countingBackend) LstatBatch(ctx context.Context, paths []string) ([]*fsops.LstatInfo, []error) {
+	return fsops.LstatAll(ctx, b.Backend, paths)
+}
+
+type noIdentityBackend struct{ fsops.Backend }
+
+func (b noIdentityBackend) WalkDir(ctx context.Context, root string, opts fsops.WalkOptions) (<-chan fsops.WalkEntry, error) {
+	in, err := b.Backend.WalkDir(ctx, root, opts)
+	if err != nil {
+		return nil, err
+	}
+	out := make(chan fsops.WalkEntry)
+	go func() {
+		defer close(out)
+		for e := range in {
+			if !e.IsDir {
+				e.FileID, e.Nlinks, e.FileIDErr = hardlink.FileID{}, 0, errors.New("no identity over sftp")
+			}
+			select {
+			case out <- e:
+			case <-ctx.Done():
+				for range in {
+				}
+				return
+			}
+		}
+	}()
+	return out, nil
 }
 
 type modeFixture struct {
@@ -72,14 +117,12 @@ type modeFixture struct {
 	db       *database.DB
 	instance *switchableInstance
 	removes  *atomic.Int32
+	batches  *atomic.Int32
 	events   chan notifications.Event
 	orphan   string
 	owned    string
 }
 
-// newModeFixture scans nothing yet. It lays out one owned file and one orphan
-// under a single save path, and routes remote mode through remoteBackend, or
-// through a counting local backend when that is nil.
 func newModeFixture(t *testing.T, name string, mode models.FilesystemMode, remoteBackend func(*models.Instance) fsops.Backend) *modeFixture {
 	t.Helper()
 
@@ -102,7 +145,12 @@ func newModeFixture(t *testing.T, name string, mode models.FilesystemMode, remot
 	removes := &atomic.Int32{}
 	local := countingBackend{Backend: newTestBackend(), removes: removes}
 	if remoteBackend == nil {
-		remoteBackend = func(*models.Instance) fsops.Backend { return local }
+		remoteBackend = func(inst *models.Instance) fsops.Backend {
+			if inst.SSHTier == models.SSHTierExec {
+				return local
+			}
+			return noIdentityBackend{local}
+		}
 	}
 
 	events := make(chan notifications.Event, 4)
@@ -115,18 +163,13 @@ func newModeFixture(t *testing.T, name string, mode models.FilesystemMode, remot
 		return []*models.Instance{inst}, nil
 	}
 	stubSync(svc).getAllTorrents = func(_ context.Context, _ int) ([]qbt.Torrent, error) {
-		return []qbt.Torrent{{Hash: "owned", SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
+		return []qbt.Torrent{{Hash: hOwned, SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
 	}
 	stubSync(svc).getTorrentFilesBatch = func(_ context.Context, _ int, _ []string) (map[string]qbt.TorrentFiles, error) {
-		return map[string]qbt.TorrentFiles{"owned": {{Name: "owned.mkv", Size: 1}}}, nil
+		return map[string]qbt.TorrentFiles{hOwned: {{Name: "owned.mkv", Size: 1}}}, nil
 	}
-	stubSync(svc).getAppPreferences = func(_ context.Context, _ int) (qbt.AppPreferences, error) {
-		return qbt.AppPreferences{SavePath: root}, nil
-	}
-	stubSync(svc).subcategoriesEnabled = func(_ context.Context, _ int) (bool, error) { return false, nil }
-	stubSync(svc).getCategories = func(_ context.Context, _ int) (map[string]qbt.Category, error) {
-		return map[string]qbt.Category{}, nil
-	}
+	stubSync(svc).folders(qbittorrent.InstanceFolders{DefaultSavePath: root})
+	t.Cleanup(svc.runs.Wait)
 
 	_, err = store.UpsertSettings(t.Context(), &models.OrphanScanSettings{
 		InstanceID:          1,
@@ -162,6 +205,25 @@ func (f *modeFixture) run(t *testing.T, runID int64) *models.OrphanScanRun {
 	return run
 }
 
+func (f *modeFixture) setTier(tier models.SSHTier) {
+	f.instance.mu.Lock()
+	defer f.instance.mu.Unlock()
+	f.instance.inst.SSHTier = tier
+}
+
+func (f *modeFixture) requireCompleted(t *testing.T) notifications.Event {
+	t.Helper()
+
+	select {
+	case event := <-f.events:
+		require.Equal(t, notifications.EventOrphanScanCompleted, event.Type, event.ErrorMessage)
+		return event
+	case <-time.After(10 * time.Second):
+		t.Fatal("deletion did not finish")
+		return notifications.Event{}
+	}
+}
+
 func (f *modeFixture) requireNothingDeleted(t *testing.T) {
 	t.Helper()
 
@@ -180,9 +242,6 @@ func (f *modeFixture) requireNoFailureEvent(t *testing.T) {
 	}
 }
 
-// sftpCreds stands in for the instance store's decryption, as remote_test.go
-// does. The dial re-reads the row through rows, so it sees the fixture's
-// current instance.
 type sftpCreds struct {
 	rows *switchableInstance
 	key  string
@@ -196,10 +255,10 @@ func (c sftpCreds) Get(ctx context.Context, id int) (*models.Instance, error) {
 func (c sftpCreds) GetDecryptedSSHKey(*models.Instance) (string, error) { return c.key, nil }
 func (c sftpCreds) GetHostKeyPin(*models.Instance) ([]byte, error)      { return c.pin, nil }
 
-// SetSSHTier keeps the fixture on the sftp tier, which these tests cover.
-func (sftpCreds) SetSSHTier(context.Context, int, models.SSHTier) error { return nil }
+func (sftpCreds) SetSSHProbe(context.Context, *models.Instance, models.SSHTier, bool) error {
+	return nil
+}
 
-// sftpPath is p as pkg/sftp names it: on Windows it serves C:\x as /C:/x.
 func sftpPath(p string) string {
 	if runtime.GOOS == "windows" {
 		return "/" + filepath.ToSlash(p)
@@ -207,37 +266,50 @@ func sftpPath(p string) string {
 	return p
 }
 
-func TestExecuteScan_RemoteInstanceScansOverSFTP(t *testing.T) {
-	t.Parallel()
+func newSSHFixture(t *testing.T, name string, exec sshtest.ExecMode, tier models.SSHTier) (*modeFixture, *sshtest.Server) {
+	t.Helper()
+	if exec == sshtest.ExecGNU && runtime.GOOS != "linux" {
+		t.Skip("the fake exec handler runs the local GNU find and stat")
+	}
 
 	hostKey := sshtest.NewSigner()
-	server := sshtest.NewServer(t, hostKey, sshtest.ExecSFTPOnly)
+	server := sshtest.NewServer(t, hostKey, exec)
 	host, portText, err := net.SplitHostPort(server.Addr)
 	require.NoError(t, err)
 	port, err := strconv.Atoi(portText)
 	require.NoError(t, err)
 
 	var pool *sshpool.Pool
-	f := newModeFixture(t, "orphanscan-remote-e2e", models.FilesystemModeRemote, func(inst *models.Instance) fsops.Backend {
-		return remote.New(pool, inst)
+	removes, batches := &atomic.Int32{}, &atomic.Int32{}
+	f := newModeFixture(t, name, models.FilesystemModeRemote, func(inst *models.Instance) fsops.Backend {
+		return countingBackend{Backend: remote.New(pool, inst), removes: removes, batches: batches}
 	})
+	f.removes, f.batches = removes, batches
 	pool = sshpool.NewPool(sshpool.NewDialer(sftpCreds{rows: f.instance, key: sshtest.PrivateKey(""), pin: hostKey.PublicKey().Marshal()}))
 	t.Cleanup(pool.Close)
 	f.instance.mu.Lock()
 	f.instance.inst.SSHHost, f.instance.inst.SSHPort, f.instance.inst.SSHUsername = host, port, "qui"
+	f.instance.inst.SSHTier = tier
 	f.instance.mu.Unlock()
 	root := sftpPath(filepath.Dir(f.orphan))
 	stubSync(f.svc).getAllTorrents = func(_ context.Context, _ int) ([]qbt.Torrent, error) {
-		return []qbt.Torrent{{Hash: "owned", SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
+		return []qbt.Torrent{{Hash: hOwned, SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
 	}
-	stubSync(f.svc).getAppPreferences = func(_ context.Context, _ int) (qbt.AppPreferences, error) {
-		return qbt.AppPreferences{SavePath: root}, nil
-	}
+	stubSync(f.svc).folders(qbittorrent.InstanceFolders{DefaultSavePath: root})
+	return f, server
+}
+
+func TestExecuteScan_RemoteInstanceScansOverSFTP(t *testing.T) {
+	t.Parallel()
+
+	f, server := newSSHFixture(t, "orphanscan-remote-e2e", sshtest.ExecSFTPOnly, models.SSHTierSFTP)
 
 	run := f.scan(t, "manual")
 	require.Equal(t, "preview_ready", run.Status, "run error: %s", run.ErrorMessage)
 	require.Equal(t, models.FilesystemModeRemote, run.FilesystemMode)
 	require.Positive(t, server.Accepts(), "the walk must go over SSH")
+	require.False(t, run.IdentityComplete, "sftp reports no file identity")
+	require.NotContains(t, run.ErrorMessage, IdentityIncompleteMessage, "the sftp tier never claims identity, so its preview needs no warning")
 
 	files, err := f.store.GetFilesForDeletion(t.Context(), run.ID)
 	require.NoError(t, err)
@@ -245,8 +317,100 @@ func TestExecuteScan_RemoteInstanceScansOverSFTP(t *testing.T) {
 	require.Equal(t, sftpPath(f.orphan), files[0].FilePath)
 }
 
-// flippingBackend calls flip once root has handed out enough entries that the
-// walk is well under way, so a test can change the instance mid-walk.
+func TestExecuteScan_RecordsIdentityAndEndpoint(t *testing.T) {
+	t.Parallel()
+
+	f, server := newSSHFixture(t, "orphanscan-remote-exec-identity", sshtest.ExecGNU, models.SSHTierExec)
+
+	run := f.scan(t, "manual")
+	require.Equal(t, "preview_ready", run.Status, "run error: %s", run.ErrorMessage)
+	require.True(t, run.IdentityComplete)
+	require.Empty(t, run.ErrorMessage)
+	pin := sha256.Sum256([]byte(f.instance.inst.SSHHostKeyEncrypted))
+	key := sha256.Sum256([]byte(f.instance.inst.SSHKeyEncrypted))
+	require.Equal(t, "qui@"+server.Addr+"#"+hex.EncodeToString(pin[:8])+"."+hex.EncodeToString(key[:8]), run.FilesystemEndpoint)
+}
+
+func TestExecuteScan_ExecTierFallbackLeavesIdentityIncomplete(t *testing.T) {
+	t.Parallel()
+
+	f, _ := newSSHFixture(t, "orphanscan-remote-exec-fallback", sshtest.ExecSFTPOnly, models.SSHTierExec)
+	require.True(t, models.FilesystemCapabilitiesOf(&f.instance.inst).Identity, "the row claims identity")
+
+	run := f.scan(t, "manual")
+	require.Equal(t, "preview_ready", run.Status, "run error: %s", run.ErrorMessage)
+	require.False(t, run.IdentityComplete)
+	require.Contains(t, run.ErrorMessage, IdentityIncompleteMessage)
+	require.False(t, run.Partial, "every path was read, so the run is not partial")
+	f.requireNothingDeleted(t)
+}
+
+func TestExecuteScan_FindLosingTheConnectionFailsTheRun(t *testing.T) {
+	t.Parallel()
+
+	f, server := newSSHFixture(t, "orphanscan-remote-find-lost", sshtest.ExecGNU, models.SSHTierExec)
+	server.DropOnExec("-mindepth", "")
+
+	run := f.scan(t, "manual")
+	require.Equal(t, "failed", run.Status, "run message: %s", run.ErrorMessage)
+	require.Contains(t, run.ErrorMessage, fsops.ErrConnectionLost.Error())
+	files, err := f.store.GetFilesForDeletion(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.Empty(t, files)
+	f.requireNothingDeleted(t)
+
+	backend, _, err := f.svc.backendPool.Require(t.Context(), 1, models.CapabilityRead)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, err := backend.Lstat(t.Context(), sftpPath(f.owned))
+		return err == nil
+	}, 5*time.Second, 5*time.Millisecond)
+
+	next := f.scan(t, "manual")
+	require.Equal(t, "preview_ready", next.Status, "run message: %s", next.ErrorMessage)
+	require.True(t, next.IdentityComplete)
+}
+
+func TestExecuteScan_FindLosingTheConnectionOnALaterRootLeavesAPartialPreview(t *testing.T) {
+	t.Parallel()
+
+	f, server := newSSHFixture(t, "orphanscan-remote-find-lost-later-root", sshtest.ExecGNU, models.SSHTierExec)
+	first, cut := filepath.Dir(f.orphan), t.TempDir()
+	cutOrphan := filepath.Join(cut, "orphan.mkv")
+	require.NoError(t, os.WriteFile(filepath.Join(cut, "owned.mkv"), []byte("x"), 0o600))
+	require.NoError(t, os.WriteFile(cutOrphan, []byte("orphan"), 0o600))
+	stubSync(f.svc).getAllTorrents = func(_ context.Context, _ int) ([]qbt.Torrent, error) {
+		return []qbt.Torrent{
+			{Hash: hOwned, SavePath: first, State: qbt.TorrentStatePausedUp},
+			{Hash: hCut, SavePath: cut, State: qbt.TorrentStatePausedUp},
+		}, nil
+	}
+	stubSync(f.svc).getTorrentFilesBatch = func(_ context.Context, _ int, _ []string) (map[string]qbt.TorrentFiles, error) {
+		files := qbt.TorrentFiles{{Name: "owned.mkv", Size: 1}}
+		return map[string]qbt.TorrentFiles{hOwned: files, hCut: files}, nil
+	}
+	require.Less(t, first, cut)
+	server.DropOnExec(cut+"' '-mindepth'", "")
+
+	run := f.scan(t, "manual")
+	require.Equal(t, "preview_ready", run.Status, "run message: %s", run.ErrorMessage)
+	require.True(t, run.Partial)
+	require.False(t, run.IdentityComplete)
+	require.Contains(t, run.ErrorMessage, "Partial scan: 1 path(s) inaccessible")
+	require.Contains(t, run.ErrorMessage, cut)
+	require.Contains(t, run.ErrorMessage, fsops.ErrConnectionLost.Error())
+
+	files, err := f.store.GetFilesForDeletion(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.Equal(t, f.orphan, files[0].FilePath)
+
+	require.ErrorIs(t, f.svc.ConfirmDeletion(t.Context(), 1, run.ID), fsops.ErrNotCapable)
+	require.Equal(t, "preview_ready", f.run(t, run.ID).Status)
+	f.requireNothingDeleted(t)
+	require.FileExists(t, cutOrphan)
+}
+
 type flippingBackend struct {
 	fsops.Backend
 	root string
@@ -266,7 +430,7 @@ func (b flippingBackend) WalkDir(ctx context.Context, root string, opts fsops.Wa
 			select {
 			case out <- entry:
 			case <-ctx.Done():
-				for range ch { //nolint:revive // drain so the inner walk can exit
+				for range ch {
 				}
 				return
 			}
@@ -278,9 +442,6 @@ func (b flippingBackend) WalkDir(ctx context.Context, root string, opts fsops.Wa
 	return out, nil
 }
 
-// Changing an instance's filesystem access invalidates its SSH connection, so
-// a remote walk in progress ends as a lost connection. Roots walked before the
-// cut must not become a preview that no confirmation could ever delete.
 func TestExecuteScan_ModeChangedMidScanFailsTheRun(t *testing.T) {
 	t.Parallel()
 
@@ -322,8 +483,6 @@ func TestExecuteScan_ModeChangedMidScanFailsTheRun(t *testing.T) {
 			f.instance.inst.SSHHost, f.instance.inst.SSHPort, f.instance.inst.SSHUsername = host, port, "qui"
 			f.instance.mu.Unlock()
 
-			// Made after the fixture's root so it sorts after it, and a two-root
-			// scan has finished that root before the mode changes.
 			hostBigRoot := filepath.Join(t.TempDir(), "zbig")
 			bigRoot = sftpPath(hostBigRoot)
 			for i := range 300 {
@@ -331,13 +490,13 @@ func TestExecuteScan_ModeChangedMidScanFailsTheRun(t *testing.T) {
 				require.NoError(t, os.MkdirAll(dir, 0o755))
 				require.NoError(t, os.WriteFile(filepath.Join(dir, "orphan.bin"), []byte("x"), 0o600))
 			}
-			torrents := []qbt.Torrent{{Hash: "big", SavePath: bigRoot, State: qbt.TorrentStatePausedUp}}
+			torrents := []qbt.Torrent{{Hash: hBig, SavePath: bigRoot, State: qbt.TorrentStatePausedUp}}
 			if tc.twoRoots {
-				torrents = append([]qbt.Torrent{{Hash: "owned", SavePath: sftpPath(filepath.Dir(f.orphan)), State: qbt.TorrentStatePausedUp}}, torrents...)
+				torrents = append([]qbt.Torrent{{Hash: hOwned, SavePath: sftpPath(filepath.Dir(f.orphan)), State: qbt.TorrentStatePausedUp}}, torrents...)
 			}
 			stubSync(f.svc).getAllTorrents = func(_ context.Context, _ int) ([]qbt.Torrent, error) { return torrents, nil }
 			stubSync(f.svc).getTorrentFilesBatch = func(_ context.Context, _ int, _ []string) (map[string]qbt.TorrentFiles, error) {
-				return map[string]qbt.TorrentFiles{"owned": {{Name: "owned.mkv", Size: 1}}, "big": {{Name: "d000/kept.bin", Size: 1}}}, nil
+				return map[string]qbt.TorrentFiles{hOwned: {{Name: "owned.mkv", Size: 1}}, hBig: {{Name: "d000/kept.bin", Size: 1}}}, nil
 			}
 
 			run := f.scan(t, "scheduled")
@@ -349,7 +508,6 @@ func TestExecuteScan_ModeChangedMidScanFailsTheRun(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, files, "a run failed for a mode change must record no files")
 
-			// A scheduled run is never looked at, so its failure has to be notified.
 			select {
 			case event := <-f.events:
 				require.Equal(t, notifications.EventOrphanScanFailed, event.Type)
@@ -362,7 +520,7 @@ func TestExecuteScan_ModeChangedMidScanFailsTheRun(t *testing.T) {
 	}
 }
 
-func TestConfirmDeletion_RemoteRunIsRefusedAndKeepsItsPreview(t *testing.T) {
+func TestConfirmDeletion_RemoteSFTPTierRunIsRefusedAndKeepsItsPreview(t *testing.T) {
 	t.Parallel()
 
 	f := newModeFixture(t, "orphanscan-remote-refuse", models.FilesystemModeRemote, nil)
@@ -409,9 +567,6 @@ func TestConfirmDeletion_ModeChangedSinceTheScanFailsTheRun(t *testing.T) {
 	}
 }
 
-// The instance can change after ConfirmDeletion checked it and before the
-// deletion goroutine resolves its backend. The user already confirmed, so this
-// failure is notified like any other.
 func TestExecuteDeletion_ModeChangedAfterConfirmationDeletesNothing(t *testing.T) {
 	t.Parallel()
 
@@ -434,8 +589,6 @@ func TestExecuteDeletion_ModeChangedAfterConfirmationDeletesNothing(t *testing.T
 	}
 }
 
-// previewRun builds a preview_ready run over the fixture's orphan whose mode
-// column holds whatever create left there.
 func (f *modeFixture) previewRun(t *testing.T, create func() int64) int64 {
 	t.Helper()
 
@@ -455,7 +608,6 @@ func (f *modeFixture) createRun(t *testing.T) int64 {
 	return runID
 }
 
-// A run whose mode write never happened must not pass for a local one.
 func TestConfirmDeletion_RunWithoutASavedModeCannotDelete(t *testing.T) {
 	t.Parallel()
 
@@ -466,7 +618,26 @@ func TestConfirmDeletion_RunWithoutASavedModeCannotDelete(t *testing.T) {
 	f.requireNothingDeleted(t)
 }
 
-// A run from before the column existed was scanned locally, and confirms that way.
+func TestConfirmDeletion_LocalRunFromBeforeIdentityColumnKeepsItsPreview(t *testing.T) {
+	t.Parallel()
+
+	f := newModeFixture(t, "orphanscan-legacy-local-noid", models.FilesystemModeLocal, nil)
+	var runID int64
+	require.NoError(t, f.db.QueryRowContext(t.Context(),
+		`INSERT INTO orphan_scan_runs (instance_id, status, triggered_by) VALUES (1, 'pending', 'manual') RETURNING id`,
+	).Scan(&runID))
+	require.NoError(t, f.store.UpdateRunScanPaths(t.Context(), runID, []string{filepath.Dir(f.orphan)}))
+	require.NoError(t, f.store.InsertFiles(t.Context(), runID, []models.OrphanScanFile{{FilePath: f.orphan, FileSize: 6, Status: "pending"}}))
+	require.NoError(t, f.store.UpdateRunFoundStats(t.Context(), runID, 1, false, 6))
+	require.NoError(t, f.store.UpdateRunStatus(t.Context(), runID, "preview_ready"))
+	require.Equal(t, models.FilesystemModeLocal, f.run(t, runID).FilesystemMode)
+	require.False(t, f.run(t, runID).IdentityComplete)
+
+	require.ErrorIs(t, f.svc.ConfirmDeletion(t.Context(), 1, runID), fsops.ErrNotCapable)
+	require.Equal(t, "preview_ready", f.run(t, runID).Status)
+	f.requireNothingDeleted(t)
+}
+
 func TestConfirmDeletion_RunWithoutARecordedModeConfirmsAsLocal(t *testing.T) {
 	t.Parallel()
 
@@ -475,6 +646,7 @@ func TestConfirmDeletion_RunWithoutARecordedModeConfirmsAsLocal(t *testing.T) {
 	require.NoError(t, f.db.QueryRowContext(t.Context(),
 		`INSERT INTO orphan_scan_runs (instance_id, status, triggered_by) VALUES (1, 'pending', 'manual') RETURNING id`,
 	).Scan(&runID))
+	require.NoError(t, f.store.UpdateRunIdentityComplete(t.Context(), runID, true))
 	require.NoError(t, f.store.UpdateRunScanPaths(t.Context(), runID, []string{filepath.Dir(f.orphan)}))
 	require.NoError(t, f.store.InsertFiles(t.Context(), runID, []models.OrphanScanFile{{FilePath: f.orphan, FileSize: 6, Status: "pending"}}))
 	require.NoError(t, f.store.UpdateRunFoundStats(t.Context(), runID, 1, false, 6))
@@ -492,14 +664,14 @@ func TestConfirmDeletion_RunWithoutARecordedModeConfirmsAsLocal(t *testing.T) {
 	require.FileExists(t, f.owned)
 }
 
-func TestMaybeAutoCleanup_RemoteRunKeepsItsPreviewWithAWarning(t *testing.T) {
+func TestMaybeAutoCleanup_RemoteSFTPTierRunKeepsItsPreviewWithAWarning(t *testing.T) {
 	t.Parallel()
 
 	f := newModeFixture(t, "orphanscan-remote-autoclean", models.FilesystemModeRemote, nil)
 	run := f.scan(t, "scheduled")
 
 	require.Equal(t, "preview_ready", run.Status, "run error: %s", run.ErrorMessage)
-	require.Contains(t, run.ErrorMessage, "Automatic cleanup does not run for remote instances")
+	require.Equal(t, AutoCleanupNoIdentityMessage, run.ErrorMessage)
 	f.requireNothingDeleted(t)
 	f.requireNoFailureEvent(t)
 }
@@ -569,8 +741,6 @@ func TestCheckScheduledScans_AdmitsLocalAndRemoteInstances(t *testing.T) {
 	}
 }
 
-// An SSH preview never completes, and the next scan replaces it, so pacing by
-// completed runs alone scheduled a remote instance on every tick.
 func TestCheckScheduledScans_RemotePreviewWaitsForTheInterval(t *testing.T) {
 	t.Parallel()
 
@@ -594,7 +764,6 @@ func TestCheckScheduledScans_RemotePreviewWaitsForTheInterval(t *testing.T) {
 		return id
 	}
 	preview := insertRun(1, "preview_ready", "-1 hours")
-	// A preview a later scan replaced, and that scan failed. The failure retries as it always has.
 	insertRun(2, "canceled", "-1 hours")
 	_, err = db.ExecContext(t.Context(),
 		`INSERT INTO orphan_scan_runs (instance_id, status, triggered_by, filesystem_mode, completed_at) VALUES (2, 'failed', 'scheduled', 'remote', CURRENT_TIMESTAMP)`)
@@ -639,7 +808,6 @@ func TestCheckScheduledScans_RemotePreviewWaitsForTheInterval(t *testing.T) {
 	require.Equal(t, map[int]bool{1: true, 2: true}, got, "a preview older than the interval is due")
 }
 
-// A confirm can fail the run after another one already queued its deletion.
 func TestExecuteDeletion_RunNoLongerReadyDeletesNothing(t *testing.T) {
 	t.Parallel()
 
@@ -656,7 +824,6 @@ func TestExecuteDeletion_RunNoLongerReadyDeletesNothing(t *testing.T) {
 	f.requireNothingDeleted(t)
 }
 
-// The run can leave preview_ready between ConfirmDeletion's status check and its refusal.
 func TestConfirmDeletion_ModeChangedRefusalLeavesAMovedOnRunAlone(t *testing.T) {
 	t.Parallel()
 
@@ -700,8 +867,6 @@ func TestMaybeAutoCleanup_ModeChangedNotifies(t *testing.T) {
 	}
 }
 
-// A concurrent trigger can cancel the preview between the status check and the
-// refusal. Nothing failed then, so nothing is announced.
 func TestMaybeAutoCleanup_ModeChangedOnACanceledRunDoesNotNotify(t *testing.T) {
 	t.Parallel()
 
@@ -724,7 +889,10 @@ func TestMaybeAutoCleanup_ModeChangedOnACanceledRunDoesNotNotify(t *testing.T) {
 	f.requireNoFailureEvent(t)
 }
 
-// An SSH preview can never be confirmed, so it must not strand later scans.
+type runChanges chan activity.Event
+
+func (c runChanges) Publish(event activity.Event) { c <- event }
+
 func TestTriggerScan_ReplacesARemotePreview(t *testing.T) {
 	t.Parallel()
 
@@ -746,12 +914,17 @@ func TestTriggerScan_ReplacesARemotePreview(t *testing.T) {
 			require.Positive(t, old.FilesFound)
 
 			f.instance.set(tc.modeNow)
+			changes := make(runChanges, 64)
+			f.svc.SetActivityPublisher(changes)
 			runID, err := f.svc.TriggerScan(t.Context(), 1, tc.triggeredBy)
 			require.NoError(t, err)
-			require.Eventually(t, func() bool {
-				status := f.run(t, runID).Status
-				return status != "pending" && status != "scanning"
-			}, 10*time.Second, 10*time.Millisecond)
+			for status := f.run(t, runID).Status; status == "pending" || status == "scanning"; status = f.run(t, runID).Status {
+				select {
+				case <-changes:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("the replacement scan is still %s", status)
+				}
+			}
 
 			require.Equal(t, "canceled", f.run(t, old.ID).Status)
 			replacement := f.run(t, runID)
@@ -778,7 +951,6 @@ func TestTriggerScan_LocalPreviewStillBlocks(t *testing.T) {
 	require.Len(t, runs, 1)
 }
 
-// Without Identity the walker cannot tell a second path to a seeded file from an orphan.
 func TestCanDeleteOrphans(t *testing.T) {
 	t.Parallel()
 
@@ -800,8 +972,6 @@ func TestCanDeleteOrphans(t *testing.T) {
 	}
 }
 
-// The deletion asks the pool for Write, so an instance that lost it after the
-// confirm is refused before any backend is built for it.
 func TestExecuteDeletion_NeverBuildsABackendWithoutWrite(t *testing.T) {
 	t.Parallel()
 
@@ -822,8 +992,6 @@ func TestExecuteDeletion_NeverBuildsABackendWithoutWrite(t *testing.T) {
 	f.requireNothingDeleted(t)
 }
 
-// The run's label is the mode of the row its backend was built from, not of a
-// second read that can disagree with it.
 func TestExecuteScan_RecordsTheModeOfTheRowItWalks(t *testing.T) {
 	t.Parallel()
 
@@ -839,8 +1007,6 @@ func TestExecuteScan_RecordsTheModeOfTheRowItWalks(t *testing.T) {
 	f.requireNothingDeleted(t)
 }
 
-// A deletion that got past the confirm still checks the run's recorded mode
-// against the row it deletes through.
 func TestExecuteDeletion_RemoteRunOnALocalInstanceDeletesNothing(t *testing.T) {
 	t.Parallel()
 
@@ -858,9 +1024,6 @@ func TestExecuteDeletion_RemoteRunOnALocalInstanceDeletesNothing(t *testing.T) {
 	f.requireNothingDeleted(t)
 }
 
-// Peers are chosen by the endpoint of the row the walk's backend was built
-// from, so an edit that lands during the walk cannot drop a peer on the host
-// that was walked.
 func TestExecuteScan_PairsPeersByTheRowItWalks(t *testing.T) {
 	t.Parallel()
 
@@ -881,24 +1044,19 @@ func TestExecuteScan_PairsPeersByTheRowItWalks(t *testing.T) {
 	f.requireNothingDeleted(t)
 }
 
-// With Write (#2942) and the exec tier's Identity, canDeleteOrphans passes on a
-// remote instance, so the recorded-mode gate is what keeps remote deletes off
-// until #3236 turns them on. A remote run on an exec-tier instance is still
-// refused at confirm and keeps its preview.
-func TestConfirmDeletion_RemoteExecTierRunIsStillRefused(t *testing.T) {
+func TestConfirmDeletion_RemoteExecTierRunDeletes(t *testing.T) {
 	t.Parallel()
 
-	f := newModeFixture(t, "orphanscan-remote-exec-refuse", models.FilesystemModeRemote, nil)
-	f.instance.mu.Lock()
-	f.instance.inst.SSHTier = models.SSHTierExec
-	f.instance.mu.Unlock()
-	require.True(t, canDeleteOrphans(models.FilesystemCapabilitiesOf(&f.instance.inst)), "the capability gate alone would admit this instance")
+	f := newModeFixture(t, "orphanscan-remote-exec-delete", models.FilesystemModeRemote, nil)
+	f.setTier(models.SSHTierExec)
 
 	run := f.scan(t, "manual")
 	require.Equal(t, "preview_ready", run.Status, "run error: %s", run.ErrorMessage)
 	require.Equal(t, models.FilesystemModeRemote, run.FilesystemMode)
+	require.True(t, run.IdentityComplete)
 
-	require.ErrorIs(t, f.svc.ConfirmDeletion(t.Context(), 1, run.ID), fsops.ErrNotCapable)
-	require.Equal(t, "preview_ready", f.run(t, run.ID).Status)
-	f.requireNothingDeleted(t)
+	require.NoError(t, f.svc.ConfirmDeletion(t.Context(), 1, run.ID))
+	f.requireCompleted(t)
+	require.NoFileExists(t, f.orphan)
+	require.FileExists(t, f.owned)
 }

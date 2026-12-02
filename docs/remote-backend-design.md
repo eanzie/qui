@@ -1,6 +1,8 @@
 # Remote Filesystem Backend Design (SSH/SFTP-native)
 
-Status: largely built; kept as the design reference. Supersedes the remote-helper design
+Status: built. This document describes the rollout as merged on 2026-11-30
+(#2916) and is not updated after that. Later decisions are in `docs/adr/`.
+Supersedes the remote-helper design
 (PR #1913, closed but kept as reference — it documents the deployable-agent
 tier and its NDJSON wire protocol, which remain the fallback if this design
 hits a performance wall).
@@ -19,8 +21,9 @@ uses native SSH primitives on a single connection:
 - exec sessions (additional channels on the same connection) for what it
   cannot, when the key permits exec,
 - a capability probe at connect time that decides which tier the instance
-  gets. Only the tier is stored, in `instances.ssh_tier`, and every connect
-  probes the host again and writes it.
+  gets. The tier is stored in `instances.ssh_tier`, and whether the server
+  has the hardlink extension in `instances.ssh_hardlink`. Every connect
+  probes the host again and writes both.
 
 Rationale: no binaries to build per arch or keep in lockstep with qui;
 shared seedboxes essentially always offer SFTP but do not always allow exec;
@@ -38,7 +41,8 @@ tier being assumed to include it. SFTP v3 attrs carry no inode or
 nlink, so file identity is unavailable: `Lstat`/`WalkDir` set `FileIDErr`
 when identity is requested. Consumers already degrade on zero FileID —
 orphan-scan alias dedup switches off, hardlinked-copy detection reports
-no-evidence, dirscan's FileID index skips the files. Reflinks are
+no-evidence, dirscan builds no FileID index and searches each file once.
+Reflinks are
 unsupported (no SFTP equivalent of FICLONE; `copy-data` is a byte copy, not
 CoW). Missing identity also changes hardlink-tree conflict handling: the
 local backend proves an existing target is the same link (`os.SameFile`)
@@ -49,13 +53,14 @@ surfaced in the UI, not silent.
 
 **SFTP+exec** (tier `exec`): the key runs a shell with GNU `find` and
 `stat`. Identity comes from `find`/`stat`, and `SameFilesystem` is
-exact. Only the tier is stored, not each probe flag, because no other flag
-changes a capability yet. Reflink is not probed, and reflinks are off on
-every remote tier. A host without the GNU tools gets tier `sftp`, and so
-does a login shell that does not quote like POSIX: every command is
-single-quoted for that shell, and fish reads `\'` inside single quotes as
-an escape, so the probe runs `printf '%s' 'a\'` and expects `a\` before it
-asks for the tools.
+exact. Of the probe flags, only the tier and the hardlink extension are
+stored, because no other flag changes what the UI shows. Reflink is not probed, and reflinks are off on
+every remote tier. A host without the GNU tools gets tier `sftp`. The login
+shell never reads a command: each session asks for the bare word `sh` and
+writes the command to its stdin (ADR 0071), so fish, tcsh, and nushell hosts
+get exec too. The probe still runs a quoted `printf` and expects its word
+back before it asks for the tools, so a login shell that prints a banner on
+stdout, or a host with no `sh`, gets tier `sftp`.
 
 `SameFilesystem` with unusable fsids (servers that report zeroes, no exec
 fallback): returns an explicit error, never a guess in either direction.
@@ -90,7 +95,8 @@ their identity in two round trips. `StatBatch` adds `-L`. A single `Stat` or
 `Lstat` answers each path that `find` did not print, such as a missing path,
 so the errors are the same as for one path. `find -L` prints a broken link as
 the link itself, so `StatBatch` sends that path to `Stat` too. On the sftp
-tier, a single call answers each path.
+tier, a single call answers each path. An orphan scan delete reads the
+identity of every torrent file through `StatBatch` on the exec tier.
 
 The single calls of a batch run 32 at a time on the one sftp client, so they
 share round trips. In the tests, 64 paths at 25 ms of delay take about 50 ms,
@@ -104,8 +110,8 @@ the single calls answer. If not, each path that is left gets its own
 The exec tier uses `find` and not `xargs -0 stat`, because `find` prints the
 same record as the walk, so one parser reads both. Cross-seed hardlink
 matching uses `LstatBatch` since #2726. A 20-file pack takes about 200 ms at
-100 ms of delay, not about 6 s. The missing-files condition (#2933) will be the
-first caller of `StatAll`. The hardlink index keeps one `Lstat` per file. It
+100 ms of delay, not about 6 s. The missing-files condition (#2933), Dir Scan and
+orphan scan call `StatAll` or `LstatAll`. The hardlink index keeps one `Lstat` per file. It
 needs trusted identity, which only a local instance has, and a local backend
 has no batch.
 
@@ -135,7 +141,8 @@ persists it as `dir_scan_files.file_id` under a partial index on
 `(directory_id, file_id)` matched by rename detection, so the encoding
 change ships with a migration that sets `dir_scan_files.file_id` to
 NULL; there is no legacy read path, the next scan fills the column
-again. `IsZero()` survives unchanged; `==` and bare map keys give way
+again. A remote identity is stored with a tag of the endpoint that read it,
+so a file on a new SSH host, port or key never inherits a verdict by inode. `IsZero()` survives unchanged; `==` and bare map keys give way
 to the helper below, and the rest of the churn is per-platform
 constructors and test literals.
 
@@ -206,7 +213,8 @@ ignore paths are validated at save time in the dialect of the instance's
 backend, which is the one the scan reads them in. Cross-seed moved in #2943:
 link mode, season packs, the Manual match preview and local-match evidence
 take the dialect from the backend each function holds, and a season pack
-plans and creates its tree on one backend read. `hardlinktree`'s plan
+plans and creates its tree on one backend read. Dirscan moved in #2919.
+`hardlinktree`'s plan
 builders take the dialect as a leading parameter, through a four-method
 `hardlinktree.PathDialect` that `fsops.PathDialect` satisfies (`fsops`
 imports `hardlinktree`, so the dependency cannot point the other way), and
@@ -217,9 +225,8 @@ stream of another file (found natively by Audionut on #3140), the other
 reserved characters, control characters, a trailing dot or space, and the
 reserved device names. The partial pool,
 `hardlinktree.Create`, reflink creation and the shared-allocation check are
-host code and run only for local instances. Managed-delete cleanup (#2947),
-the sync manager and dirscan's `buildLinkDestDir` (#2919) still use host
-`filepath`.
+host code and run only for local instances. Managed-delete cleanup (#2947)
+uses the dialect of its backend too.
 
 ## Path and Command Safety
 
@@ -384,8 +391,8 @@ with no helper process to manage. A running exec counts as use, so the idle
 close does not cut a long `find`. Every connect runs the GNU probe and
 writes the tier to the row when it changed, so an existing instance moves to
 `exec` on its first connect, and a key that lost its shell moves back to
-`sftp`. A probe that gets no answer writes nothing, and that connection
-runs no exec. An exec that a caller started on the stored `exec` tier, on a
+`sftp`. A probe that gets no answer keeps the stored tier and still writes
+the hardlink flag, and that connection runs no exec. An exec that a caller started on the stored `exec` tier, on a
 connection whose probe found `sftp`, fails with `fsops.ErrUnsupported`.
 
 ## Schema
@@ -397,13 +404,14 @@ its algorithm under the same AEAD (AAD: instance id + field + host +
 port). Not a fingerprint column: the `HostKeyAlgorithms` preference and
 the mismatch flow both need the full key, and fingerprints are
 display-only (see Security). No helper-deploy columns. Of the probe
-results, only the tier is stored (`ssh_tier`, `sftp` or `exec`): the SSH
-test route, the pin routes and every pool connect write it again. `FilesystemAccessMode` resolves to local | remote | none.
+results, the tier (`ssh_tier`, `sftp` or `exec`) and the hardlink extension
+(`ssh_hardlink`) are stored: the SSH test route, the pin routes and every
+pool connect write them again. `FilesystemAccessMode` resolves to local | remote | none.
 This is the slimmed scope for #1917, which also carries the credential
 store that owns these columns: the AEAD write and read path, and a pin
 the store sets once, drops when the host or port changes, and keeps when
-the credentials are cleared. Replacing a live pin lands with the mismatch
-flow in a later PR. Columns without the code that owns them cannot be
+the credentials are cleared. Replacing a live pin landed with the mismatch
+flow in #3732. Columns without the code that owns them cannot be
 tested end to end, and the AAD binding is only real once something
 applies it. Note that the AAD carries the instance id, so credentials can
 only be encrypted after the row exists — the endpoints below all operate
@@ -429,11 +437,12 @@ need insert-then-update in one transaction.
 
 ## Frontend
 
-SSH configuration on the instance form; the test flow confirms the host-key
-fingerprint and shows the probed tier. The UI draws the capabilities of an
-instance from the stored tier, so it needs no connection to do so.
-Reflinks are off on every remote tier. Instances on the SFTP-only tier show
-a degraded-mode indicator naming what's off (hardlink dedup, reflinks).
+SSH configuration is a tab of the instance preferences dialog; the test flow
+confirms the host-key fingerprint and shows the probed tier. The UI draws the
+limits of an instance from the stored tier and hardlink flag, so it needs no
+connection to do so. Every remote instance shows its limits: reflinks are off
+on every remote tier, the SFTP-only tier has no file identity, and a server
+without the hardlink extension has no link trees.
 
 ## Windows Remotes
 
@@ -508,18 +517,18 @@ scratch directories and a temporarily added, uniquely tagged
      the ssh client for bounded exec sessions, and batch lstat for
      cross-seed matching. The rest of batch stat is #2971.
 4. Frontend. Lands last. It is the only UI path that sets up SSH access,
-   so it gates the rollout for users. Until #2917 ships, no UI text names
-   SSH. `web/scripts/no-ssh-in-locales.test.mjs` enforces this for the
-   locales. Text that only a remote instance renders says "remote
-   instance" and stays. Text a local user also sees keeps its develop
-   wording, and the slice adds it to the reverse list in #2917's body.
-   (#2916 Decisions)
+   so it gates the rollout for users. Until the SSH setup screen (#2917,
+   PR for #3714) shipped, no UI text named SSH; text that only a remote
+   instance renders says "remote instance" and stays. The screen is a
+   tab of the instance preferences dialog that drives the five SSH
+   routes. (#2916 Decisions)
 5. Feature rollout per service, degraded-mode UX. Consumers admit an
    instance on a filesystem capability (`Pool.Require`,
-   `models.FilesystemCapabilitiesOf`): automations
-   (missing-files condition; the hardlink index, which gates on Identity
-   and which 3e opens to exec-tier remotes, while the automations fields
-   that read it gate on `TrustedIdentity`; rule save and dry-run
+   `models.FilesystemCapabilitiesOf`, which also grants `ReadBytes` and
+   `WriteBytes` to local and remote instances for Transfers): automations
+   (missing-files condition; the hardlink index, which gates on
+   `TrustedIdentity` like the automations fields that read it, so it runs
+   only for local instances; rule save and dry-run
    validation), dirscan, cross-seed (link mode, manual assemble,
    mediainfo, season pack, partial pool, local-match detection), the sync
    manager's hardlink base dir, the disc-scan route (which requires
@@ -529,15 +538,17 @@ scratch directories and a temporarily added, uniquely tagged
    path source: its preview and scheduled-run paths call `Statfs` only
    after `Pool.Require` grants the Read capability, and rule save
    validation also checks Read. A remote-mode instance has Read, so it
-   already reports remote free space, and that is the intended figure. A gate
-   reads the instance before the work starts, so the reads after it
-   resolve backend and mode from one later read and refuse every mode but
-   local. Dirscan does that through
-   `Pool.LocalBackend`, and missing files through
-   `Pool.Resolve`. An instance whose local access was turned off after the
-   gate is then refused rather than read over SSH at a local path. Orphan
+   already reports remote free space, and that is the intended figure. The
+   missing-files condition admits an instance on Read and stats on the
+   backend that `Pool.Require` returns, so it runs on remote instances.
+   Dirscan
+   admits an instance on Read and walks the backend `Pool.Require` returns.
+   It fails a remote walk whose SSH endpoint changed under it, and refuses
+   each add whose row left the mode or endpoint the run walked (#2919). Orphan
    scan admits an instance on Read, walks the backend `Pool.Require`
-   returns for Read, and refuses to delete from a run scanned over SSH.
+   returns for Read, and deletes from a run scanned over SSH only on the exec
+   tier, when the walk read every file's identity and the SSH endpoint has not
+   changed since the scan (#3236).
    Each remaining gate lifts in its own slice, with the degraded-mode
    handling that service needs, and the API-driven checks
    (missing files, orphan scan) become the field test of that slice. Every
@@ -549,10 +560,16 @@ scratch directories and a temporarily added, uniquely tagged
    it, so a consumer that skips per-directory errors still learns the tree
    was cut short.
 
+Every step above has merged.
+
 Helper/agent tier: explicitly deferred. If SFTP+exec hits a real
 performance wall, #1913 has the protocol design ready.
 
-## Open Questions
+## Not Planned
 
-1. BSD/macOS remotes get tier `sftp`, like every non-GNU host. Is a BSD
-   exec dialect worth adding?
+Each item waits for a user request. None has a ticket.
+
+1. A BSD exec dialect. BSD and macOS remotes get tier `sftp`, like every
+   non-GNU host, and work there without file identity.
+2. The Windows name check for a Windows SSH host (see Windows Remotes). It
+   waits until a user reports a Windows SSH host.

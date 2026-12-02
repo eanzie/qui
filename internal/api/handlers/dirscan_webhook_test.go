@@ -6,22 +6,26 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
 
+	"github.com/autobrr/qui/internal/database"
 	"github.com/autobrr/qui/internal/fsops"
 	localbackend "github.com/autobrr/qui/internal/fsops/local"
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/services/dirscan"
+	"github.com/autobrr/qui/internal/services/notifications"
 	"github.com/autobrr/qui/internal/testutil/testdb"
 )
 
@@ -44,50 +48,6 @@ func dirScanWebhookJSONBody(t *testing.T, payload any) *bytes.Reader {
 	body, err := json.Marshal(payload)
 	require.NoError(t, err)
 	return bytes.NewReader(body)
-}
-
-func TestPathMatchesDirectory(t *testing.T) {
-	t.Parallel()
-
-	root := string(filepath.Separator)
-	tests := []struct {
-		name     string
-		path     string
-		dir      string
-		expected bool
-	}{
-		{
-			name:     "same path matches",
-			path:     filepath.Clean("/data/media/tv"),
-			dir:      filepath.Clean("/data/media/tv"),
-			expected: true,
-		},
-		{
-			name:     "child path matches",
-			path:     filepath.Clean("/data/media/tv/Show Name"),
-			dir:      filepath.Clean("/data/media/tv"),
-			expected: true,
-		},
-		{
-			name:     "sibling path does not match",
-			path:     filepath.Clean("/data/media/tv-shows"),
-			dir:      filepath.Clean("/data/media/tv"),
-			expected: false,
-		},
-		{
-			name:     "filesystem root matches descendants",
-			path:     filepath.Join(root, "data", "media", "movies"),
-			dir:      root,
-			expected: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			require.Equal(t, tt.expected, pathMatchesDirectory(tt.path, tt.dir))
-		})
-	}
 }
 
 func TestDownloadClientAllowed(t *testing.T) {
@@ -143,6 +103,71 @@ func TestNormalizeAllowedDownloadClients(t *testing.T) {
 	)
 }
 
+type singleDirScanRun struct {
+	*database.DB
+	terminal               chan notifications.Event
+	latestPruneReadStarted chan struct{}
+}
+
+func newSingleDirScanRun(db *database.DB, pool *fsops.Pool) (*dirscan.Service, *singleDirScanRun) {
+	run := &singleDirScanRun{
+		DB:                     db,
+		terminal:               make(chan notifications.Event, 1),
+		latestPruneReadStarted: make(chan struct{}, 1),
+	}
+	service := dirscan.NewService(dirscan.DefaultConfig(), models.NewDirScanStore(run),
+		nil, nil, nil, nil, nil, run, pool, nil)
+	return service, run
+}
+
+func (r *singleDirScanRun) Notify(_ context.Context, event notifications.Event) {
+	if event.Type == notifications.EventDirScanCompleted || event.Type == notifications.EventDirScanFailed {
+		r.terminal <- event
+	}
+}
+
+func (r *singleDirScanRun) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if strings.Contains(query, "FROM dir_scan_files") && strings.Contains(query, "last_processed_at >=") &&
+		len(args) == 4 && args[3] == 0 {
+		row := r.Conn().QueryRowContext(ctx, query, args...)
+		r.latestPruneReadStarted <- struct{}{}
+		return row
+	}
+	return r.DB.QueryRowContext(ctx, query, args...)
+}
+
+func (r *singleDirScanRun) response(t *testing.T, rec *httptest.ResponseRecorder) dirScanTriggerResponse {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var event notifications.Event
+	select {
+	case <-ctx.Done():
+		t.Fatal("Dir Scan did not finish notifying")
+	case event = <-r.terminal:
+	}
+	if event.Type == notifications.EventDirScanCompleted {
+		store := models.NewDirScanStore(r.DB)
+		run, err := store.GetRun(ctx, event.DirScanRunID)
+		require.NoError(t, err)
+		directory, err := store.GetDirectory(ctx, run.DirectoryID)
+		require.NoError(t, err)
+		if run.ScanRoot == "" || run.ScanRoot == directory.Path {
+			select {
+			case <-ctx.Done():
+				t.Fatal("Dir Scan did not reach its final prune read")
+			case <-r.latestPruneReadStarted:
+			}
+			require.NoError(t, r.Conn().PingContext(ctx), "the prune query must release the single writer connection")
+		}
+	}
+
+	var response dirScanTriggerResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+	require.Equal(t, event.DirScanRunID, response.RunID)
+	return response
+}
+
 func TestTriggerScan_ReturnsMatchedDirectoryMetadata(t *testing.T) {
 	ctx := t.Context()
 
@@ -154,19 +179,7 @@ func TestTriggerScan_ReturnsMatchedDirectoryMetadata(t *testing.T) {
 	createdInstance, err := instanceStore.Create(ctx, "test", "http://localhost:8080", "", "", nil, nil, false, &localAccess)
 	require.NoError(t, err)
 
-	service := dirscan.NewService(
-		dirscan.DefaultConfig(),
-		models.NewDirScanStore(db),
-		nil,
-		instanceStore,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		fsops.NewPool(instanceStore, localbackend.NewBackend()),
-		nil,
-	)
+	service, scan := newSingleDirScanRun(db, fsops.NewPool(instanceStore, localbackend.NewBackend()))
 	handler := NewDirScanHandler(service, instanceStore)
 
 	dirPath := t.TempDir()
@@ -188,18 +201,11 @@ func TestTriggerScan_ReturnsMatchedDirectoryMetadata(t *testing.T) {
 
 	require.Equal(t, http.StatusAccepted, rec.Code)
 
-	var resp dirScanTriggerResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	resp := scan.response(t, rec)
 	require.Positive(t, resp.RunID)
 	require.Equal(t, created.ID, resp.DirectoryID)
 	require.Equal(t, dirPath, resp.DirectoryPath)
 	require.Equal(t, dirPath, resp.ScanRoot)
-
-	require.Eventually(t, func() bool {
-		run, getErr := service.GetActiveRun(ctx, created.ID)
-		require.NoError(t, getErr)
-		return run == nil
-	}, 5*time.Second, 50*time.Millisecond)
 }
 
 func TestWebhookTriggerScan_RejectsAmbiguousDuplicateDirectoryPaths(t *testing.T) {
@@ -217,7 +223,6 @@ func TestWebhookTriggerScan_RejectsAmbiguousDuplicateDirectoryPaths(t *testing.T
 		dirscan.DefaultConfig(),
 		models.NewDirScanStore(db),
 		nil,
-		instanceStore,
 		nil,
 		nil,
 		nil,
@@ -265,7 +270,6 @@ func TestWebhookTriggerScan_AcceptsArrTestPayloadWithoutScan(t *testing.T) {
 		dirscan.DefaultConfig(),
 		models.NewDirScanStore(db),
 		nil,
-		instanceStore,
 		nil,
 		nil,
 		nil,
@@ -310,19 +314,7 @@ func TestWebhookTriggerScan_ScansOnlyRequestedSubtree(t *testing.T) {
 	instance, err := instanceStore.Create(ctx, "test", "http://localhost:8080", "", "", nil, nil, false, &localAccess)
 	require.NoError(t, err)
 
-	service := dirscan.NewService(
-		dirscan.DefaultConfig(),
-		models.NewDirScanStore(db),
-		nil,
-		instanceStore,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		fsops.NewPool(instanceStore, localbackend.NewBackend()),
-		nil,
-	)
+	service, scan := newSingleDirScanRun(db, fsops.NewPool(instanceStore, localbackend.NewBackend()))
 	handler := NewDirScanHandler(service, instanceStore)
 
 	root := t.TempDir()
@@ -356,18 +348,11 @@ func TestWebhookTriggerScan_ScansOnlyRequestedSubtree(t *testing.T) {
 
 	require.Equal(t, http.StatusAccepted, rec.Code)
 
-	var resp dirScanTriggerResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	resp := scan.response(t, rec)
 	require.Positive(t, resp.RunID)
 	require.Equal(t, created.ID, resp.DirectoryID)
 	require.Equal(t, root, resp.DirectoryPath)
 	require.Equal(t, first, resp.ScanRoot)
-
-	require.Eventually(t, func() bool {
-		run, getErr := service.GetActiveRun(ctx, created.ID)
-		require.NoError(t, getErr)
-		return run == nil
-	}, 5*time.Second, 50*time.Millisecond)
 
 	run, err := models.NewDirScanStore(db).GetRun(ctx, resp.RunID)
 	require.NoError(t, err)
@@ -392,7 +377,6 @@ func TestWebhookTriggerScan_SkipsWhenDownloadClientNotAllowed(t *testing.T) {
 		dirscan.DefaultConfig(),
 		models.NewDirScanStore(db),
 		nil,
-		instanceStore,
 		nil,
 		nil,
 		nil,
@@ -454,7 +438,6 @@ func TestWebhookTriggerScan_SkipsWhenDownloadClientMissingButFilterExists(t *tes
 		dirscan.DefaultConfig(),
 		models.NewDirScanStore(db),
 		nil,
-		instanceStore,
 		nil,
 		nil,
 		nil,
@@ -511,19 +494,7 @@ func TestWebhookTriggerScan_MatchesDownloadClientCaseInsensitively(t *testing.T)
 	instance, err := instanceStore.Create(ctx, "test", "http://localhost:8080", "", "", nil, nil, false, &localAccess)
 	require.NoError(t, err)
 
-	service := dirscan.NewService(
-		dirscan.DefaultConfig(),
-		models.NewDirScanStore(db),
-		nil,
-		instanceStore,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		fsops.NewPool(instanceStore, localbackend.NewBackend()),
-		nil,
-	)
+	service, scan := newSingleDirScanRun(db, fsops.NewPool(instanceStore, localbackend.NewBackend()))
 	handler := NewDirScanHandler(service, instanceStore)
 
 	root := t.TempDir()
@@ -558,15 +529,8 @@ func TestWebhookTriggerScan_MatchesDownloadClientCaseInsensitively(t *testing.T)
 
 	require.Equal(t, http.StatusAccepted, rec.Code)
 
-	var resp dirScanTriggerResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	resp := scan.response(t, rec)
 	require.Equal(t, created.ID, resp.DirectoryID)
-
-	require.Eventually(t, func() bool {
-		run, getErr := service.GetActiveRun(ctx, created.ID)
-		require.NoError(t, getErr)
-		return run == nil
-	}, 5*time.Second, 50*time.Millisecond)
 }
 
 func TestWebhookTriggerScan_SimpleModeBypassesDownloadClientFilter(t *testing.T) {
@@ -580,19 +544,7 @@ func TestWebhookTriggerScan_SimpleModeBypassesDownloadClientFilter(t *testing.T)
 	instance, err := instanceStore.Create(ctx, "test", "http://localhost:8080", "", "", nil, nil, false, &localAccess)
 	require.NoError(t, err)
 
-	service := dirscan.NewService(
-		dirscan.DefaultConfig(),
-		models.NewDirScanStore(db),
-		nil,
-		instanceStore,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		fsops.NewPool(instanceStore, localbackend.NewBackend()),
-		nil,
-	)
+	service, scan := newSingleDirScanRun(db, fsops.NewPool(instanceStore, localbackend.NewBackend()))
 	handler := NewDirScanHandler(service, instanceStore)
 
 	root := t.TempDir()
@@ -624,13 +576,6 @@ func TestWebhookTriggerScan_SimpleModeBypassesDownloadClientFilter(t *testing.T)
 
 	require.Equal(t, http.StatusAccepted, rec.Code)
 
-	var resp dirScanTriggerResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	resp := scan.response(t, rec)
 	require.Equal(t, created.ID, resp.DirectoryID)
-
-	require.Eventually(t, func() bool {
-		run, getErr := service.GetActiveRun(ctx, created.ID)
-		require.NoError(t, getErr)
-		return run == nil
-	}, 5*time.Second, 50*time.Millisecond)
 }

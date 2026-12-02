@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"text/template"
@@ -17,23 +18,20 @@ import (
 
 	"github.com/autobrr/qui/internal/fsops"
 	"github.com/autobrr/qui/internal/models"
-	"github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/pkg/pathcmp"
 	"github.com/autobrr/qui/pkg/pathutil"
 )
 
-// torrentDesiredState tracks accumulated actions for a single torrent across all matching rules.
 type torrentDesiredState struct {
 	hash           string
 	name           string
-	trackerDomains []string // all tracker domains for this torrent
+	trackerDomains []string
 
-	// Speed limits (last rule wins)
 	uploadLimitKiB   *int64
 	downloadLimitKiB *int64
 	uploadRule       ruleRef
 	downloadRule     ruleRef
 
-	// Share limits (last rule wins)
 	ratioLimit       *float64
 	seedingMinutes   *int64
 	shareLimitAction string
@@ -43,53 +41,37 @@ type torrentDesiredState struct {
 	shareActionRule  ruleRef
 	shareModeRule    ruleRef
 
-	// Pause (OR - any rule can trigger)
 	shouldPause bool
 	pauseRule   ruleRef
 
-	// Resume (OR - any rule can trigger)
 	shouldResume bool
 	resumeRule   ruleRef
 
-	// Recheck (OR - any rule can trigger)
 	shouldRecheck bool
 	recheckRule   ruleRef
 
-	// Reannounce (OR - any rule can trigger)
 	shouldReannounce bool
 	reannounceRule   ruleRef
 
-	// Auto management (last rule wins)
 	shouldAutoManage bool
-	autoManageValue  bool // true = enable ATM, false = disable ATM
+	autoManageValue  bool
 	autoManageRule   ruleRef
 
-	// Tags (accumulated, last action per tag wins)
-	currentTags  map[string]struct{}
-	tagActions   map[string]string // tag -> "add" | "remove"
-	tagRuleByTag map[string]ruleRef
+	currentTags    map[string]struct{}
+	tagActions     map[string]string
+	tagRuleByTag   map[string]ruleRef
+	tagExpandByTag map[string]tagExpandIntent
+	tagResetTags   map[string]struct{}
 
-	// Category (last rule wins)
 	category                  *string
-	categoryGroupID           string // Optional group ID to expand category changes
+	categoryGroupID           string
 	categoryRuleID            int
-	categoryIncludeCrossSeeds bool // Whether winning category rule wants cross-seeds moved
+	categoryIncludeCrossSeeds bool
 	categoryRule              ruleRef
 
-	// Delete (first rule to trigger wins)
-	shouldDelete           bool
-	deleteMode             string
-	deleteIncludeHardlinks bool // Whether to expand deletion to hardlink copies
-	deleteGroupID          string
-	deleteAtomic           string
-	deleteRuleID           int
-	deleteRuleName         string
-	deleteReason           string
-
-	// Move (first rule to trigger wins)
 	shouldMove           bool
 	movePath             string
-	moveGroupID          string // Optional group ID to expand moves
+	moveGroupID          string
 	moveAtomic           string
 	moveBlockIfCrossSeed bool
 	moveCondition        *models.RuleCondition
@@ -97,20 +79,27 @@ type torrentDesiredState struct {
 	moveRuleName         string
 	moveRule             ruleRef
 
-	// External program (last rule wins)
 	externalProgramID *int
 	programRuleID     int
 	programRuleName   string
 
-	// Export to instance (last rule wins)
 	exportToInstance         *models.ExportToInstanceAction
 	exportToInstanceRuleID   int
 	exportToInstanceRuleName string
+
+	transferToInstance     *models.TransferToInstanceAction
+	transferToInstanceRule ruleRef
 }
 
 type ruleRef struct {
 	id   int
 	name string
+}
+
+type tagExpandIntent struct {
+	rule            ruleRef
+	action          string
+	resetFromClient bool
 }
 
 type ruleRunStats struct {
@@ -131,7 +120,7 @@ type ruleRunStats struct {
 	AutoManageConditionNotMet        int
 	TagConditionMet                  int
 	TagConditionNotMet               int
-	TagSkippedMissingUnregisteredSet int
+	TagSkippedMissingTrackerHealth   int
 	CategoryApplied                  int
 	CategoryConditionNotMetOrBlocked int
 	DeleteApplied                    int
@@ -140,17 +129,20 @@ type ruleRunStats struct {
 	MoveConditionNotMet              int
 	MoveAlreadyAtDestination         int
 	MoveBlockedByCrossSeed           int
+	movePathWarned                   bool
 	ExternalProgramApplied           int
 	ExternalProgramConditionNotMet   int
 	ExportToInstanceApplied          int
 	ExportToInstanceConditionNotMet  int
+	TransferApplied                  int
+	TransferConditionNotMet          int
 }
 
 func (s *ruleRunStats) totalApplied() int {
 	if s == nil {
 		return 0
 	}
-	return s.SpeedApplied + s.ShareApplied + s.PauseApplied + s.ResumeApplied + s.RecheckApplied + s.ReannounceApplied + s.AutoManageApplied + s.TagConditionMet + s.CategoryApplied + s.DeleteApplied + s.MoveApplied + s.ExternalProgramApplied + s.ExportToInstanceApplied
+	return s.SpeedApplied + s.ShareApplied + s.PauseApplied + s.ResumeApplied + s.RecheckApplied + s.ReannounceApplied + s.AutoManageApplied + s.TagConditionMet + s.CategoryApplied + s.DeleteApplied + s.MoveApplied + s.ExternalProgramApplied + s.ExportToInstanceApplied + s.TransferApplied
 }
 
 func getOrCreateRuleStats(m map[int]*ruleRunStats, rule *models.Automation) *ruleRunStats {
@@ -165,32 +157,12 @@ func getOrCreateRuleStats(m map[int]*ruleRunStats, rule *models.Automation) *rul
 	return s
 }
 
-// selectMatchingRules returns all enabled rules that match the torrent, in sort order.
-func selectMatchingRules(torrent qbt.Torrent, rules []*models.Automation, sm *qbittorrent.SyncManager) []*models.Automation {
-	trackerDomains := collectTrackerDomains(torrent, sm)
-	var matching []*models.Automation
-
-	for _, rule := range rules {
-		if !rule.Enabled {
-			continue
-		}
-		if !matchesTracker(rule.TrackerPattern, trackerDomains) {
-			continue
-		}
-
-		matching = append(matching, rule)
-	}
-
-	return matching
-}
-
-// processTorrents processes all torrents against all rules, returning desired states.
 func processTorrents(
-	torrents []qbt.Torrent,
+	torrents []*qbt.Torrent,
 	rules []*models.Automation,
 	evalCtx *EvalContext,
-	sm *qbittorrent.SyncManager,
-	skipCheck func(hash string) bool,
+	crossSeeds *crossSeedGroups,
+	scope *ruleScope,
 	stats map[int]*ruleRunStats,
 	existingStates map[string]*torrentDesiredState,
 ) map[string]*torrentDesiredState {
@@ -201,114 +173,196 @@ func processTorrents(
 		states = make(map[string]*torrentDesiredState)
 	}
 
-	crossSeeds := buildCrossSeedGroups(torrents, evalCtx)
-	failedDeleteRules := make(map[int]struct{})
-	if evalCtx != nil && evalCtx.hardlinkIndex != nil && rulesNeedHardlinkSignatureMap(rules) {
-		evalCtx.torrentsByHash = make(map[string]qbt.Torrent, len(torrents))
-		for _, torrent := range torrents {
-			evalCtx.torrentsByHash[torrent.Hash] = torrent
-		}
+	askActionGroups(torrents, rules, evalCtx, crossSeeds, scope, states)
+	if evalCtx != nil {
+		defer func() { evalCtx.moveChecks = nil }()
 	}
 
 	for _, torrent := range torrents {
-		// Skip if recently processed
-		if skipCheck != nil && skipCheck(torrent.Hash) {
-			continue
-		}
-
-		matchingRules := selectMatchingRules(torrent, rules, sm)
-		if len(matchingRules) == 0 {
-			continue
-		}
-
-		// Initialize or retrieve existing state for this torrent
-		var state *torrentDesiredState
-		if existing, ok := states[torrent.Hash]; ok {
-			state = existing
-		} else {
-			state = &torrentDesiredState{
-				hash:         torrent.Hash,
-				name:         torrent.Name,
-				currentTags:  parseTorrentTags(torrent.Tags),
-				tagActions:   make(map[string]string),
-				tagRuleByTag: make(map[string]ruleRef),
-			}
-		}
-
-		// Get all tracker domains for this torrent
-		state.trackerDomains = collectTrackerDomains(torrent, sm)
-
-		// Process each matching rule in order
-		for _, rule := range matchingRules {
-			if _, failed := failedDeleteRules[rule.ID]; failed {
-				continue
-			}
-			if state.shouldDelete {
-				// Once delete is triggered, stop processing further rules
-				break
-			}
-			ruleStats := getOrCreateRuleStats(stats, rule)
-			if ruleStats != nil {
-				ruleStats.MatchedTrackers++
-			}
-			if err := processRuleForTorrent(rule, torrent, state, evalCtx, sm, crossSeeds, ruleStats, torrents); err != nil {
-				failedDeleteRules[rule.ID] = struct{}{}
-				evalCtx.SpaceToClear = 0
-				clear(evalCtx.FilesToClear)
-				clear(evalCtx.FileBytesToClear)
-				log.Warn().Err(err).Int("ruleID", rule.ID).Str("ruleName", rule.Name).
-					Msg("automations: skipping free-space delete rule")
-			}
-		}
-
-		// Only store if there are actions to take
-		if hasActions(state) {
+		state := applyRulesToTorrent(torrent, rules, states[torrent.Hash], evalCtx, crossSeeds, scope, stats, torrents)
+		if state != nil && hasActions(state) {
 			states[torrent.Hash] = state
 		}
-	}
-
-	// A late file-read failure cancels the rule's earlier selections too.
-	for hash, state := range states {
-		if _, failed := failedDeleteRules[state.deleteRuleID]; !failed || !state.shouldDelete {
-			continue
-		}
-		state.shouldDelete = false
-		if ruleStats := stats[state.deleteRuleID]; ruleStats != nil {
-			ruleStats.DeleteApplied--
-			ruleStats.DeleteConditionNotMet++
-		}
-		if !hasActions(state) {
-			delete(states, hash)
-		}
-	}
-
-	// Persist any active free space source state before returning
-	if evalCtx != nil {
-		evalCtx.PersistFreeSpaceSourceState()
 	}
 
 	return states
 }
 
-// processRuleForTorrent applies a single rule to the torrent state.
-func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *torrentDesiredState, evalCtx *EvalContext, sm *qbittorrent.SyncManager, crossSeeds crossSeedGroups, stats *ruleRunStats, allTorrents []qbt.Torrent) error {
-	conditions := rule.Conditions
-	if conditions == nil {
+func applyRulesToTorrent(torrent *qbt.Torrent, rules []*models.Automation, existing *torrentDesiredState, evalCtx *EvalContext, crossSeeds *crossSeedGroups, scope *ruleScope, stats map[int]*ruleRunStats, allTorrents []*qbt.Torrent) *torrentDesiredState {
+	var state *torrentDesiredState
+	for _, rule := range rules {
+		if !rule.Enabled {
+			continue
+		}
+		answer := scope.answer(rule, torrent)
+		if answer == scopeSkipWindow || answer == scopeOtherTracker {
+			continue
+		}
+		if state == nil {
+			state = existing
+			if state == nil {
+				state = &torrentDesiredState{
+					hash:         torrent.Hash,
+					name:         torrent.Name,
+					currentTags:  parseTorrentTags(torrent.Tags),
+					tagActions:   make(map[string]string),
+					tagRuleByTag: make(map[string]ruleRef),
+				}
+			}
+			state.trackerDomains = scope.trackerDomains(torrent)
+		}
+		if answer == scopeNoValue {
+			keepResetTagsOfRule(rule, state)
+			continue
+		}
+		ruleStats := getOrCreateRuleStats(stats, rule)
+		if ruleStats != nil {
+			ruleStats.MatchedTrackers++
+		}
+		processRuleForTorrent(rule, *torrent, state, evalCtx, scope, crossSeeds, ruleStats, allTorrents)
+	}
+	return state
+}
+
+func askActionGroups(torrents []*qbt.Torrent, rules []*models.Automation, evalCtx *EvalContext, crossSeeds *crossSeedGroups, scope *ruleScope, states map[string]*torrentDesiredState) {
+	if evalCtx == nil || !crossSeeds.readsGroups() {
+		return
+	}
+	var moveRules, groupRules []*models.Automation
+	asksTagScope := make(map[*models.Automation]bool)
+	for _, rule := range rules {
+		c := rule.Conditions
+		if c == nil {
+			continue
+		}
+		if c.Move != nil && c.Move.Enabled {
+			moveRules = append(moveRules, rule)
+		}
+		asksTagScope[rule] = crossSeeds.session.tagGroups && slices.ContainsFunc(c.TagActions(), func(a *models.TagAction) bool {
+			return tagActionHasTags(a) && !tagActionMissesTrackerHealth(a, evalCtx)
+		})
+		if asksTagScope[rule] || getCategoryAction(rule).readsCrossSeedGroups() {
+			groupRules = append(groupRules, rule)
+		}
+	}
+	if len(moveRules)+len(groupRules) == 0 {
+		return
+	}
+	if len(moveRules) > 0 {
+		evalCtx.moveChecks = make(map[moveCheckKey]checkedMove)
+	}
+	movedGroups := make(map[askedGroup]struct{})
+	categoryGroups := make(map[askedGroup]struct{})
+	var moveHashes, groupHashes []string
+	for _, torrent := range torrents {
+		if state := states[torrent.Hash]; len(moveRules) > 0 && (state == nil || !state.shouldMove) {
+			moveHashes = append(moveHashes, moveAsks(torrent, moveRules, torrents, evalCtx, scope, movedGroups)...)
+		}
+		if len(groupRules) > 0 {
+			groupHashes = append(groupHashes, groupReadAsks(torrent, groupRules, asksTagScope, torrents, evalCtx, scope, categoryGroups)...)
+		}
+	}
+	slices.Sort(moveHashes)
+	moveHashes = slices.Compact(moveHashes)
+	asks := slices.Concat(groupHashes, moveHashes)
+	slices.Sort(asks)
+	crossSeeds.session.resolveGroups(slices.Compact(asks), false)
+	if slices.ContainsFunc(moveRules, moveBlockReadsCrossSeedFacts) {
+		var members []string
+		for _, hash := range moveHashes {
+			members = append(members, memberHashes(crossSeeds.members(hash))...)
+		}
+		slices.Sort(members)
+		crossSeeds.session.resolveFacts(slices.Compact(members))
+	}
+}
+
+func groupReadAsks(torrent *qbt.Torrent, rules []*models.Automation, asksTagScope map[*models.Automation]bool, torrents []*qbt.Torrent, evalCtx *EvalContext, scope *ruleScope, asked map[askedGroup]struct{}) []string {
+	var hashes []string
+	for _, rule := range rules {
+		if !rule.Enabled || scope.answer(rule, torrent) != scopeIn {
+			continue
+		}
+		if asksTagScope[rule] {
+			hashes = append(hashes, torrent.Hash)
+		}
+		cat := getCategoryAction(rule)
+		if !cat.readsCrossSeedGroups() {
+			continue
+		}
+		enterRule(evalCtx, rule, torrents, scope)
+		if cat.condition != nil && !EvaluateConditionWithContext(cat.condition, *torrent, evalCtx, 0) {
+			continue
+		}
+		hashes = append(hashes, torrent.Hash)
+		if groupID := strings.TrimSpace(rule.Conditions.Category.GroupID); groupID != "" {
+			hashes = append(hashes, groupIDMembers(rule, groupID, torrent.Hash, torrents, evalCtx, scope, asked)...)
+		}
+	}
+	return hashes
+}
+
+func moveBlockReadsCrossSeedFacts(rule *models.Automation) bool {
+	move := rule.Conditions.Move
+	return move.BlockIfCrossSeed && strings.TrimSpace(move.GroupID) == "" && conditionReadsCrossSeedFacts(move.Condition)
+}
+
+type askedGroup struct {
+	rule *models.Automation
+	key  string
+}
+
+func groupIDMembers(rule *models.Automation, groupID, hash string, torrents []*qbt.Torrent, evalCtx *EvalContext, scope *ruleScope, asked map[askedGroup]struct{}) []string {
+	idx := getOrBuildGroupIndexForRule(evalCtx, rule, groupID, torrents, scope)
+	group := askedGroup{rule, idx.KeyForHash(hash)}
+	if _, seen := asked[group]; seen {
 		return nil
 	}
+	asked[group] = struct{}{}
+	return idx.MembersForHash(hash)
+}
 
-	// Load the rule's free space source state before evaluating any conditions.
-	// This ensures FREE_SPACE conditions work correctly across all action types (not just delete).
-	if evalCtx != nil && ruleUsesCondition(rule, FieldFreeSpace) {
-		evalCtx.LoadFreeSpaceSourceState(GetFreeSpaceRuleKey(rule))
+func moveAsks(torrent *qbt.Torrent, rules []*models.Automation, torrents []*qbt.Torrent, evalCtx *EvalContext, scope *ruleScope, asked map[askedGroup]struct{}) []string {
+	state := &torrentDesiredState{trackerDomains: scope.trackerDomains(torrent)}
+	var hashes []string
+	for _, rule := range rules {
+		if !rule.Enabled || scope.answer(rule, torrent) != scopeIn {
+			continue
+		}
+		enterRule(evalCtx, rule, torrents, scope)
+		move := rule.Conditions.Move
+		path, check := checkMove(move, *torrent, state, evalCtx)
+		evalCtx.moveChecks[moveCheckKey{rule, torrent.Hash}] = checkedMove{path, check}
+		if check != moveReady {
+			continue
+		}
+		hashes = append(hashes, torrent.Hash)
+		if groupID := strings.TrimSpace(move.GroupID); groupID != "" {
+			hashes = append(hashes, groupIDMembers(rule, groupID, torrent.Hash, torrents, evalCtx, scope, asked)...)
+		}
+	}
+	return hashes
+}
+
+func enterRule(evalCtx *EvalContext, rule *models.Automation, allTorrents []*qbt.Torrent, scope *ruleScope) {
+	if evalCtx == nil {
+		return
+	}
+	evalCtx.activeFreeSpace = nil
+	if rule != nil {
+		evalCtx.activeFreeSpace = evalCtx.freeSpaceLedgers[rule.ID]
+	}
+	activateRuleGrouping(evalCtx, rule, allTorrents, scope)
+}
+
+func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *torrentDesiredState, evalCtx *EvalContext, scope *ruleScope, crossSeeds *crossSeedGroups, stats *ruleRunStats, allTorrents []*qbt.Torrent) {
+	conditions := rule.Conditions
+	if conditions == nil {
+		return
 	}
 
-	// Activate rule-scoped grouping (GROUP_SIZE / IS_GROUPED) and allow action expansion to re-use cached indices.
-	if evalCtx != nil {
-		activateRuleGrouping(evalCtx, rule, allTorrents, sm)
-	}
+	enterRule(evalCtx, rule, allTorrents, scope)
 
-	// Speed limits
 	if conditions.SpeedLimits != nil && conditions.SpeedLimits.Enabled {
 		shouldApply := conditions.SpeedLimits.Condition == nil ||
 			EvaluateConditionWithContext(conditions.SpeedLimits.Condition, torrent, evalCtx, 0)
@@ -330,7 +384,6 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 		}
 	}
 
-	// Share limits (ratio/seeding time)
 	if conditions.ShareLimits != nil && conditions.ShareLimits.Enabled {
 		shouldApply := conditions.ShareLimits.Condition == nil ||
 			EvaluateConditionWithContext(conditions.ShareLimits.Condition, torrent, evalCtx, 0)
@@ -360,7 +413,6 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 		}
 	}
 
-	// Pause (last rule wins)
 	if conditions.Pause != nil && conditions.Pause.Enabled {
 		shouldApply := conditions.Pause.Condition == nil ||
 			EvaluateConditionWithContext(conditions.Pause.Condition, torrent, evalCtx, 0)
@@ -369,11 +421,10 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 			if stats != nil {
 				stats.PauseApplied++
 			}
-			// Only pause if not already paused/stopped
 			if torrent.State != qbt.TorrentStatePausedUp && torrent.State != qbt.TorrentStatePausedDl &&
 				torrent.State != qbt.TorrentStateStoppedUp && torrent.State != qbt.TorrentStateStoppedDl {
 				state.shouldPause = true
-				state.shouldResume = false // Clear conflicting resume from earlier rule if any
+				state.shouldResume = false
 				state.pauseRule = ruleRef{id: rule.ID, name: rule.Name}
 				state.resumeRule = ruleRef{}
 			}
@@ -382,7 +433,6 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 		}
 	}
 
-	// Resume (last rule wins)
 	if conditions.Resume != nil && conditions.Resume.Enabled {
 		shouldApply := conditions.Resume.Condition == nil ||
 			EvaluateConditionWithContext(conditions.Resume.Condition, torrent, evalCtx, 0)
@@ -392,11 +442,10 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 				stats.ResumeApplied++
 			}
 
-			// Only resume if currently paused/stopped
 			if torrent.State == qbt.TorrentStatePausedUp || torrent.State == qbt.TorrentStatePausedDl ||
 				torrent.State == qbt.TorrentStateStoppedUp || torrent.State == qbt.TorrentStateStoppedDl {
 				state.shouldResume = true
-				state.shouldPause = false // Clear conflicting pause from earlier rule if any
+				state.shouldPause = false
 				state.resumeRule = ruleRef{id: rule.ID, name: rule.Name}
 				state.pauseRule = ruleRef{}
 			}
@@ -405,7 +454,6 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 		}
 	}
 
-	// Recheck (last rule wins)
 	if conditions.Recheck != nil && conditions.Recheck.Enabled {
 		shouldApply := conditions.Recheck.Condition == nil ||
 			EvaluateConditionWithContext(conditions.Recheck.Condition, torrent, evalCtx, 0)
@@ -414,7 +462,6 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 			if stats != nil {
 				stats.RecheckApplied++
 			}
-			// Avoid re-triggering while already checking.
 			if torrent.State != qbt.TorrentStateCheckingUp &&
 				torrent.State != qbt.TorrentStateCheckingDl &&
 				torrent.State != qbt.TorrentStateCheckingResumeData {
@@ -426,7 +473,6 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 		}
 	}
 
-	// Reannounce (last rule wins)
 	if conditions.Reannounce != nil && conditions.Reannounce.Enabled {
 		shouldApply := conditions.Reannounce.Condition == nil ||
 			EvaluateConditionWithContext(conditions.Reannounce.Condition, torrent, evalCtx, 0)
@@ -442,7 +488,6 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 		}
 	}
 
-	// Auto management (last rule wins)
 	if conditions.AutoManagement != nil {
 		shouldApply := conditions.AutoManagement.Condition == nil ||
 			EvaluateConditionWithContext(conditions.AutoManagement.Condition, torrent, evalCtx, 0)
@@ -451,9 +496,6 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 			if stats != nil {
 				stats.AutoManageApplied++
 			}
-			// Always record the last matching rule's desired state so later
-			// rules can override earlier ones (last rule wins). The actual
-			// API call is skipped when the torrent already has the desired state.
 			state.autoManageValue = conditions.AutoManagement.Enabled
 			state.autoManageRule = ruleRef{id: rule.ID, name: rule.Name}
 			state.shouldAutoManage = torrent.AutoManaged != state.autoManageValue
@@ -462,21 +504,17 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 		}
 	}
 
-	// Tags
 	for _, tagAction := range conditions.TagActions() {
-		if tagAction == nil || !tagAction.Enabled || (len(tagAction.Tags) == 0 && !tagAction.UseTrackerAsTag) {
+		if !tagActionHasTags(tagAction) {
 			continue
 		}
-		// Skip if condition uses IS_UNREGISTERED but health data isn't available
-		if ConditionUsesField(tagAction.Condition, FieldIsUnregistered) &&
-			(evalCtx == nil || evalCtx.UnregisteredSet == nil) {
-			// Skip tag processing for this rule
+		if tagActionMissesTrackerHealth(tagAction, evalCtx) {
 			if stats != nil {
-				stats.TagSkippedMissingUnregisteredSet++
+				stats.TagSkippedMissingTrackerHealth++
 			}
 			continue
 		}
-		matches := processTagAction(rule, tagAction, torrent, state, evalCtx)
+		matches := processTagAction(rule, tagAction, torrent, state, evalCtx, crossSeeds)
 		if stats != nil {
 			if matches {
 				stats.TagConditionMet++
@@ -486,7 +524,6 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 		}
 	}
 
-	// Category (last rule wins - just set desired, service will filter no-ops)
 	if conditions.Category != nil && conditions.Category.Enabled {
 		if shouldApplyCategoryAction(&torrent, getCategoryAction(rule), evalCtx, crossSeeds) {
 			if stats != nil {
@@ -502,7 +539,6 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 		}
 	}
 
-	// External program (last rule wins)
 	if conditions.ExternalProgram != nil && conditions.ExternalProgram.Enabled && conditions.ExternalProgram.ProgramID > 0 {
 		shouldApply := conditions.ExternalProgram.Condition == nil ||
 			EvaluateConditionWithContext(conditions.ExternalProgram.Condition, torrent, evalCtx, 0)
@@ -519,7 +555,6 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 		}
 	}
 
-	// Export to instance (last rule wins)
 	if conditions.ExportToInstance != nil && conditions.ExportToInstance.Enabled && conditions.ExportToInstance.TargetInstanceID > 0 {
 		shouldApply := conditions.ExportToInstance.Condition == nil ||
 			EvaluateConditionWithContext(conditions.ExportToInstance.Condition, torrent, evalCtx, 0)
@@ -536,75 +571,86 @@ func processRuleForTorrent(rule *models.Automation, torrent qbt.Torrent, state *
 		}
 	}
 
-	// Delete
-	if conditions.Delete != nil && conditions.Delete.Enabled {
-		// Safety: delete must always have an explicit condition.
-		if conditions.Delete.Condition == nil {
+	if transfer := conditions.TransferToInstance; transfer != nil && transfer.Enabled && transfer.TargetInstanceID > 0 {
+		if transfer.Condition == nil || EvaluateConditionWithContext(transfer.Condition, torrent, evalCtx, 0) {
 			if stats != nil {
-				stats.DeleteConditionNotMet++
+				stats.TransferApplied++
 			}
-		} else {
-			shouldApply := EvaluateConditionWithContext(conditions.Delete.Condition, torrent, evalCtx, 0)
-			if shouldApply {
-				if stats != nil {
-					stats.DeleteApplied++
-				}
-				state.shouldDelete = true
-				state.deleteMode = conditions.Delete.Mode
-				if state.deleteMode == "" {
-					state.deleteMode = DeleteModeKeepFiles
-				}
-				state.deleteIncludeHardlinks = conditions.Delete.IncludeHardlinks
-				state.deleteGroupID = strings.TrimSpace(conditions.Delete.GroupID)
-				state.deleteAtomic = strings.TrimSpace(conditions.Delete.Atomic)
-				state.deleteRuleID = rule.ID
-				state.deleteRuleName = rule.Name
-				state.deleteReason = "condition matched"
-
-				// Update the cumulative free space cleared for the "free space" condition.
-				// Only call this when the delete condition uses FREE_SPACE, otherwise we might
-				// accidentally mutate a previously-loaded rule's projection state.
-				if evalCtx != nil && ConditionUsesField(conditions.Delete.Condition, FieldFreeSpace) {
-					if !updateCumulativeFreeSpaceCleared(torrent, evalCtx, state.deleteMode, crossSeeds, state.deleteIncludeHardlinks) {
-						state.shouldDelete = false
-						if stats != nil {
-							stats.DeleteApplied--
-							stats.DeleteConditionNotMet++
-						}
-						if state.deleteMode == DeleteModeWithFiles {
-							return fmt.Errorf("cannot estimate freed space: file list unavailable for torrent %s", torrent.Hash)
-						}
-					}
-				}
-			} else if stats != nil {
-				stats.DeleteConditionNotMet++
-			}
+			state.transferToInstance = transfer
+			state.transferToInstanceRule = ruleRef{id: rule.ID, name: rule.Name}
+		} else if stats != nil {
+			stats.TransferConditionNotMet++
 		}
 	}
 
-	// Move (first rule to trigger wins - skip if already set)
 	if conditions.Move != nil && conditions.Move.Enabled && !state.shouldMove {
 		evaluateMoveAction(rule, conditions.Move, torrent, evalCtx, crossSeeds, stats, state)
 	}
-	return nil
 }
 
-func evaluateMoveAction(rule *models.Automation, action *models.MoveAction, torrent qbt.Torrent, evalCtx *EvalContext, crossSeeds crossSeedGroups, stats *ruleRunStats, state *torrentDesiredState) {
-	resolvedPath, pathValid := resolveMovePath(action.Path, torrent, state, evalCtx)
-	if !pathValid {
-		if stats != nil {
-			stats.MoveConditionNotMet++
+type moveCheck int
+
+const (
+	moveConditionNotMet moveCheck = iota
+	moveRelativePath
+	moveAtDestination
+	moveReady
+)
+
+type moveCheckKey struct {
+	rule *models.Automation
+	hash string
+}
+
+type checkedMove struct {
+	path  string
+	check moveCheck
+}
+
+func checkMove(action *models.MoveAction, torrent qbt.Torrent, state *torrentDesiredState, evalCtx *EvalContext) (string, moveCheck) {
+	resolvedPath, ok := renderPathTemplate(action.Path, torrent, state, evalCtx)
+	switch {
+	case !ok:
+		return "", moveConditionNotMet
+	case action.Condition != nil && !EvaluateConditionWithContext(action.Condition, torrent, evalCtx, 0):
+		return resolvedPath, moveConditionNotMet
+	case !pathcmp.IsAbsolute(resolvedPath):
+		return resolvedPath, moveRelativePath
+	case inSavePath(torrent, resolvedPath):
+		return resolvedPath, moveAtDestination
+	}
+	return resolvedPath, moveReady
+}
+
+func (ctx *EvalContext) checkedMove(rule *models.Automation, hash string) (checkedMove, bool) {
+	if ctx == nil {
+		return checkedMove{}, false
+	}
+	checked, ok := ctx.moveChecks[moveCheckKey{rule, hash}]
+	return checked, ok
+}
+
+func evaluateMoveAction(rule *models.Automation, action *models.MoveAction, torrent qbt.Torrent, evalCtx *EvalContext, crossSeeds *crossSeedGroups, stats *ruleRunStats, state *torrentDesiredState) {
+	checked, ok := evalCtx.checkedMove(rule, torrent.Hash)
+	if !ok {
+		checked.path, checked.check = checkMove(action, torrent, state, evalCtx)
+	}
+	resolvedPath, check := checked.path, checked.check
+	if check == moveRelativePath {
+		if stats == nil || !stats.movePathWarned {
+			ruleName := ""
+			if rule != nil {
+				ruleName = rule.Name
+			}
+			log.Warn().Str("rule", ruleName).Str("path", resolvedPath).
+				Msg("automations: skipping move, path is not absolute")
 		}
-		return
+		if stats != nil {
+			stats.movePathWarned = true
+		}
 	}
 
-	conditionMet := action.Condition == nil ||
-		EvaluateConditionWithContext(action.Condition, torrent, evalCtx, 0)
-	alreadyAtDest := inSavePath(torrent, resolvedPath)
-
-	// Only apply move if condition is met, not already in target path, and not blocked by cross-seed protection
-	blocked := conditionMet && !alreadyAtDest && shouldBlockMoveForCrossSeeds(torrent, action, crossSeeds, evalCtx)
-	if conditionMet && !alreadyAtDest && !blocked {
+	if check == moveReady && !shouldBlockMoveForCrossSeeds(torrent, action, crossSeeds, evalCtx) {
 		if stats != nil {
 			stats.MoveApplied++
 		}
@@ -625,21 +671,21 @@ func evaluateMoveAction(rule *models.Automation, action *models.MoveAction, torr
 		return
 	}
 
-	switch {
-	case !conditionMet:
+	switch check {
+	case moveConditionNotMet, moveRelativePath:
 		stats.MoveConditionNotMet++
-	case alreadyAtDest:
+	case moveAtDestination:
 		stats.MoveAlreadyAtDestination++
-	default:
+	case moveReady:
 		stats.MoveBlockedByCrossSeed++
 	}
 }
 
-func shouldBlockCategoryChangeForCrossSeeds(torrent qbt.Torrent, protectedCategories []string, crossSeeds crossSeedGroups) bool {
+func shouldBlockCategoryChangeForCrossSeeds(torrent qbt.Torrent, protectedCategories []string, crossSeeds *crossSeedGroups) bool {
 	if len(protectedCategories) == 0 {
 		return false
 	}
-	group := crossSeeds[torrent.Hash]
+	group := crossSeeds.members(torrent.Hash)
 	for _, other := range group {
 		if other.Hash == torrent.Hash {
 			continue
@@ -651,14 +697,15 @@ func shouldBlockCategoryChangeForCrossSeeds(torrent qbt.Torrent, protectedCatego
 	return false
 }
 
-func crossSeedGroupKnown(torrent qbt.Torrent, crossSeeds crossSeedGroups, evalCtx *EvalContext) bool {
+func crossSeedGroupKnown(torrent qbt.Torrent, crossSeeds *crossSeedGroups, evalCtx *EvalContext) bool {
 	if evalCtx == nil {
 		return true
 	}
+	members := crossSeeds.members(torrent.Hash)
 	if !sameInstanceCrossSeedKnown(evalCtx, torrent.Hash) {
 		return false
 	}
-	for _, member := range crossSeeds[torrent.Hash] {
+	for _, member := range members {
 		if !sameInstanceCrossSeedKnown(evalCtx, member.Hash) {
 			return false
 		}
@@ -666,14 +713,14 @@ func crossSeedGroupKnown(torrent qbt.Torrent, crossSeeds crossSeedGroups, evalCt
 	return true
 }
 
-func shouldBlockMoveForCrossSeeds(torrent qbt.Torrent, moveAction *models.MoveAction, crossSeeds crossSeedGroups, evalCtx *EvalContext) bool {
+func shouldBlockMoveForCrossSeeds(torrent qbt.Torrent, moveAction *models.MoveAction, crossSeeds *crossSeedGroups, evalCtx *EvalContext) bool {
 	if moveAction == nil {
 		return false
 	}
 	if !crossSeedGroupKnown(torrent, crossSeeds, evalCtx) {
 		return true
 	}
-	group := crossSeeds[torrent.Hash]
+	group := crossSeeds.members(torrent.Hash)
 	for _, other := range group {
 		if normalizePath(other.SavePath) != normalizePath(torrent.SavePath) {
 			return true
@@ -683,19 +730,15 @@ func shouldBlockMoveForCrossSeeds(torrent qbt.Torrent, moveAction *models.MoveAc
 		return false
 	}
 
-	// If condition is nil, it means "always apply" - all cross-seeds are considered matching,
-	// so don't block. This aligns with processRuleForTorrent where nil condition means unconditional apply.
 	if moveAction.Condition == nil {
 		return false
 	}
 
-	// If we have any other torrent in the same cross-seed group, evaluate the condition for each torrent.
-	// Block if any cross-seed does NOT match the condition.
 	for _, other := range group {
 		if other.Hash == torrent.Hash {
 			continue
 		}
-		if !EvaluateConditionWithContext(moveAction.Condition, other, evalCtx, 0) {
+		if !EvaluateConditionWithContext(moveAction.Condition, *other, evalCtx, 0) {
 			return true
 		}
 	}
@@ -707,23 +750,67 @@ func inSavePath(torrent qbt.Torrent, savePath string) bool {
 	return normalizePath(torrent.SavePath) == normalizePath(savePath)
 }
 
-// resolveMovePath returns the path to use for a move. The path is executed as a
-// Go template with data; paths with no template actions are unchanged. sanitize
-// is available in templates for safe path segments (e.g. {{ sanitize .Name }}).
-func resolveMovePath(path string, torrent qbt.Torrent, state *torrentDesiredState, evalCtx *EvalContext) (resolved string, ok bool) {
+func renderPathTemplate(path string, torrent qbt.Torrent, state *torrentDesiredState, evalCtx *EvalContext) (resolved string, ok bool) {
+	return renderPathTemplateData(path, torrent.Hash, torrentPathData(torrent, state, evalCtx))
+}
+
+func renderExportSavePath(path string, torrent qbt.Torrent, state *torrentDesiredState, evalCtx *EvalContext) (resolved string, ok bool) {
+	data := torrentPathData(torrent, state, evalCtx)
+	data["CurrentSavePath"] = torrent.SavePath
+	return renderPathTemplateData(path, torrent.Hash, data)
+}
+
+func torrentPathData(torrent qbt.Torrent, state *torrentDesiredState, evalCtx *EvalContext) map[string]any {
 	tracker := ""
 	if state != nil {
 		tracker = selectTrackerTag(state.trackerDomains, true, evalCtx)
 	}
+	return pathTemplateData(torrent, tracker, evalCtx)
+}
 
+func renderPathTemplateData(path, hash string, data map[string]any) (resolved string, ok bool) {
+	resolvedPath, err := executePathTemplate(path, data)
+	if err != nil {
+		if _, ok := errors.AsType[template.ExecError](err); ok {
+			log.Trace().Err(err).Str("path", path).Str("hash", hash).Msg("failed to render path template")
+		} else {
+			log.Error().Err(err).Str("path", path).Msg("failed to render path template")
+		}
+		return "", false
+	}
+	if resolvedPath == "" {
+		return "", false
+	}
+
+	return resolvedPath, true
+}
+
+func renderMovePathSample(path string) (string, error) {
+	sample := qbt.Torrent{Name: "sample", Hash: strings.Repeat("0", 40), Category: "sample"}
+	sampleCtx := &EvalContext{CategorySavePaths: map[string]string{"sample": "/data/sample", "": "/data"}}
+	return executePathTemplate(path, pathTemplateData(sample, "tracker", sampleCtx))
+}
+
+func pathTemplateData(torrent qbt.Torrent, tracker string, evalCtx *EvalContext) map[string]any {
 	data := map[string]any{
 		"Name":                torrent.Name,
 		"Hash":                torrent.Hash,
 		"Category":            torrent.Category,
-		"IsolationFolderName": pathutil.IsolationFolderName(torrent.Hash, torrent.Name),
+		"IsolationFolderName": pathutil.HashedIsolationFolder(torrent.Hash, torrent.Name),
 		"Tracker":             tracker,
 	}
+	if evalCtx != nil {
+		if categorySavePath, found := evalCtx.CategorySavePaths[torrent.Category]; found {
+			data[categorySavePathVariable] = categorySavePath
+		}
+		if defaultSavePath, found := evalCtx.CategorySavePaths[""]; found {
+			data[defaultSavePathVariable] = defaultSavePath
+		}
+	}
+	return data
+}
 
+func executePathTemplate(path string, data map[string]any) (string, error) {
 	tmpl, err := template.New("movePath").
 		Option("missingkey=error").
 		Funcs(template.FuncMap{
@@ -731,24 +818,13 @@ func resolveMovePath(path string, torrent qbt.Torrent, state *torrentDesiredStat
 		}).
 		Parse(path)
 	if err != nil {
-		// Log template parse error for debugging
-		log.Error().Err(err).Str("path", path).Msg("failed to parse move path template")
-		return "", false
+		return "", err
 	}
 	var buf bytes.Buffer
 	if err := tmpl.Execute(&buf, data); err != nil {
-		// Log template execution error for debugging
-		log.Error().Err(err).Str("path", path).Msg("failed to execute move path template")
-		return "", false
+		return "", err
 	}
-
-	resolvedPath := strings.TrimSpace(buf.String())
-
-	if resolvedPath == "" {
-		return "", false
-	}
-
-	return resolvedPath, true
+	return strings.TrimSpace(buf.String()), nil
 }
 
 func containsStringFold(list []string, candidate string) bool {
@@ -763,8 +839,15 @@ func containsStringFold(list []string, candidate string) bool {
 	return false
 }
 
-// processTagAction handles tag add/remove logic for a single tag action.
-func processTagAction(rule *models.Automation, tagAction *models.TagAction, torrent qbt.Torrent, state *torrentDesiredState, evalCtx *EvalContext) bool {
+func tagActionHasTags(tagAction *models.TagAction) bool {
+	return tagAction != nil && tagAction.Enabled && (len(tagAction.Tags) > 0 || tagAction.UseTrackerAsTag)
+}
+
+func tagActionMissesTrackerHealth(tagAction *models.TagAction, evalCtx *EvalContext) bool {
+	return ConditionUsesField(tagAction.Condition, FieldIsUnregistered) && (evalCtx == nil || !evalCtx.health.Known())
+}
+
+func processTagAction(rule *models.Automation, tagAction *models.TagAction, torrent qbt.Torrent, state *torrentDesiredState, evalCtx *EvalContext, crossSeeds *crossSeedGroups) bool {
 	tagMode := tagAction.Mode
 	if tagMode == "" {
 		tagMode = models.TagModeFull
@@ -773,14 +856,11 @@ func processTagAction(rule *models.Automation, tagAction *models.TagAction, torr
 		state.tagRuleByTag = make(map[string]ruleRef)
 	}
 
-	// Evaluate condition
 	matchesCondition := tagAction.Condition == nil ||
 		EvaluateConditionWithContext(tagAction.Condition, torrent, evalCtx, 0)
 
-	// Determine tags to manage - either from static list or derived from tracker
 	tagsToManage := tagAction.Tags
 	if tagAction.UseTrackerAsTag && len(state.trackerDomains) > 0 {
-		// Derive tag from tracker domain, preferring domains with customizations
 		if tag := selectTrackerTag(state.trackerDomains, tagAction.UseDisplayName, evalCtx); tag != "" {
 			tagsToManage = []string{tag}
 		} else {
@@ -788,57 +868,113 @@ func processTagAction(rule *models.Automation, tagAction *models.TagAction, torr
 		}
 	}
 	resetFromClient := shouldResetTagActionInClient(tagAction)
+	expandCrossSeeds := tagAction.IncludeCrossSeeds && !tagAction.UseTrackerAsTag
+	if expandCrossSeeds && !crossSeedGroupKnown(torrent, crossSeeds, evalCtx) {
+		if resetFromClient && rule != nil {
+			keepCurrentTags(rule, tagsToManage, state)
+		}
+		return false
+	}
 
 	for _, managedTag := range tagsToManage {
-		// Check current state AND pending changes from earlier rules
 		_, hasTag := state.currentTags[managedTag]
 		if resetFromClient {
-			// Managed reset mode starts from a clean slate: force re-add for current matches.
 			hasTag = false
 		}
-		// Apply pending action if exists
 		if pending, ok := state.tagActions[managedTag]; ok {
 			hasTag = (pending == "add")
 		}
 
-		// Tagging semantics:
-		// - FULL: add to matches, remove from non-matches
-		// - ADD: add to matches only
-		// - REMOVE: remove from matches only
+		action, assert := "", ""
 		switch tagMode {
 		case models.TagModeAdd:
-			if !hasTag && matchesCondition {
-				state.tagActions[managedTag] = "add"
-				if rule != nil {
-					state.tagRuleByTag[managedTag] = ruleRef{id: rule.ID, name: rule.Name}
-				}
+			switch {
+			case !hasTag && matchesCondition:
+				action = "add"
+			case hasTag && matchesCondition:
+				assert = "add"
 			}
 		case models.TagModeRemove:
-			if hasTag && matchesCondition {
-				state.tagActions[managedTag] = "remove"
-				if rule != nil {
-					state.tagRuleByTag[managedTag] = ruleRef{id: rule.ID, name: rule.Name}
-				}
+			switch {
+			case hasTag && matchesCondition:
+				action = "remove"
+			case !hasTag && matchesCondition:
+				assert = "remove"
 			}
-		default: // full (incl. unknown/empty)
-			if !hasTag && matchesCondition {
-				state.tagActions[managedTag] = "add"
-				if rule != nil {
-					state.tagRuleByTag[managedTag] = ruleRef{id: rule.ID, name: rule.Name}
-				}
-			} else if hasTag && !matchesCondition {
-				state.tagActions[managedTag] = "remove"
-				if rule != nil {
-					state.tagRuleByTag[managedTag] = ruleRef{id: rule.ID, name: rule.Name}
-				}
+		default:
+			switch {
+			case !hasTag && matchesCondition:
+				action = "add"
+			case hasTag && !matchesCondition:
+				action = "remove"
+			case hasTag && matchesCondition:
+				assert = "add"
 			}
+		}
+		if action != "" {
+			state.tagActions[managedTag] = action
+			if rule != nil {
+				state.tagRuleByTag[managedTag] = ruleRef{id: rule.ID, name: rule.Name}
+			}
+			markTagReset(state, managedTag, resetFromClient && action == "add")
+			if matchesCondition {
+				assert = action
+			}
+		} else if rule != nil && len(crossSeeds.tagOwnerMembers(torrent.Hash)) > 1 &&
+			(assert != "" || (tagMode != models.TagModeAdd && tagMode != models.TagModeRemove)) {
+			if _, decided := state.tagRuleByTag[managedTag]; !decided {
+				state.tagRuleByTag[managedTag] = ruleRef{id: rule.ID, name: rule.Name}
+			}
+		}
+		if assert == "" || !expandCrossSeeds || rule == nil {
+			if action != "" {
+				delete(state.tagExpandByTag, managedTag)
+			}
+			continue
+		}
+		if state.tagExpandByTag == nil {
+			state.tagExpandByTag = make(map[string]tagExpandIntent)
+		}
+		state.tagExpandByTag[managedTag] = tagExpandIntent{
+			rule:            ruleRef{id: rule.ID, name: rule.Name},
+			action:          assert,
+			resetFromClient: resetFromClient,
 		}
 	}
 
 	return matchesCondition
 }
 
-// hasActions returns true if the state has any actions to execute.
+func keepResetTagsOfRule(rule *models.Automation, state *torrentDesiredState) {
+	for _, action := range rule.Conditions.TagActions() {
+		if shouldResetTagActionInClient(action) {
+			keepCurrentTags(rule, action.Tags, state)
+		}
+	}
+}
+
+func keepCurrentTags(rule *models.Automation, tags []string, state *torrentDesiredState) {
+	for tag := range parseTorrentTags(strings.Join(tags, ",")) {
+		_, hasTag := state.currentTags[tag]
+		if _, pending := state.tagActions[tag]; hasTag && !pending {
+			state.tagActions[tag] = "add"
+			state.tagRuleByTag[tag] = ruleRef{id: rule.ID, name: rule.Name}
+			markTagReset(state, tag, true)
+		}
+	}
+}
+
+func markTagReset(state *torrentDesiredState, tag string, reset bool) {
+	if !reset {
+		delete(state.tagResetTags, tag)
+		return
+	}
+	if state.tagResetTags == nil {
+		state.tagResetTags = make(map[string]struct{})
+	}
+	state.tagResetTags[tag] = struct{}{}
+}
+
 func hasActions(state *torrentDesiredState) bool {
 	return state.uploadLimitKiB != nil ||
 		state.downloadLimitKiB != nil ||
@@ -850,33 +986,29 @@ func hasActions(state *torrentDesiredState) bool {
 		state.shouldReannounce ||
 		state.shouldAutoManage ||
 		len(state.tagActions) > 0 ||
+		len(state.tagExpandByTag) > 0 ||
+		len(state.tagRuleByTag) > 0 ||
 		state.category != nil ||
-		state.shouldDelete ||
 		state.shouldMove ||
 		state.externalProgramID != nil ||
-		state.exportToInstance != nil
+		state.exportToInstance != nil ||
+		state.transferToInstance != nil
 }
 
-// selectTrackerTag picks the best tracker domain to use as a tag.
-// If useDisplayName is true, it prefers domains that have a customization (display name).
-// Falls back to the first domain if no customizations match.
 func selectTrackerTag(domains []string, useDisplayName bool, evalCtx *EvalContext) string {
 	if len(domains) == 0 {
 		return ""
 	}
 
-	// If using display names, prefer domains that have a customization
 	if useDisplayName {
 		if displayName, ok := getTrackerDisplayName(domains, evalCtx); ok {
 			return displayName
 		}
 	}
 
-	// Fall back to the first domain
 	return domains[0]
 }
 
-// getTrackerDisplayName picks the best tracker display name available.
 func getTrackerDisplayName(domains []string, evalCtx *EvalContext) (displayName string, ok bool) {
 	if evalCtx == nil {
 		return "", false
@@ -891,7 +1023,6 @@ func getTrackerDisplayName(domains []string, evalCtx *EvalContext) (displayName 
 	return "", false
 }
 
-// parseTorrentTags parses the comma-separated tag string into a set.
 func parseTorrentTags(tags string) map[string]struct{} {
 	result := make(map[string]struct{})
 	for t := range strings.SplitSeq(tags, ",") {
@@ -902,91 +1033,12 @@ func parseTorrentTags(tags string) map[string]struct{} {
 	return result
 }
 
-// updateCumulativeFreeSpaceCleared updates the cumulative free space cleared for the "free space" condition.
-// Only increments SpaceToClear when deleteFreesSpace returns true for the given mode/torrent.
-// This ensures keep-files and preserve-cross-seeds modes don't over-project freed disk space.
-// A file shared inside a group, through a path or a hardlink, counts once.
-func updateCumulativeFreeSpaceCleared(torrent qbt.Torrent, evalCtx *EvalContext, deleteMode string, crossSeeds crossSeedGroups, includeHardlinks bool) bool {
-	if evalCtx == nil || evalCtx.FilesToClear == nil {
-		return true
-	}
-
-	// Only count toward free space if this delete will actually free disk bytes
-	if !deleteFreesSpace(deleteMode, torrent, crossSeeds, evalCtx.CrossSeedFilesByHash) {
-		return true
-	}
-
-	if deleteMode == DeleteModeWithFilesIncludeCrossSeeds && evalCtx.CrossSeedHashesToClear != nil {
-		return updateCrossSeedFreeSpaceCleared(torrent, evalCtx, crossSeeds, includeHardlinks)
-	}
-	if deleteMode == DeleteModeWithFiles && len(crossSeeds[torrent.Hash]) > 0 {
-		files := evalCtx.CrossSeedFilesByHash[torrent.Hash]
-		if len(files) == 0 {
-			return false
-		}
-		if evalCtx.FileBytesToClear == nil {
-			evalCtx.FileBytesToClear = make(map[string]int64)
-		}
-		for _, file := range files {
-			path := resolvedTorrentFilePath(torrent, file.Name)
-			if counted := evalCtx.FileBytesToClear[path]; file.Size > counted {
-				evalCtx.SpaceToClear += file.Size - counted
-				evalCtx.FileBytesToClear[path] = file.Size
-			}
-		}
-		return true
-	}
-
-	// The torrent shares no file: preserve mode verified that above, and a
-	// file delete outside a group has nothing to share.
-	evalCtx.SpaceToClear += torrent.Size
-	return true
-}
-
-func updateCrossSeedFreeSpaceCleared(torrent qbt.Torrent, evalCtx *EvalContext, crossSeeds crossSeedGroups, includeHardlinks bool) bool {
-	if _, counted := evalCtx.CrossSeedHashesToClear[torrent.Hash]; counted {
-		return true
-	}
-
-	torrents := evalCtx.torrentsByHash
-	if torrents == nil {
-		torrents = make(map[string]qbt.Torrent, len(crossSeeds[torrent.Hash])+1)
-		torrents[torrent.Hash] = torrent
-		for _, member := range crossSeeds[torrent.Hash] {
-			torrents[member.Hash] = member
-		}
-	}
-	var hardlinks *HardlinkIndex
-	if includeHardlinks {
-		hardlinks = evalCtx.hardlinkIndex
-	}
-	expanded, ok := deleteCrossSeedGroup(torrent, torrents, crossSeeds, hardlinks,
-		evalCtx.CrossSeedHashesToClear, cachedTorrentFilesFetcher(evalCtx.CrossSeedFilesByHash))
-	if !ok {
-		return false
-	}
-	return projectCrossSeedDeletionGroup(torrents, expanded.expandedSet, evalCtx, hardlinks)
-}
-
-func projectCrossSeedDeletionGroup(torrents map[string]qbt.Torrent, hashes map[string]struct{}, evalCtx *EvalContext, hardlinks *HardlinkIndex) bool {
-	bytes, ok := verifiedCrossSeedFileBytes(torrents, hashes, evalCtx.CrossSeedFilesByHash, hardlinks)
-	if !ok {
-		return false
-	}
-	for hash := range hashes {
-		evalCtx.CrossSeedHashesToClear[hash] = struct{}{}
-	}
-	evalCtx.SpaceToClear += bytes
-	return true
-}
-
 func verifiedCrossSeedFileBytes(
-	torrents map[string]qbt.Torrent,
+	torrents map[string]*qbt.Torrent,
 	hashes map[string]struct{},
 	filesByHash map[string]qbt.TorrentFiles,
 	hardlinks *HardlinkIndex,
 ) (int64, bool) {
-	// A singleton without a hardlink expansion needs no file list.
 	if len(hashes) == 1 {
 		for hash := range hashes {
 			if len(filesByHash[hash]) == 0 {
@@ -1020,8 +1072,9 @@ func verifiedCrossSeedFileBytes(
 		if len(filesByHash[hash]) == 0 {
 			return 0, false
 		}
+		torrent := *torrents[hash]
 		for _, file := range filesByHash[hash] {
-			resolvedPath := resolvedTorrentFilePath(torrents[hash], file.Name)
+			resolvedPath := resolvedTorrentFilePath(torrent, file.Name)
 			previousSize := maxSizeByPath[resolvedPath]
 			key, linked := idsByPath[resolvedPath]
 			if linked {
@@ -1041,7 +1094,21 @@ func verifiedCrossSeedFileBytes(
 	return totalBytes, true
 }
 
-// CalculateScore computes the weighted score for a torrent based on configuration.
+func sortFieldsError(config *models.SortingConfig, unknown string) error {
+	if config.Type == models.SortingTypeSimple && !ConditionFields[config.Field].Sortable() {
+		return fmt.Errorf("%s: %s", unknown, config.Field)
+	}
+	if config.Type != models.SortingTypeScore {
+		return nil
+	}
+	for _, r := range config.ScoreRules {
+		if r.Type == models.ScoreRuleTypeFieldMultiplier && r.FieldMultiplier != nil && !ConditionFields[r.FieldMultiplier.Field].Scorable() {
+			return fmt.Errorf("field multiplier requires numeric field, got: %s", r.FieldMultiplier.Field)
+		}
+	}
+	return nil
+}
+
 func CalculateScore(torrent qbt.Torrent, config *models.SortingConfig, evalCtx *EvalContext) float64 {
 	var totalScore float64
 
@@ -1053,9 +1120,9 @@ func CalculateScore(torrent qbt.Torrent, config *models.SortingConfig, evalCtx *
 		switch rule.Type {
 		case models.ScoreRuleTypeFieldMultiplier:
 			if rule.FieldMultiplier != nil && rule.FieldMultiplier.Field != "" {
-				val := getNumericFieldValue(torrent, rule.FieldMultiplier.Field, evalCtx)
-				points := val * rule.FieldMultiplier.Multiplier
-				totalScore += points
+				if read := ConditionFields[rule.FieldMultiplier.Field].Sort.Number; read != nil {
+					totalScore += read(torrent, evalCtx) * rule.FieldMultiplier.Multiplier
+				}
 			}
 
 		case models.ScoreRuleTypeConditional:
@@ -1070,10 +1137,7 @@ func CalculateScore(torrent qbt.Torrent, config *models.SortingConfig, evalCtx *
 	return totalScore
 }
 
-// SortTorrents sorts the slice in-place based on the configuration.
-// Always applies Hash (ASC) as a deterministic tiebreaker.
-// Returns an error if the sorting configuration is invalid (e.g. unsupported field).
-func SortTorrents(torrents []qbt.Torrent, config *models.SortingConfig, evalCtx *EvalContext) error {
+func SortTorrents(torrents []*qbt.Torrent, config *models.SortingConfig, evalCtx *EvalContext) error {
 	if config != nil {
 		if config.SchemaVersion != "1" {
 			return fmt.Errorf("invalid schema version: %s", config.SchemaVersion)
@@ -1084,11 +1148,6 @@ func SortTorrents(torrents []qbt.Torrent, config *models.SortingConfig, evalCtx 
 
 		switch config.Type {
 		case models.SortingTypeSimple:
-			if !config.Field.IsNumeric() {
-				if !config.Field.IsString() {
-					return fmt.Errorf("unsupported sort field: %s", config.Field)
-				}
-			}
 		case models.SortingTypeScore:
 			if len(config.ScoreRules) == 0 {
 				return errors.New("score sort requires at least one rule")
@@ -1098,9 +1157,6 @@ func SortTorrents(torrents []qbt.Torrent, config *models.SortingConfig, evalCtx 
 				case models.ScoreRuleTypeFieldMultiplier:
 					if r.FieldMultiplier == nil {
 						return fmt.Errorf("score rule %d: content missing for field multiplier", i)
-					}
-					if !r.FieldMultiplier.Field.IsNumeric() {
-						return fmt.Errorf("field multiplier requires numeric field, got: %s", r.FieldMultiplier.Field)
 					}
 				case models.ScoreRuleTypeConditional:
 					if r.Conditional == nil {
@@ -1116,42 +1172,47 @@ func SortTorrents(torrents []qbt.Torrent, config *models.SortingConfig, evalCtx 
 		default:
 			return fmt.Errorf("unsupported sorting type: %s", config.Type)
 		}
+		if err := sortFieldsError(config, "unsupported sort field"); err != nil {
+			return err
+		}
 	}
 
-	// Optimization: Pre-calculate scores if using score mode to avoid re-evaluating in sort loop
 	var scores map[string]float64
 	if config != nil && config.Type == models.SortingTypeScore {
 		scores = make(map[string]float64, len(torrents))
 		for _, t := range torrents {
-			scores[t.Hash] = CalculateScore(t, config, evalCtx)
+			scores[t.Hash] = CalculateScore(*t, config, evalCtx)
 		}
 	}
 
+	var sortValue SortValue
+	if config != nil && config.Type == models.SortingTypeSimple {
+		sortValue = ConditionFields[config.Field].Sort
+	}
+
 	sort.Slice(torrents, func(i, j int) bool {
-		return compareTorrents(torrents[i], torrents[j], config, scores, evalCtx)
+		return compareTorrents(*torrents[i], *torrents[j], config, sortValue, scores, evalCtx)
 	})
 
 	return nil
 }
 
-// compareTorrents is a helper function that returns true if t1 should sort before t2.
-func compareTorrents(t1, t2 qbt.Torrent, config *models.SortingConfig, scores map[string]float64, evalCtx *EvalContext) bool {
-	// 1. Primary Sort
+func compareTorrents(t1, t2 qbt.Torrent, config *models.SortingConfig, sortValue SortValue, scores map[string]float64, evalCtx *EvalContext) bool {
 	if config != nil {
 		switch config.Type {
 		case models.SortingTypeSimple:
-			if config.Field.IsNumeric() {
-				v1 := getNumericFieldValue(t1, config.Field, evalCtx)
-				v2 := getNumericFieldValue(t2, config.Field, evalCtx)
+			if sortValue.Number != nil {
+				v1 := sortValue.Number(t1, evalCtx)
+				v2 := sortValue.Number(t2, evalCtx)
 				if v1 != v2 {
 					if config.Direction == models.SortDirectionASC {
 						return v1 < v2
 					}
 					return v1 > v2
 				}
-			} else {
-				v1, _ := extractStringValue(t1, config.Field)
-				v2, _ := extractStringValue(t2, config.Field)
+			} else if sortValue.Text != nil {
+				v1 := sortValue.Text(t1)
+				v2 := sortValue.Text(t2)
 				if v1 != v2 {
 					if config.Direction == models.SortDirectionASC {
 						return v1 < v2
@@ -1169,149 +1230,20 @@ func compareTorrents(t1, t2 qbt.Torrent, config *models.SortingConfig, scores ma
 				return s1 > s2
 			}
 		default:
-			// Fallback for unknown config.Type. Should not happen.
 			if t1.AddedOn != t2.AddedOn {
 				return t1.AddedOn < t2.AddedOn
 			}
 		}
 	} else if t1.AddedOn != t2.AddedOn {
-		// Default sort: Oldest first (AddedOn ASC)
 		return t1.AddedOn < t2.AddedOn
 	}
 
-	// 2. Tiebreaker: Hash ASC
 	return t1.Hash < t2.Hash
 }
 
-// getNowUnix returns the current time from context or system time.
 func getNowUnix(evalCtx *EvalContext) int64 {
 	if evalCtx != nil && evalCtx.NowUnix != 0 {
 		return evalCtx.NowUnix
 	}
 	return time.Now().Unix()
-}
-
-// getNumericFieldValue returns the float64 representation of a field for scoring.
-// Returns 0 if field is not numeric or not found.
-//
-//nolint:exhaustive // Only numeric sort fields are supported.
-func getNumericFieldValue(t qbt.Torrent, field models.ConditionField, evalCtx *EvalContext) float64 {
-	switch field {
-	case models.FieldSize:
-		return float64(t.Size)
-	case models.FieldTotalSize:
-		return float64(t.TotalSize)
-	case models.FieldDownloaded:
-		return float64(t.Downloaded)
-	case models.FieldUploaded:
-		return float64(t.Uploaded)
-	case models.FieldAmountLeft:
-		return float64(t.AmountLeft)
-	case models.FieldFreeSpace:
-		if evalCtx != nil && evalCtx.FreeSpace > 0 {
-			return float64(evalCtx.FreeSpace)
-		}
-		return 0
-	case models.FieldAddedOn:
-		if t.AddedOn <= 0 {
-			return 0
-		}
-		return float64(t.AddedOn)
-	case models.FieldCompletionOn:
-		return float64(qbittorrent.NormalizeCompletionTimestamp(t.CompletionOn))
-	case models.FieldLastActivity:
-		if t.LastActivity <= 0 {
-			return 0
-		}
-		return float64(t.LastActivity)
-	case models.FieldSeedingTime:
-		if t.SeedingTime <= 0 {
-			return 0
-		}
-		return float64(t.SeedingTime)
-	case models.FieldTimeActive:
-		if t.TimeActive <= 0 {
-			return 0
-		}
-		return float64(t.TimeActive)
-	case models.FieldAddedOnAge, models.FieldCompletionOnAge, models.FieldLastActivityAge:
-		return getAgeFieldValue(evalCtx, field, t)
-	case models.FieldRatio:
-		return t.Ratio
-	case models.FieldProgress:
-		return t.Progress * 100
-	case models.FieldAvailability:
-		return t.Availability
-	case models.FieldDlSpeed:
-		return float64(t.DlSpeed)
-	case models.FieldUpSpeed:
-		return float64(t.UpSpeed)
-	case models.FieldNumSeeds:
-		return float64(t.NumSeeds)
-	case models.FieldNumLeechs:
-		return float64(t.NumLeechs)
-	case models.FieldNumComplete:
-		return float64(t.NumComplete)
-	case models.FieldNumIncomplete:
-		return float64(t.NumIncomplete)
-	case models.FieldTrackersCount:
-		return float64(t.TrackersCount)
-	case models.FieldSystemHour:
-		return float64(evaluateTime(evalCtx).Hour())
-	case models.FieldSystemMinute:
-		return float64(evaluateTime(evalCtx).Minute())
-	case models.FieldSystemDayOfWeek:
-		return float64(evaluateTime(evalCtx).Weekday())
-	case models.FieldSystemDay:
-		return float64(evaluateTime(evalCtx).Day())
-	case models.FieldSystemMonth:
-		return float64(evaluateTime(evalCtx).Month())
-	case models.FieldSystemYear:
-		return float64(evaluateTime(evalCtx).Year())
-	default:
-		return 0
-	}
-}
-
-//nolint:exhaustive // Only age-backed fields are supported.
-func getAgeFieldValue(evalCtx *EvalContext, field models.ConditionField, t qbt.Torrent) float64 {
-	var ts int64
-	switch field {
-	case models.FieldAddedOnAge:
-		ts = t.AddedOn
-	case models.FieldCompletionOnAge:
-		ts = qbittorrent.NormalizeCompletionTimestamp(t.CompletionOn)
-	case models.FieldLastActivityAge:
-		ts = t.LastActivity
-	default:
-		return 0
-	}
-	if ts <= 0 {
-		return 0
-	}
-	return float64(getNowUnix(evalCtx) - ts)
-}
-
-//nolint:exhaustive // Only string sort fields are supported.
-func extractStringValue(t qbt.Torrent, field models.ConditionField) (string, bool) {
-	switch field {
-	case models.FieldName:
-		return strings.ToLower(t.Name), true
-	case models.FieldCategory:
-		return strings.ToLower(t.Category), true
-	case models.FieldTags:
-		return strings.ToLower(t.Tags), true
-	case models.FieldTracker:
-		return strings.ToLower(t.Tracker), true
-	case models.FieldState:
-		return strings.ToLower(string(t.State)), true
-	case models.FieldSavePath:
-		return strings.ToLower(t.SavePath), true
-	case models.FieldContentPath:
-		return strings.ToLower(t.ContentPath), true
-	case models.FieldComment:
-		return strings.ToLower(t.Comment), true
-	default:
-		return "", false
-	}
 }

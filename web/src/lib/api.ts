@@ -4,14 +4,23 @@
  */
 
 import type {
+  ApiKey,
+  ApiKeyRequest,
   AddRSSFeedRequest,
   AddRSSFolderRequest,
   AddTorrentResponse,
   ApplicationInfo,
+  ProblemReportFacts,
+  ProblemReportPayload,
+  ProblemReportProvider,
+  ProblemReportSender,
+  ProblemReportSignInState,
+  ProblemReportSubject,
+  SentProblemReport,
+  SentProblemReportList,
   AppPreferences,
   PreferenceField,
   NetworkBindingInterface,
-  AsyncIndexerFilteringState,
   AuthResponse,
   Automation,
   AutomationActivity,
@@ -20,6 +29,7 @@ import type {
   AutomationInput,
   AutomationPreviewInput,
   AutomationPreviewResult,
+  PendingDeleteList,
   BackupManifest,
   BackupRun,
   BackupRunsResponse,
@@ -30,7 +40,12 @@ import type {
   CrossSeedAutomationSettingsPatch,
   CrossSeedAutomationStatus,
   CrossSeedBlocklistEntry,
+  CrossSeedRoute,
+  CrossSeedRouteRow,
+  CrossSeedRouteStatus,
+  CrossSeedRouteTestResult,
   CrossSeedInstanceResult,
+  CrossSeedResultClass,
   CrossSeedQueryDegradedReason,
   CrossSeedSearchDecisionTrace,
   CrossSeedRun,
@@ -45,11 +60,15 @@ import type {
   ManualCrossSeedProposal,
   ManualCrossSeedProposalsResponse,
   SeasonPackRun,
+  CrossSeedGazelleLookup,
+  CrossSeedGazelleSite,
   CrossSeedTorrentInfo,
   CrossSeedTorrentSearchResponse,
   CrossSeedTorrentSearchSelection,
   DashboardSettings,
   DashboardSettingsInput,
+  TransferHistorySettings,
+  TransferHistorySettingsStatus,
   DirScanDirectory,
   DirScanDirectoryCreate,
   DirScanTriggerResponse,
@@ -73,6 +92,7 @@ import type {
   IndexerResponse,
   InstanceCapabilities,
   InstanceCrossSeedCompletionSettings,
+  InstanceDisk,
   InstanceFormData,
   InstanceReannounceActivity,
   InstanceResponse,
@@ -105,6 +125,7 @@ import type {
   SearchHistoryResponse,
   SetRSSFeedURLRequest,
   SetRSSRuleRequest,
+  SitePick,
   SortedPeersResponse,
   TorrentCreationParams,
   TorrentCreationTask,
@@ -114,6 +135,7 @@ import type {
   TorrentFilters,
   TorrentProperties,
   TorrentResponse,
+  TorrentSelection,
   TorrentTracker,
   TorznabIndexer,
   TorznabIndexerFormData,
@@ -131,10 +153,28 @@ import type {
   ThemeSettings,
   ThemeSlot,
   ThemeSlots,
+  UncheckedInstance,
+  UnregisteredDeleteWarning,
   User,
   VersionInfo,
+  SystemNotice,
+  DatabaseShrinkStatus,
   WarningResponse,
-  WebSeed
+  WebSeed,
+  SSHCredentials,
+  SSHTestResponse,
+  LiveTrackerGroup,
+  TransferHistoryInstance,
+  LiveSamples,
+  TransferHistoryLibraryRow,
+  TransferHistoryQuery,
+  TransferHistoryRow,
+  TransferHistoryDeletesAnswer,
+  TransferHistoryDeletesQuery,
+  LatestRelease,
+  RunningRelease,
+  UpdateChannel,
+  UpdateChannelSettings
 } from "@/types"
 import type {
   ArrSeedConfigCreate,
@@ -154,16 +194,13 @@ import type {
   ArrTestResponse
 } from "@/types/arr"
 import { getApiBaseUrl, withBasePath } from "./base-url"
+import { recordFailedRequest } from "./failed-requests"
 import { normalizeCrossInstanceTorrents, type RawCrossInstanceTorrent } from "./cross-instance-torrents"
-// The instance "@/i18n" initializes. Importing "@/i18n" here instead splits the bundled
-// English namespaces out of the entry chunk into eight extra initial requests.
+import type { CustomThemeFile } from "./custom-themes"
 import i18n from "i18next"
 
 const API_BASE = getApiBaseUrl()
 
-// The backend FilterOptions has no expandedCategories field. The sidebar keeps
-// categories as the user's selection and expandedCategories as the subcategory
-// expansion, so the wire gets the expanded list under categories (ADR 0010).
 function serializeFilters(filters: TorrentFilters | null | undefined): TorrentFilters | undefined {
   if (!filters) {
     return undefined
@@ -198,14 +235,10 @@ const normalizeExcludedIndexerMap = (excluded?: Record<string, string>): Record<
   return Object.fromEntries(normalizedEntries) as Record<number, string>
 }
 
-// Session storage keys for SSO recovery loop prevention.
 const SSO_RECOVERY_GUARD_KEY = "qui_sso_recovery_attempted"
 const SSO_RECOVERY_TS_KEY = "qui_sso_recovery_ts"
-const SSO_RECOVERY_COOLDOWN_MS = 10_000 // 10 seconds between recovery attempts
+const SSO_RECOVERY_COOLDOWN_MS = 10_000
 
-// On module init, clear the guard if enough time has passed since the last
-// recovery attempt. This lets a fresh page load (after SSO re-authentication)
-// try recovery again, while preventing rapid navigation loops.
 if (typeof sessionStorage !== "undefined") {
   const lastAttempt = parseInt(sessionStorage.getItem(SSO_RECOVERY_TS_KEY) || "0", 10)
   if (Date.now() - lastAttempt > SSO_RECOVERY_COOLDOWN_MS) {
@@ -214,17 +247,6 @@ if (typeof sessionStorage !== "undefined") {
   }
 }
 
-/**
- * Detect network errors that indicate an SSO redirect was blocked by CORS.
- * When an upstream SSO proxy session expires, it often returns a cross-origin
- * redirect that fetch() cannot follow, resulting in a TypeError or DOMException.
- *
- * This check is intentionally broad because browsers hide redirect details for
- * security reasons - we can't distinguish "CORS-blocked SSO redirect" from other
- * network failures at this level. The sessionStorage recovery guard in
- * attemptSSORecoveryNavigation() prevents infinite loops if this misclassifies a
- * genuine network outage.
- */
 function isSSOBlockedNetworkError(error: unknown): boolean {
   if (typeof DOMException !== "undefined" && error instanceof DOMException) {
     if (error.name === "NetworkError") {
@@ -254,22 +276,11 @@ function isSSOBlockedNetworkError(error: unknown): boolean {
     normalized.includes("request failed")
 }
 
-/**
- * Check if a response appears to be an SSO login/error page rather than a JSON API response.
- * SSO proxies typically return HTML with these status codes:
- * - 200 OK with HTML login page (some Pangolin setups)
- * - 401/403 with HTML error page (Cloudflare Access)
- *
- * We explicitly exclude 5xx errors to avoid triggering reload on legitimate
- * reverse proxy error pages (e.g., nginx 502 Bad Gateway).
- */
 function isSSOHTMLResponse(response: Response): boolean {
   const contentType = response.headers.get("content-type") || ""
   if (!contentType.includes("text/html")) {
     return false
   }
-  // Only treat as SSO if it's a 2xx/4xx response with HTML.
-  // 5xx with HTML is likely a reverse proxy error page, not SSO.
   const status = response.status
   return status < 500
 }
@@ -324,11 +335,7 @@ async function isLikelySSOHTMLResponse(response: Response): Promise<boolean> {
         }
       }
     } finally {
-      try {
-        await reader.cancel()
-      } catch {
-        // ignore cancel errors
-      }
+      await reader.cancel().catch(() => undefined)
       reader.releaseLock()
     }
     snippet += decoder.decode()
@@ -344,54 +351,40 @@ async function isLikelySSOHTMLResponse(response: Response): Promise<boolean> {
 
 let ssoRecoveryPaused = false
 
-// While qui restarts, every request fails with "Failed to fetch", and the SSO
-// recovery would send the tab to "/", where the browser shows its own error page.
 export function setSSORecoveryPaused(paused: boolean): void {
   ssoRecoveryPaused = paused
 }
 
-/**
- * Unregister qui's service worker and delete qui's Cache Storage entries, so
- * the next navigation loads the frontend from the network. The SW re-registers
- * on the next page load via pwa.ts. localStorage stays: it holds the theme
- * that index.html paints before the app loads.
- */
 export async function clearQuiServiceWorker(): Promise<void> {
-  // Scope cleanup to qui's own service worker and caches to avoid disrupting
-  // other apps on a shared origin (e.g. https://host/qui alongside https://host/photos).
   const quiScope = new URL(withBasePath("/"), window.location.origin).href
+  await unregisterServiceWorkers(quiScope)
+  await deleteCaches(quiScope)
+}
 
-  if ("serviceWorker" in navigator) {
-    try {
-      const registrations = await navigator.serviceWorker.getRegistrations()
-      await Promise.all(
-        registrations.filter(r => r.scope === quiScope).map(r => r.unregister())
-      )
-    } catch {
-      // ignore unregister errors
-    }
-  }
-
-  // Workbox names its precache after the SW scope, so filtering by quiScope
-  // avoids touching other apps' caches.
-  if ("caches" in window) {
-    try {
-      const names = await caches.keys()
-      await Promise.all(
-        names.filter(name => name.endsWith(quiScope)).map(name => caches.delete(name))
-      )
-    } catch {
-      // ignore cache clear errors
-    }
+async function unregisterServiceWorkers(quiScope: string): Promise<void> {
+  if (!("serviceWorker" in navigator)) return
+  try {
+    const registrations = await navigator.serviceWorker.getRegistrations()
+    await Promise.all(
+      registrations.filter(r => r.scope === quiScope).map(r => r.unregister())
+    )
+  } catch {
+    return
   }
 }
 
-/**
- * Attempt a single hard navigation to let the browser follow the SSO redirect
- * at the top level. Uses sessionStorage to prevent infinite navigation loops.
- * Skips navigation when offline or in background tabs to avoid pointless refreshes.
- * Returns true if navigation was triggered, false if blocked.
- */
+async function deleteCaches(quiScope: string): Promise<void> {
+  if (!("caches" in window)) return
+  try {
+    const names = await caches.keys()
+    await Promise.all(
+      names.filter(name => name.endsWith(quiScope)).map(name => caches.delete(name))
+    )
+  } catch {
+    return
+  }
+}
+
 async function attemptSSORecoveryNavigation(options?: { bypassGuard?: boolean; target?: string }): Promise<boolean> {
   if (ssoRecoveryPaused || typeof window === "undefined" || typeof sessionStorage === "undefined") {
     return false
@@ -408,12 +401,6 @@ async function attemptSSORecoveryNavigation(options?: { bypassGuard?: boolean; t
   sessionStorage.setItem(SSO_RECOVERY_GUARD_KEY, "1")
   sessionStorage.setItem(SSO_RECOVERY_TS_KEY, Date.now().toString())
 
-  // Unregister qui's service worker so its NavigationRoute cannot intercept the
-  // recovery navigation. Without this, Workbox's createHandlerBoundToURL tries
-  // to fetch index.html from the network on cache miss, which Badger/Pangolin
-  // redirect cross-origin — the SW can't handle that response for a navigation
-  // request, and some mobile browsers don't fall back to the network properly.
-  // The caches go too, so the navigation reaches the network and the SSO proxy.
   await clearQuiServiceWorker()
 
   sessionStorage.setItem("qui_sso_recovered", "1")
@@ -423,7 +410,6 @@ async function attemptSSORecoveryNavigation(options?: { bypassGuard?: boolean; t
   return true
 }
 
-/** Clear the SSO recovery guard after a successful request. */
 function clearSSORecoveryGuard(): void {
   if (typeof sessionStorage !== "undefined") {
     sessionStorage.removeItem(SSO_RECOVERY_GUARD_KEY)
@@ -431,12 +417,60 @@ function clearSSORecoveryGuard(): void {
   }
 }
 
-/**
- * SSO-safe fetch wrapper. Handles network errors and HTML responses that indicate
- * an expired SSO session by triggering a top-level navigation.
- */
+async function extractErrorData(response: Response): Promise<{ message: string; data?: unknown }> {
+  const fallbackMessage = i18n.t("errors.httpStatus", { ns: "common", status: response.status })
+
+  try {
+    const contentType = response.headers.get("content-type") || ""
+    const rawBody = await response.text()
+
+    if (!rawBody) {
+      return { message: fallbackMessage }
+    }
+
+    try {
+      const errorData = JSON.parse(rawBody) as { error?: string; message?: string; [key: string]: unknown }
+      const parsedMessage = errorData?.error ?? errorData?.message
+      if (typeof parsedMessage === "string" && parsedMessage.trim().length > 0) {
+        return { message: parsedMessage, data: errorData }
+      }
+      return { message: fallbackMessage, data: errorData }
+    } catch {
+      if (contentType.includes("text/html") || rawBody.trimStart().startsWith("<")) {
+        return { message: i18n.t("errors.httpStatusHtml", { ns: "common", status: response.status }) }
+      }
+
+      const trimmed = rawBody.trim()
+      if (trimmed.length > 0 && trimmed.length < 500) {
+        return { message: trimmed }
+      }
+    }
+
+    return { message: fallbackMessage }
+  } catch {
+    return { message: fallbackMessage }
+  }
+}
+
+let writesInFlight = 0
+
+export function writeInFlight(): boolean {
+  return writesInFlight > 0
+}
+
 async function ssoSafeFetch(url: string, options: RequestInit): Promise<Response> {
+  if (options.method === undefined || options.method === "GET") return fetchPastSSO(url, options)
+  writesInFlight++
+  try {
+    return await fetchPastSSO(url, options)
+  } finally {
+    writesInFlight--
+  }
+}
+
+async function fetchPastSSO(url: string, options: RequestInit): Promise<Response> {
   const isLoginRequest = url.includes("/api/auth/login")
+  const isSetupCheck = url.includes("/api/auth/check-setup")
 
   let response: Response
   try {
@@ -449,38 +483,51 @@ async function ssoSafeFetch(url: string, options: RequestInit): Promise<Response
       credentials: "include",
     })
   } catch (error) {
-    // Only attempt SSO recovery for API endpoints (not other fetches)
-    if (isSSOBlockedNetworkError(error) && url.includes("/api/")) {
+    if (!isSetupCheck && isSSOBlockedNetworkError(error) && url.includes("/api/")) {
       if (await attemptSSORecoveryNavigation({ bypassGuard: isLoginRequest })) {
         return new Promise<Response>(() => {})
       }
     }
+    if (!cancelledByCaller(options.signal)) {
+      recordFailedRequest(url, options.method, undefined, error instanceof Error ? error.message : String(error))
+    }
     throw error
   }
 
-  // If we got an HTML response on an API endpoint, it's likely an SSO login page.
-  // Only trigger for 2xx/4xx - 5xx HTML is likely a reverse proxy error, not SSO.
   if (await isLikelySSOHTMLResponse(response)) {
     if (await attemptSSORecoveryNavigation({ bypassGuard: isLoginRequest })) {
       return new Promise<Response>(() => {})
     }
-    throw new Error(i18n.t("errors.ssoHtmlResponse", { ns: "common" }))
+    const message = i18n.t("errors.ssoHtmlResponse", { ns: "common" })
+    recordFailedRequest(url, options.method, response.status, message)
+    throw new Error(message)
   }
 
   clearSSORecoveryGuard()
+  if (!response.ok) {
+    const time = new Date().toISOString()
+    void extractErrorData(response.clone()).then(({ message }) => recordFailedRequest(url, options.method, response.status, message, time))
+  }
   return response
 }
 
-// Custom error class for API errors with status and additional data
+function cancelledByCaller(signal: AbortSignal | null | undefined): boolean {
+  return signal?.aborted === true && (signal.reason as Error | undefined)?.name !== "TimeoutError"
+}
+
 export class APIError extends Error {
   status: number
   data?: unknown
+  code?: string
 
   constructor(message: string, status: number, data?: unknown) {
     super(message)
     this.name = "APIError"
     this.status = status
     this.data = data
+    if (typeof data === "object" && data !== null && "code" in data && typeof data.code === "string") {
+      this.code = data.code
+    }
   }
 }
 
@@ -496,8 +543,11 @@ type RawCrossSeedInstanceResult = {
   instance_name: string
   success: boolean
   status: string
+  class: CrossSeedResultClass
   message?: string
   matched_torrent?: RawCrossSeedMatchedTorrent
+  cross_seed_instance_id?: number
+  cross_seed_instance_name?: string
 }
 
 function mapRawCrossSeedInstanceResult(instance: RawCrossSeedInstanceResult): CrossSeedInstanceResult {
@@ -506,7 +556,10 @@ function mapRawCrossSeedInstanceResult(instance: RawCrossSeedInstanceResult): Cr
     instanceName: instance.instance_name,
     success: instance.success,
     status: instance.status,
+    class: instance.class,
     message: instance.message,
+    crossSeedInstanceId: instance.cross_seed_instance_id,
+    crossSeedInstanceName: instance.cross_seed_instance_name,
     matchedTorrent: instance.matched_torrent? {
       hash: instance.matched_torrent.hash ?? "",
       name: instance.matched_torrent.name ?? "",
@@ -516,8 +569,78 @@ function mapRawCrossSeedInstanceResult(instance: RawCrossSeedInstanceResult): Cr
   }
 }
 
+type RawLocalMatchesResponse = {
+  matches: Array<{
+    instance_id: number
+    instance_name: string
+    hash: string
+    name: string
+    size: number
+    progress: number
+    save_path: string
+    content_path: string
+    category: string
+    tags: string
+    state: string
+    tracker: string
+    tracker_health?: string
+    match_type: string
+  }>
+}
+
+function toLocalCrossSeedMatches(raw: RawLocalMatchesResponse): LocalCrossSeedMatch[] {
+  return (raw.matches || []).map((m) => ({
+    instanceId: m.instance_id,
+    instanceName: m.instance_name,
+    hash: m.hash,
+    name: m.name,
+    size: m.size,
+    progress: m.progress,
+    savePath: m.save_path,
+    contentPath: m.content_path,
+    category: m.category,
+    tags: m.tags,
+    state: m.state,
+    tracker: m.tracker,
+    trackerHealth: m.tracker_health,
+    matchType: m.match_type as LocalCrossSeedMatch["matchType"],
+  }))
+}
+
+export interface StreamSubscription {
+  key: string
+  instanceId: number
+  instanceIds?: number[] | null
+  page: number
+  limit: number
+  sort: string
+  order: "asc" | "desc"
+  search?: string
+  filters?: TorrentFilters | null
+  summary?: boolean
+  groupCopies?: boolean
+  uniqueSize?: boolean
+}
+
+function normalizeStreamSubscription(stream: StreamSubscription) {
+  return {
+    key: stream.key,
+    instanceId: stream.instanceId,
+    instanceIds: stream.instanceIds ?? null,
+    page: stream.page,
+    limit: stream.limit,
+    sort: stream.sort,
+    order: stream.order,
+    search: stream.search ?? "",
+    filters: serializeFilters(stream.filters) ?? null,
+    summary: stream.summary ?? false,
+    ...(stream.groupCopies ? { groupCopies: true } : {}),
+    ...(stream.uniqueSize ? { uniqueSize: true } : {}),
+  }
+}
+
 class ApiClient {
-  private async request<T>(
+  async request<T>(
     endpoint: string,
     options?: RequestInit
   ): Promise<T> {
@@ -530,58 +653,16 @@ class ApiClient {
     })
 
     if (!response.ok) {
-      const { message, data } = await this.extractErrorData(response)
+      const { message, data } = await extractErrorData(response)
       this.handleAuthError(response.status, endpoint, message)
       throw new APIError(message, response.status, data)
     }
 
-    // Handle empty responses (like 204 No Content)
     if (response.status === 204 || response.headers.get("content-length") === "0") {
       return undefined as T
     }
 
     return response.json()
-  }
-
-  private async extractErrorData(response: Response): Promise<{ message: string; data?: unknown }> {
-    const fallbackMessage = i18n.t("errors.httpStatus", { ns: "common", status: response.status })
-
-    try {
-      const contentType = response.headers.get("content-type") || ""
-      const rawBody = await response.text()
-
-      if (!rawBody) {
-        return { message: fallbackMessage }
-      }
-
-      // Try to parse as JSON first
-      try {
-        const errorData = JSON.parse(rawBody) as { error?: string; message?: string; [key: string]: unknown }
-        const parsedMessage = errorData?.error ?? errorData?.message
-        if (typeof parsedMessage === "string" && parsedMessage.trim().length > 0) {
-          // Return both the message and the full data (for 409 conflicts with automations, etc.)
-          return { message: parsedMessage, data: errorData }
-        }
-        // Even if no message, return the data for potential use
-        return { message: fallbackMessage, data: errorData }
-      } catch {
-        // JSON parse failed - check if it's HTML (e.g., reverse proxy error page)
-        if (contentType.includes("text/html") || rawBody.trimStart().startsWith("<")) {
-          // Don't show raw HTML to user, provide a readable message
-          return { message: i18n.t("errors.httpStatusHtml", { ns: "common", status: response.status }) }
-        }
-
-        // Plain text error
-        const trimmed = rawBody.trim()
-        if (trimmed.length > 0 && trimmed.length < 500) {
-          return { message: trimmed }
-        }
-      }
-
-      return { message: fallbackMessage }
-    } catch {
-      return { message: fallbackMessage }
-    }
   }
 
   private handleAuthError(status: number, endpoint: string, errorMessage: string): void {
@@ -623,22 +704,13 @@ class ApiClient {
     return endpoint === "/auth/me" || endpoint === "/auth/validate"
   }
 
-  // Auth endpoints
   async checkAuth(): Promise<User> {
     return this.request<User>("/auth/me")
   }
 
   async checkSetupRequired(): Promise<boolean> {
-    try {
-      const response = await ssoSafeFetch(`${API_BASE}/auth/check-setup`, {
-        method: "GET",
-      })
-      const data = await response.json()
-      return data.setupRequired || false
-    } catch {
-      // ssoSafeFetch handles SSO recovery internally
-      return false
-    }
+    const { setupRequired } = await this.request<{ setupRequired: boolean }>("/auth/check-setup")
+    return setupRequired
   }
 
   async setup(username: string, password: string): Promise<AuthResponse> {
@@ -672,21 +744,40 @@ class ApiClient {
     authorizationUrl: string
     disableBuiltInLogin: boolean
     issuerUrl: string
+    providerUnavailable: boolean
   }> {
     try {
-      return await this.request("/auth/oidc/config")
-    } catch {
-      // Return default config if OIDC is not configured
-      return {
-        enabled: false,
-        authorizationUrl: "",
-        disableBuiltInLogin: false,
-        issuerUrl: "",
+      const config = await this.request<{
+        enabled: boolean
+        authorizationUrl: string
+        disableBuiltInLogin: boolean
+        issuerUrl: string
+      }>("/auth/oidc/config")
+      return { ...config, providerUnavailable: false }
+    } catch (error) {
+      if (error instanceof APIError && error.status === 503) {
+        const data = error.data as { disableBuiltInLogin?: boolean } | undefined
+        return {
+          enabled: true,
+          authorizationUrl: "",
+          disableBuiltInLogin: data?.disableBuiltInLogin === true,
+          issuerUrl: "",
+          providerUnavailable: true,
+        }
       }
+      if (error instanceof APIError && (error.status === 404 || error.status === 428)) {
+        return {
+          enabled: false,
+          authorizationUrl: "",
+          disableBuiltInLogin: false,
+          issuerUrl: "",
+          providerUnavailable: false,
+        }
+      }
+      throw error
     }
   }
 
-  // Instance endpoints
   async getInstances(): Promise<InstanceResponse[]> {
     return this.request<InstanceResponse[]>("/instances")
   }
@@ -726,12 +817,97 @@ class ApiClient {
     return this.request(`/instances/${id}/test`, { method: "POST" })
   }
 
+  async setSSHCredentials(id: number, data: SSHCredentials): Promise<void> {
+    return this.request(`/instances/${id}/ssh-credentials`, { method: "PUT", body: JSON.stringify(data) })
+  }
+
+  async clearSSHCredentials(id: number): Promise<void> {
+    return this.request(`/instances/${id}/ssh-credentials`, { method: "DELETE" })
+  }
+
+  async testSSH(id: number): Promise<SSHTestResponse> {
+    return this.request<SSHTestResponse>(`/instances/${id}/ssh-test`, { method: "POST" })
+  }
+
+  async confirmSSHHostKey(id: number, hostKey: string): Promise<void> {
+    return this.request(`/instances/${id}/ssh-host-key`, { method: "POST", body: JSON.stringify({ hostKey }) })
+  }
+
+  async replaceSSHHostKey(id: number, hostKey: string): Promise<void> {
+    return this.request(`/instances/${id}/ssh-host-key/replace`, { method: "POST", body: JSON.stringify({ hostKey }) })
+  }
+
   async getInstanceCapabilities(id: number): Promise<InstanceCapabilities> {
     return this.request<InstanceCapabilities>(`/instances/${id}/capabilities`)
   }
 
   async getTransferInfo(id: number): Promise<TransferInfo> {
     return this.request<TransferInfo>(`/instances/${id}/transfer-info`)
+  }
+
+  async getInstanceDisk(id: number): Promise<InstanceDisk> {
+    return this.request<InstanceDisk>(`/instances/${id}/disk`)
+  }
+
+  async getFreeSpaceAtPath(id: number, path: string): Promise<{ path: string; bytes: number | null }> {
+    return this.request<{ path: string; bytes: number | null }>(
+      `/instances/${id}/free-space?path=${encodeURIComponent(path)}`
+    )
+  }
+
+  async getTransferHistory(instanceId: number, query: TransferHistoryQuery): Promise<TransferHistoryRow[]> {
+    const params = new URLSearchParams({ to: query.to.toISOString(), bucket: query.bucket, groupBy: query.groupBy })
+    if (query.from) {
+      params.set("from", query.from.toISOString())
+    }
+    if (query.group !== undefined) {
+      params.set("group", query.group)
+    }
+    if (query.groupOf) {
+      params.set("groupOf", query.groupOf)
+    }
+    if (query.limit) {
+      params.set("limit", String(query.limit))
+    }
+    if (query.timeZone) {
+      params.set("timeZone", query.timeZone)
+    }
+    const response = await this.request<{ rows: TransferHistoryRow[] }>(`/instances/${instanceId}/transfer-history?${params}`)
+    return response.rows
+  }
+
+  async getTransferHistoryLibrary(instanceId: number, query: { from?: Date; to: Date }): Promise<TransferHistoryLibraryRow[]> {
+    const params = new URLSearchParams({ to: query.to.toISOString() })
+    if (query.from) {
+      params.set("from", query.from.toISOString())
+    }
+    const response = await this.request<{ rows: TransferHistoryLibraryRow[] }>(`/instances/${instanceId}/transfer-history/library?${params}`)
+    return response.rows
+  }
+
+  async getTrackerGroups(instanceId: number): Promise<LiveTrackerGroup[]> {
+    const response = await this.request<{ groups: LiveTrackerGroup[] }>(`/instances/${instanceId}/tracker-groups`)
+    return response.groups
+  }
+
+  async getTransferHistoryDeletes(instanceId: number, query: TransferHistoryDeletesQuery): Promise<TransferHistoryDeletesAnswer> {
+    const params = new URLSearchParams({ to: query.to.toISOString(), limit: String(query.limit), offset: String(query.offset) })
+    if (query.from) {
+      params.set("from", query.from.toISOString())
+    }
+    if (query.cause) {
+      params.set("cause", query.cause)
+    }
+    return this.request<TransferHistoryDeletesAnswer>(`/instances/${instanceId}/transfer-history/deletes?${params}`)
+  }
+
+  async getTransferHistoryStatus(): Promise<TransferHistoryInstance[]> {
+    const response = await this.request<{ instances: TransferHistoryInstance[] }>("/transfer-history/status")
+    return response.instances
+  }
+
+  async getLiveSamples(): Promise<LiveSamples> {
+    return this.request<LiveSamples>("/live-samples")
   }
 
   async getInstanceReannounceActivity(
@@ -816,7 +992,7 @@ class ApiClient {
     })
 
     if (!response.ok) {
-      const { message } = await this.extractErrorData(response)
+      const { message } = await extractErrorData(response)
       this.handleAuthError(response.status, `/instances/${instanceId}/backups/import`, message)
       throw new Error(message)
     }
@@ -885,7 +1061,6 @@ class ApiClient {
     )
   }
 
-  // Disc scan (BDInfo) endpoints
   async listDiscScans(instanceId: number, hash: string): Promise<DiscScanRun[]> {
     return this.request<DiscScanRun[]>(`/instances/${instanceId}/torrents/${encodeURIComponent(hash)}/disc-scans`)
   }
@@ -905,7 +1080,6 @@ class ApiClient {
     return this.request<DiscScanRun>(`/instances/${instanceId}/disc-scans/${runId}/cancel`, { method: "POST" })
   }
 
-  // Torrent endpoints
   async getTorrents(
     instanceId: number,
     params: {
@@ -916,6 +1090,8 @@ class ApiClient {
       search?: string
       filters?: TorrentFilters
       preferCached?: boolean
+      groupCopies?: boolean
+      uniqueSize?: boolean
     },
     signal?: AbortSignal
   ): Promise<TorrentResponse> {
@@ -927,6 +1103,8 @@ class ApiClient {
     if (params.search) searchParams.set("search", params.search)
     if (params.filters) searchParams.set("filters", JSON.stringify(serializeFilters(params.filters)))
     if (params.preferCached) searchParams.set("prefer", "stale")
+    if (params.groupCopies) searchParams.set("groupCopies", "true")
+    if (params.uniqueSize) searchParams.set("uniqueSize", "true")
 
     return this.request<TorrentResponse>(
       `/instances/${instanceId}/torrents?${searchParams}`,
@@ -935,44 +1113,28 @@ class ApiClient {
   }
 
   getTorrentsStreamBatchUrl(
-    streams: Array<{
-      key: string
-      instanceId: number
-      instanceIds?: number[] | null
-      page: number
-      limit: number
-      sort: string
-      order: "asc" | "desc"
-      search?: string
-      filters?: TorrentFilters | null
-    }>,
+    streams: StreamSubscription[],
     options: { activity?: boolean } = {}
   ): string {
     const params = new URLSearchParams()
 
     if (streams.length > 0) {
-      const normalized = streams.map(stream => ({
-        key: stream.key,
-        instanceId: stream.instanceId,
-        instanceIds: stream.instanceIds ?? null,
-        page: stream.page,
-        limit: stream.limit,
-        sort: stream.sort,
-        order: stream.order,
-        search: stream.search ?? "",
-        filters: serializeFilters(stream.filters) ?? null,
-      }))
-      params.set("streams", JSON.stringify(normalized))
+      params.set("streams", JSON.stringify(streams.map(normalizeStreamSubscription)))
     }
 
-    // Activity events (qui-owned server signals) ride the same multiplexed
-    // EventSource; the flag lets a connection with no torrent streams stay open
-    // purely to receive them.
     if (options.activity) {
       params.set("activity", "1")
     }
 
     return withBasePath(`/api/stream?${params.toString()}`)
+  }
+
+  async changeStreamSubscriptions(connectionId: string, add: StreamSubscription[], remove: string[], signal?: AbortSignal): Promise<void> {
+    return this.request("/stream/subscriptions", {
+      method: "POST",
+      body: JSON.stringify({ connectionId, add: add.map(normalizeStreamSubscription), remove }),
+      signal,
+    })
   }
 
   async getTorrentField(
@@ -1021,6 +1183,7 @@ class ApiClient {
       search?: string
       filters?: TorrentFilters
       instanceIds?: number[]
+      groupCopies?: boolean
     },
     signal?: AbortSignal
   ): Promise<TorrentResponse> {
@@ -1034,6 +1197,7 @@ class ApiClient {
     if (params.instanceIds && params.instanceIds.length > 0) {
       searchParams.set("instanceIds", params.instanceIds.join(","))
     }
+    if (params.groupCopies) searchParams.set("groupCopies", "true")
 
     const response = await this.request<TorrentResponse>(
       `/torrents/cross-instance?${searchParams}`,
@@ -1077,7 +1241,6 @@ class ApiClient {
     }
   ): Promise<AddTorrentResponse> {
     const formData = new FormData()
-    // Append each file with the same field name "torrent"
     if (data.torrentFiles) {
       data.torrentFiles.forEach(file => formData.append("torrent", file))
     }
@@ -1095,7 +1258,6 @@ class ApiClient {
     if (data.limitSeedTime !== undefined && data.limitSeedTime > 0) formData.append("seedingTimeLimit", data.limitSeedTime.toString())
     if (data.contentLayout) formData.append("contentLayout", data.contentLayout)
     if (data.rename) formData.append("rename", data.rename)
-    // Only send savePath if autoTMM is false or undefined
     if (data.savePath && !data.autoTMM) formData.append("savepath", data.savePath)
     if (data.useDownloadPath !== undefined) formData.append("useDownloadPath", data.useDownloadPath.toString())
     if (data.downloadPath) formData.append("downloadPath", data.downloadPath)
@@ -1107,19 +1269,13 @@ class ApiClient {
     })
 
     if (!response.ok) {
-      // Stays English: AddTorrentDialog.tsx:550 prefix-matches this text to tell
-      // "the server sent no message" from a real one, and shows its own hint instead.
       let errorMessage = `HTTP error! status: ${response.status}`
       try {
         const errorData = await response.json()
         errorMessage = errorData.error || errorData.message || errorMessage
       } catch {
-        try {
-          const errorText = await response.text()
-          errorMessage = errorText || errorMessage
-        } catch {
-          // nothing to see here
-        }
+        const errorText = await response.text().catch(() => "")
+        errorMessage = errorText || errorMessage
       }
       throw new Error(errorMessage)
     }
@@ -1143,26 +1299,26 @@ class ApiClient {
       action: "pause" | "resume" | "delete" | "recheck" | "reannounce" | "increasePriority" | "decreasePriority" | "topPriority" | "bottomPriority" | "setCategory" | "addTags" | "removeTags" | "setTags" | "setComment" | "toggleAutoTMM" | "forceStart" | "setShareLimit" | "setUploadLimit" | "setDownloadLimit" | "setLocation" | "editTrackers" | "addTrackers" | "removeTrackers" | "toggleSequentialDownload"
       deleteFiles?: boolean
       category?: string
-      tags?: string  // Comma-separated tags string
-      comment?: string  // For setComment action
-      enable?: boolean  // For toggleAutoTMM
-      selectAll?: boolean  // When true, apply to all torrents matching filters
+      tags?: string
+      comment?: string
+      enable?: boolean
+      selectAll?: boolean
       filters?: TorrentFilters
-      search?: string  // Search query when selectAll is true
-      excludeHashes?: string[]  // Hashes to exclude when selectAll is true
+      search?: string
+      excludeHashes?: string[]
       excludeTargets?: Array<{ instanceId: number; hash: string }>
       instanceIds?: number[]
-      ratioLimit?: number  // For setShareLimit action
-      seedingTimeLimit?: number  // For setShareLimit action (minutes)
-      inactiveSeedingTimeLimit?: number  // For setShareLimit action (minutes)
-      shareLimitAction?: string  // setShareLimit: Qt enum Stop, Remove, etc.; omit for default
-      shareLimitsMode?: string  // setShareLimit: Qt enum MatchAny, MatchAll; omit for default
-      uploadLimit?: number  // For setUploadLimit action (KB/s)
-      downloadLimit?: number  // For setDownloadLimit action (KB/s)
-      location?: string  // For setLocation action
-      trackerOldURL?: string  // For editTrackers action
-      trackerNewURL?: string  // For editTrackers action
-      trackerURLs?: string  // For addTrackers/removeTrackers actions (newline-separated)
+      ratioLimit?: number
+      seedingTimeLimit?: number
+      inactiveSeedingTimeLimit?: number
+      shareLimitAction?: string
+      shareLimitsMode?: string
+      uploadLimit?: number
+      downloadLimit?: number
+      location?: string
+      trackerOldURL?: string
+      trackerNewURL?: string
+      trackerURLs?: string
     }
   ): Promise<void> {
     return this.request(`/instances/${instanceId}/torrents/bulk-action`, {
@@ -1196,7 +1352,7 @@ class ApiClient {
       filtered_indexers?: number[]
       excluded_indexers?: Record<string, string>
       content_matches?: string[]
-      content_filtering_completed?: boolean
+      gazellePlan?: CrossSeedGazelleLookup[]
     }
 
     const raw = await this.request<RawTorrentInfo>(
@@ -1225,92 +1381,43 @@ class ApiClient {
       filteredIndexers: raw.filtered_indexers,
       excludedIndexers: normalizeExcludedIndexerMap(raw.excluded_indexers),
       contentMatches: raw.content_matches,
-      contentFilteringCompleted: raw.content_filtering_completed,
+      gazellePlan: raw.gazellePlan,
     }
   }
 
-  async getAsyncFilteringStatus(
-    instanceId: number,
-    hash: string
-  ): Promise<AsyncIndexerFilteringState> {
-    type RawAsyncFilteringState = {
-      capabilities_completed: boolean
-      content_completed: boolean
-      capability_indexers: number[]
-      filtered_indexers: number[]
-      excluded_indexers: Record<string, string>
-      content_matches: string[]
-    }
-
-    const raw = await this.request<RawAsyncFilteringState>(
-      `/cross-seed/torrents/${instanceId}/${hash}/async-status`,
-      { method: "GET" }
-    )
-
-    return {
-      capabilitiesCompleted: raw.capabilities_completed,
-      contentCompleted: raw.content_completed,
-      capabilityIndexers: raw.capability_indexers,
-      filteredIndexers: raw.filtered_indexers,
-      excludedIndexers: normalizeExcludedIndexerMap(raw.excluded_indexers) || {},
-      contentMatches: raw.content_matches,
-    }
-  }
-
-  /**
-   * Get local cross-seed matches for a torrent across all instances.
-   * Uses proper release metadata parsing (rls library), not fuzzy string matching.
-   *
-   * @param strict - When true, fail if file overlap checks can't complete (use for delete dialogs)
-   */
   async getLocalCrossSeedMatches(
     instanceId: number,
-    hash: string,
-    strict = false
+    hash: string
   ): Promise<LocalCrossSeedMatch[]> {
-    type RawLocalMatch = {
-      instance_id: number
-      instance_name: string
-      hash: string
-      name: string
-      size: number
-      progress: number
-      save_path: string
-      content_path: string
-      category: string
-      tags: string
-      state: string
-      tracker: string
-      tracker_health?: string
-      match_type: string
-    }
-
-    type RawResponse = {
-      matches: RawLocalMatch[]
-    }
-
-    const params = strict ? "?strict=true" : ""
-    const raw = await this.request<RawResponse>(
-      `/cross-seed/torrents/${instanceId}/${hash}/local-matches${params}`,
+    const raw = await this.request<RawLocalMatchesResponse>(
+      `/cross-seed/torrents/${instanceId}/${hash}/local-matches`,
       { method: "GET" }
     )
+    return toLocalCrossSeedMatches(raw)
+  }
 
-    return (raw.matches || []).map((m) => ({
-      instanceId: m.instance_id,
-      instanceName: m.instance_name,
-      hash: m.hash,
-      name: m.name,
-      size: m.size,
-      progress: m.progress,
-      savePath: m.save_path,
-      contentPath: m.content_path,
-      category: m.category,
-      tags: m.tags,
-      state: m.state,
-      tracker: m.tracker,
-      trackerHealth: m.tracker_health,
-      matchType: m.match_type as LocalCrossSeedMatch["matchType"],
-    }))
+  async getUnregisteredDeleteWarning(instanceId: number, selection: TorrentSelection, signal?: AbortSignal): Promise<UnregisteredDeleteWarning> {
+    return this.request<UnregisteredDeleteWarning>(
+      `/instances/${instanceId}/torrents/unregistered-warning`,
+      { method: "POST", body: JSON.stringify({ ...selection, filters: serializeFilters(selection.filters) }), signal }
+    )
+  }
+
+  async getDeleteCrossSeeds(
+    instanceId: number,
+    selection: TorrentSelection,
+    signal?: AbortSignal
+  ): Promise<{ matches: LocalCrossSeedMatch[]; uncheckedInstances: UncheckedInstance[] }> {
+    const raw = await this.request<RawLocalMatchesResponse & {
+      unchecked_instances: Array<{ instance_id: number; instance_name: string; reason: UncheckedInstance["reason"] }>
+    }>(
+      `/instances/${instanceId}/torrents/delete-cross-seeds`,
+      { method: "POST", body: JSON.stringify({ ...selection, filters: serializeFilters(selection.filters) }), signal }
+    )
+    return {
+      matches: toLocalCrossSeedMatches(raw),
+      uncheckedInstances: raw.unchecked_instances.map(u => ({ instanceId: u.instance_id, instanceName: u.instance_name, reason: u.reason })),
+    }
   }
 
   async searchCrossSeedTorrent(
@@ -1320,6 +1427,7 @@ class ApiClient {
       query?: string
       limit?: number
       indexerIds?: number[]
+      gazelleSites?: string[]
       findIndividualEpisodes?: boolean
       cacheMode?: "bypass"
     } = {}
@@ -1334,6 +1442,9 @@ class ApiClient {
     }
     if (options.indexerIds && options.indexerIds.length > 0) {
       body.indexer_ids = options.indexerIds
+    }
+    if (options.gazelleSites) {
+      body.gazelle_sites = options.gazelleSites
     }
     if (options.findIndividualEpisodes !== undefined) {
       body.find_individual_episodes = options.findIndividualEpisodes
@@ -1363,6 +1474,7 @@ class ApiClient {
       filtered_indexers?: number[]
       excluded_indexers?: Record<string, string>
       content_matches?: string[]
+      gazellePlan?: CrossSeedGazelleLookup[]
     } | null
 
     type RawSearchResult = {
@@ -1394,7 +1506,8 @@ class ApiClient {
       cache?: TorznabSearchCacheMetadata
       partial?: boolean
       query_degraded?: CrossSeedQueryDegradedReason
-      // Already camelCase over the wire, like cache.
+      gazelleLookups?: CrossSeedGazelleLookup[]
+      torznab_failed?: boolean
       decisionTrace?: CrossSeedSearchDecisionTrace
     }
 
@@ -1424,6 +1537,7 @@ class ApiClient {
       filteredIndexers: torrent?.filtered_indexers ?? undefined,
       excludedIndexers: normalizeExcludedIndexerMap(torrent?.excluded_indexers),
       contentMatches: torrent?.content_matches ?? undefined,
+      gazellePlan: torrent?.gazellePlan ?? undefined,
     })
 
     return {
@@ -1453,6 +1567,8 @@ class ApiClient {
       cache: response.cache,
       partial: response.partial ?? undefined,
       queryDegraded: response.query_degraded ?? undefined,
+      gazelleLookups: response.gazelleLookups ?? undefined,
+      torznabFailed: response.torznab_failed ?? undefined,
       decisionTrace: response.decisionTrace,
     }
   }
@@ -1679,9 +1795,39 @@ class ApiClient {
     return this.request<CrossSeedAutomationSettings>("/cross-seed/settings")
   }
 
+  async getCrossSeedGazelleSites(): Promise<CrossSeedGazelleSite[]> {
+    return this.request<CrossSeedGazelleSite[]>("/cross-seed/gazelle/sites")
+  }
+
   async patchCrossSeedSettings(payload: CrossSeedAutomationSettingsPatch) {
     return this.request<CrossSeedAutomationSettings & { warning?: string }>("/cross-seed/settings", {
       method: "PATCH",
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async listCrossSeedRoutes(): Promise<CrossSeedRoute[]> {
+    return this.request<CrossSeedRoute[]>("/cross-seed/routes")
+  }
+
+  async getCrossSeedRoute(sourceInstanceId: number): Promise<CrossSeedRouteStatus | null> {
+    return this.request<CrossSeedRouteStatus | null>(`/cross-seed/routes/${sourceInstanceId}`)
+  }
+
+  async saveCrossSeedRoute(sourceInstanceId: number, payload: { crossSeedInstanceId: number; rows: CrossSeedRouteRow[] }): Promise<CrossSeedRoute> {
+    return this.request<CrossSeedRoute>(`/cross-seed/routes/${sourceInstanceId}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async clearCrossSeedRoute(sourceInstanceId: number): Promise<void> {
+    await this.request(`/cross-seed/routes/${sourceInstanceId}`, { method: "DELETE" })
+  }
+
+  async testCrossSeedRoute(sourceInstanceId: number, payload: { crossSeedInstanceId: number; rows: CrossSeedRouteRow[] }): Promise<CrossSeedRouteTestResult> {
+    return this.request<CrossSeedRouteTestResult>(`/cross-seed/routes/${sourceInstanceId}/test`, {
+      method: "POST",
       body: JSON.stringify(payload),
     })
   }
@@ -1694,7 +1840,7 @@ class ApiClient {
     return this.request<CrossSeedBlocklistEntry[]>(`/cross-seed/blocklist${suffix}`)
   }
 
-  async addCrossSeedBlocklist(payload: { instanceId: number; infoHash: string; note?: string }): Promise<CrossSeedBlocklistEntry> {
+  async addCrossSeedBlocklist(payload: { instanceId: number; infoHash: string; note?: string; torrentName?: string }): Promise<CrossSeedBlocklistEntry> {
     return this.request<CrossSeedBlocklistEntry>("/cross-seed/blocklist", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -1749,13 +1895,13 @@ class ApiClient {
     return this.request<CrossSeedSearchStatus>("/cross-seed/search/status")
   }
 
-  async startCrossSeedSearchRun(payload: {
+  async startCrossSeedSearchRun(payload: SitePick & {
     instanceId: number
     categories: string[]
     tags: string[]
+    excludeCategories: string[]
+    excludeTags: string[]
     intervalSeconds: number
-    indexerIds: number[]
-    disableTorznab?: boolean
     cooldownMinutes: number
     skipIndividualEpisodes?: boolean
     maxAddedAgeDays?: number
@@ -1764,6 +1910,10 @@ class ApiClient {
       method: "POST",
       body: JSON.stringify(payload),
     })
+  }
+
+  async runCrossSeedSearchScheduleNow(): Promise<CrossSeedSearchRun> {
+    return this.request<CrossSeedSearchRun>("/cross-seed/search/schedule/run", { method: "POST" })
   }
 
   async cancelCrossSeedSearchRun(): Promise<void> {
@@ -1796,7 +1946,6 @@ class ApiClient {
     })
   }
 
-  // Torrent Details
   async getTorrentProperties(instanceId: number, hash: string): Promise<TorrentProperties> {
     return this.request<TorrentProperties>(`/instances/${instanceId}/torrents/${hash}/properties`)
   }
@@ -1845,7 +1994,7 @@ class ApiClient {
     })
 
     if (!response.ok) {
-      const { message } = await this.extractErrorData(response)
+      const { message } = await extractErrorData(response)
       this.handleAuthError(response.status, `/instances/${instanceId}/torrents/${encodedHash}/export`, message)
       throw new Error(message)
     }
@@ -1871,7 +2020,7 @@ class ApiClient {
     })
 
     if (!response.ok) {
-      const { message } = await this.extractErrorData(response)
+      const { message } = await extractErrorData(response)
       this.handleAuthError(response.status, "/torrents/export", message)
       throw new Error(message)
     }
@@ -1890,7 +2039,6 @@ class ApiClient {
     return this.request<WebSeed[]>(`/instances/${instanceId}/torrents/${hash}/webseeds`)
   }
 
-  // Piece states: 0 = not downloaded, 1 = downloading, 2 = downloaded
   async getTorrentPieceStates(instanceId: number, hash: string): Promise<number[]> {
     return this.request<number[]>(`/instances/${instanceId}/torrents/${hash}/pieces`)
   }
@@ -1909,7 +2057,6 @@ class ApiClient {
     })
   }
 
-  // Torrent Creator
   async createTorrent(instanceId: number, params: TorrentCreationParams): Promise<TorrentCreationTaskResponse> {
     return this.request(`/instances/${instanceId}/torrent-creator`, {
       method: "POST",
@@ -1937,7 +2084,6 @@ class ApiClient {
       throw new Error(i18n.t("errors.torrentFileDownloadFailed", { ns: "common", status: response.statusText }))
     }
 
-    // Get filename from Content-Disposition header
     const contentDisposition = response.headers.get("Content-Disposition")
     let filename = `${taskID}.torrent`
     if (contentDisposition) {
@@ -1947,7 +2093,6 @@ class ApiClient {
       }
     }
 
-    // Create blob and download
     const blob = await response.blob()
     const url = window.URL.createObjectURL(blob)
     const a = document.createElement("a")
@@ -1965,7 +2110,6 @@ class ApiClient {
     })
   }
 
-  // Categories & Tags
   async getCategories(instanceId: number): Promise<Record<string, Category>> {
     return this.request(`/instances/${instanceId}/categories`)
   }
@@ -2068,9 +2212,19 @@ class ApiClient {
     })
   }
 
+  async applyAutomationNow(instanceId: number, ruleId: number): Promise<AutomationDryRunResult> {
+    return this.request<AutomationDryRunResult>(`/instances/${instanceId}/automations/${ruleId}/apply`, {
+      method: "POST",
+    })
+  }
+
   async getAutomationActivity(instanceId: number, limit?: number): Promise<AutomationActivity[]> {
     const query = typeof limit === "number" ? `?limit=${limit}` : ""
     return this.request<AutomationActivity[]>(`/instances/${instanceId}/automations/activity${query}`)
+  }
+
+  async getPendingDeletes(instanceId: number): Promise<PendingDeleteList> {
+    return this.request<PendingDeleteList>(`/instances/${instanceId}/automations/pending-deletes`)
   }
 
   async getAutomationActivityRun(
@@ -2109,7 +2263,6 @@ class ApiClient {
     })
   }
 
-  // User endpoints
   async changePassword(currentPassword: string, newPassword: string): Promise<void> {
     return this.request("/auth/change-password", {
       method: "PUT",
@@ -2117,21 +2270,21 @@ class ApiClient {
     })
   }
 
-  // API Key endpoints
-  async getApiKeys(): Promise<{
-    id: number
-    name: string
-    key?: string
-    createdAt: string
-    lastUsedAt?: string
-  }[]> {
+  async getApiKeys(): Promise<ApiKey[]> {
     return this.request("/api-keys")
   }
 
-  async createApiKey(name: string): Promise<{ id: number; key: string; name: string }> {
+  async createApiKey(data: ApiKeyRequest): Promise<{ id: number; key: string; name: string }> {
     return this.request("/api-keys", {
       method: "POST",
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(data),
+    })
+  }
+
+  async updateApiKey(id: number, data: ApiKeyRequest): Promise<ApiKey> {
+    return this.request(`/api-keys/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(data),
     })
   }
 
@@ -2139,7 +2292,6 @@ class ApiClient {
     return this.request(`/api-keys/${id}`, { method: "DELETE" })
   }
 
-  // Client API Keys for proxy authentication
   async getClientApiKeys(): Promise<{
     id: number
     clientName: string
@@ -2183,9 +2335,9 @@ class ApiClient {
     return this.request(`/client-api-keys/${id}`, { method: "DELETE" })
   }
 
-  // License endpoints
   async activateLicense(licenseKey: string): Promise<{
     valid: boolean
+    productName?: string
     expiresAt?: string
     message?: string
     error?: string
@@ -2196,7 +2348,7 @@ class ApiClient {
     })
   }
 
-  async getLicensedThemes(): Promise<{ hasPremiumAccess: boolean }> {
+  async getLicensedThemes(): Promise<{ hasPremiumAccess: boolean; isSupporter: boolean; setupAt?: string }> {
     return this.request("/license/licensed")
   }
 
@@ -2213,20 +2365,35 @@ class ApiClient {
     return this.request(`/license/${licenseKey}`, { method: "DELETE" })
   }
 
-  // Built-in themes (public; premium CSS license-gated server-side)
   async getBuiltinThemes(signal?: AbortSignal): Promise<{ themes: BuiltinTheme[] }> {
     return this.request("/themes", { signal })
   }
 
-  // Custom themes (sideloaded CSS files; premium-gated server-side)
   async getCustomThemes(): Promise<{
     directory: string
-    themes: Array<{ id: string; filename: string; css: string }>
+    themes: CustomThemeFile[]
   }> {
     return this.request("/themes/custom")
   }
 
-  // Theme settings (theme selection stored in the database; writes premium-gated server-side)
+  async createCustomTheme(id: string, css: string): Promise<CustomThemeFile> {
+    return this.request<CustomThemeFile>("/themes/custom", {
+      method: "POST",
+      body: JSON.stringify({ id, css }),
+    })
+  }
+
+  async replaceCustomTheme(id: string, css: string): Promise<CustomThemeFile> {
+    return this.request<CustomThemeFile>(`/themes/custom/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify({ css }),
+    })
+  }
+
+  async deleteCustomTheme(id: string): Promise<void> {
+    return this.request(`/themes/custom/${encodeURIComponent(id)}`, { method: "DELETE" })
+  }
+
   async getThemeSettings(): Promise<ThemeSlots> {
     return this.request<ThemeSlots>("/themes/settings")
   }
@@ -2242,13 +2409,10 @@ class ApiClient {
     return this.request("/themes/settings?slot=mobile", { method: "DELETE" })
   }
 
-  // Client settings (frontend user settings stored in the database as opaque key-value pairs;
-  // writes go through the debounced push queue in lib/client-settings.ts, not this client)
   async getClientSettings(): Promise<Record<string, string>> {
     return this.request<Record<string, string>>("/client-settings")
   }
 
-  // Preferences endpoints. Both return the catalog view of the preferences.
   async getInstancePreferenceView(instanceId: number): Promise<PreferenceField[]> {
     return this.request<PreferenceField[]>(`/instances/${instanceId}/preferences`)
   }
@@ -2285,6 +2449,64 @@ class ApiClient {
     return this.request<ApplicationInfo>("/application/info")
   }
 
+  async getProblemReportFacts(subject: ProblemReportSubject): Promise<ProblemReportFacts> {
+    const params = new URLSearchParams({ startedFrom: subject.startedFrom })
+    if (subject.startedFrom === "search") {
+      const { search } = subject
+      params.set("instanceId", String(search.instanceId))
+      params.set("hash", search.hash)
+      params.set("indexerIds", search.pick.indexerIds.join(","))
+      params.set("gazelleSites", search.pick.gazelleSites.join(","))
+      params.set("findIndividualEpisodes", String(search.findIndividualEpisodes))
+    }
+    return this.request<ProblemReportFacts>(`/problem-reports/facts?${params}`)
+  }
+
+  async sendProblemReport(report: ProblemReportPayload, sender: ProblemReportSender, image?: Blob): Promise<SentProblemReport> {
+    const endpoint = "/problem-reports"
+    const formData = new FormData()
+    formData.append("report", JSON.stringify(report))
+    formData.append("sender", JSON.stringify(sender))
+    if (image) formData.append("image", image, "image")
+
+    const response = await ssoSafeFetch(`${API_BASE}${endpoint}`, {
+      method: "POST",
+      body: formData,
+    })
+
+    if (!response.ok) {
+      const { message, data } = await extractErrorData(response)
+      this.handleAuthError(response.status, endpoint, message)
+      throw new APIError(message, response.status, data)
+    }
+
+    return response.json()
+  }
+
+  async getSentProblemReports(): Promise<SentProblemReportList> {
+    return this.request<SentProblemReportList>("/problem-reports")
+  }
+
+  async deleteProblemReport(id: string): Promise<void> {
+    await this.request<void>(`/problem-reports/${encodeURIComponent(id)}`, { method: "DELETE" })
+  }
+
+  async getProblemReportSender(): Promise<ProblemReportSender> {
+    return this.request<ProblemReportSender>("/problem-reports/sender")
+  }
+
+  async startProblemReportSignIn(provider: ProblemReportProvider): Promise<{ url: string }> {
+    return this.request<{ url: string }>("/problem-reports/sign-in", { method: "POST", body: JSON.stringify({ provider }) })
+  }
+
+  async getProblemReportSignInState(): Promise<ProblemReportSignInState> {
+    return this.request<ProblemReportSignInState>("/problem-reports/sign-in")
+  }
+
+  async signOutOfProblemReports(): Promise<void> {
+    await this.request<void>("/problem-reports/sign-in", { method: "DELETE" })
+  }
+
   async getVersion(): Promise<VersionInfo> {
     return this.request<VersionInfo>("/version")
   }
@@ -2300,33 +2522,63 @@ class ApiClient {
     })
   }
 
-  async getLatestVersion(): Promise<{
-    tag_name: string
-    name?: string
-    html_url: string
-    published_at: string
-  } | null> {
+  async getLatestVersion(): Promise<LatestRelease | null> {
     try {
-      const response = await this.request<{
-        tag_name: string
-        name?: string
-        html_url: string
-        published_at: string
-      } | null>("/version/latest")
-
-      // Treat empty responses as no update available
-      return response ?? null
+      return await this.getUpdateCheck()
     } catch {
-      // Return null if no update available (204 status) or any error
       return null
     }
+  }
+
+  async getUpdateCheck(): Promise<LatestRelease | null> {
+    const response = await this.request<LatestRelease | null>("/version/latest")
+    return response ?? null
+  }
+
+  async getWhatsNew(): Promise<RunningRelease | null> {
+    const response = await this.request<RunningRelease | null>("/version/whats-new")
+    return response ?? null
+  }
+
+  async dismissWhatsNewPrompt(): Promise<void> {
+    await this.request<void>("/version/whats-new/prompt", { method: "DELETE" })
+  }
+
+  async getUpdateChannel(): Promise<UpdateChannelSettings> {
+    return this.request<UpdateChannelSettings>("/update-channel")
+  }
+
+  async setUpdateChannel(channel: UpdateChannel): Promise<UpdateChannelSettings> {
+    return this.request<UpdateChannelSettings>("/update-channel", {
+      method: "PUT",
+      body: JSON.stringify({ channel }),
+    })
+  }
+
+  async getSystemNotices(): Promise<SystemNotice[]> {
+    return this.request<SystemNotice[]>("/system-notices")
+  }
+
+  async dismissSystemNotice(kind: string): Promise<void> {
+    await this.request<void>(`/system-notices/${encodeURIComponent(kind)}`, { method: "DELETE" })
+  }
+
+  async getDatabaseShrink(): Promise<DatabaseShrinkStatus> {
+    return this.request<DatabaseShrinkStatus>("/database/shrink")
+  }
+
+  async requestDatabaseShrink(): Promise<{ restarting: boolean }> {
+    return this.request<{ restarting: boolean }>("/database/shrink", { method: "POST" })
+  }
+
+  async dismissDatabaseShrinkResult(): Promise<void> {
+    await this.request<void>("/database/shrink/result", { method: "DELETE" })
   }
 
   async getTrackerIcons(): Promise<Record<string, string>> {
     return this.request<Record<string, string>>("/tracker-icons")
   }
 
-  // External Programs endpoints
   async listExternalPrograms(): Promise<ExternalProgram[]> {
     return this.request<ExternalProgram[]>("/external-programs")
   }
@@ -2359,7 +2611,6 @@ class ApiClient {
     })
   }
 
-  // Notifications endpoints
   async listNotificationEvents(): Promise<NotificationEventDefinition[]> {
     return this.request<NotificationEventDefinition[]>("/notifications/events")
   }
@@ -2395,7 +2646,6 @@ class ApiClient {
     })
   }
 
-  // Tracker Customization endpoints
   async listTrackerCustomizations(): Promise<TrackerCustomization[]> {
     return this.request<TrackerCustomization[]>("/tracker-customizations")
   }
@@ -2420,7 +2670,6 @@ class ApiClient {
     })
   }
 
-  // Filter Views endpoints
   async listFilterViews(): Promise<FilterView[]> {
     return this.request<FilterView[]>("/filter-views")
   }
@@ -2445,7 +2694,6 @@ class ApiClient {
     })
   }
 
-  // Dashboard Settings endpoints
   async getDashboardSettings(): Promise<DashboardSettings> {
     return this.request<DashboardSettings>("/dashboard-settings")
   }
@@ -2457,7 +2705,25 @@ class ApiClient {
     })
   }
 
-  // Log Exclusions endpoints
+  async getTransferHistorySettingsStatus(): Promise<TransferHistorySettingsStatus> {
+    return this.request<TransferHistorySettingsStatus>("/transfer-history/status")
+  }
+
+  async updateTransferHistorySettings(data: TransferHistorySettings): Promise<TransferHistorySettings> {
+    return this.request<TransferHistorySettings>("/transfer-history/settings", {
+      method: "PUT",
+      body: JSON.stringify(data),
+    })
+  }
+
+  async deleteTransferHistory(target: { instanceId: number | "all"; before?: Date }): Promise<void> {
+    const params = new URLSearchParams({ instanceId: String(target.instanceId) })
+    if (target.before) {
+      params.set("before", target.before.toISOString())
+    }
+    return this.request<void>(`/transfer-history?${params}`, { method: "DELETE" })
+  }
+
   async getLogExclusions(): Promise<LogExclusions> {
     return this.request<LogExclusions>("/log-exclusions")
   }
@@ -2469,13 +2735,10 @@ class ApiClient {
     })
   }
 
-  // Torznab Indexer endpoints
   async listTorznabIndexers(): Promise<TorznabIndexer[]> {
     return this.request<TorznabIndexer[]>("/torznab/indexers")
   }
 
-  // Returns tracker domains derived from enabled indexers whose domain can be
-  // resolved reliably (native + Prowlarr backends; Jackett is omitted server-side).
   async getIndexerTrackerDomains(): Promise<string[]> {
     return this.request<string[]>("/torznab/indexers/tracker-domains")
   }
@@ -2616,7 +2879,6 @@ class ApiClient {
     })
   }
 
-  // Orphan Scan endpoints
   async getOrphanScanSettings(instanceId: number): Promise<OrphanScanSettings> {
     return this.request<OrphanScanSettings>(`/instances/${instanceId}/orphan-scan/settings`)
   }
@@ -2685,7 +2947,6 @@ class ApiClient {
     )
   }
 
-  // ARR Instance endpoints
   async listArrInstances(): Promise<ArrInstance[]> {
     return this.request<ArrInstance[]>("/arr/instances")
   }
@@ -2721,7 +2982,6 @@ class ApiClient {
     })
   }
 
-  // Log Settings endpoints
   async getLogSettings(): Promise<LogSettings> {
     return this.request<LogSettings>("/log-settings")
   }
@@ -2733,7 +2993,6 @@ class ApiClient {
     })
   }
 
-  // Get the SSE log stream URL for EventSource
   getLogStreamUrl(limit = 1000): string {
     return `${API_BASE}/logs/stream?limit=${limit}`
   }
@@ -2760,7 +3019,6 @@ class ApiClient {
     window.URL.revokeObjectURL(url)
   }
 
-  // Directory Scanner endpoints
   async getDirScanSettings(): Promise<DirScanSettings> {
     return this.request<DirScanSettings>("/dir-scan/settings")
   }
@@ -2851,8 +3109,6 @@ class ApiClient {
     )
   }
 
-  // ARR Seed endpoints
-
   async getArrSeedSettings(): Promise<ArrSeedSettings> {
     return this.request<ArrSeedSettings>("/arr-seed/settings")
   }
@@ -2934,8 +3190,6 @@ class ApiClient {
     return this.request(`/arr-seed/configs/${configId}/items/reset`, { method: "POST" })
   }
 
-  // RSS Feed Management
-
   async getRSSItems(instanceId: number, withData = true): Promise<RSSItems> {
     return this.request<RSSItems>(`/instances/${instanceId}/rss/items?withData=${withData}`)
   }
@@ -2989,8 +3243,6 @@ class ApiClient {
     })
   }
 
-  // RSS Auto-Download Rules
-
   async getRSSRules(instanceId: number): Promise<RSSRules> {
     return this.request<RSSRules>(`/instances/${instanceId}/rss/rules`)
   }
@@ -3017,6 +3269,10 @@ class ApiClient {
       method: "POST",
     })
   }
+}
+
+export function apiRequest<T>(endpoint: string, options?: RequestInit): Promise<T> {
+  return api.request<T>(endpoint, options)
 }
 
 export const api = new ApiClient()

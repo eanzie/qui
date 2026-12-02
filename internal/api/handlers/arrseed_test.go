@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,14 +18,13 @@ import (
 
 	"github.com/autobrr/qui/internal/database"
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/testutil/testdb"
 )
 
 func setupArrSeedHandlerTest(t *testing.T) (*ArrSeedHandler, *models.ArrSeedStore, *database.DB) {
 	t.Helper()
 
-	db, err := database.New(filepath.Join(t.TempDir(), "test.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	db := testdb.NewMigratedSQLite(t, "arrseed-handler")
 
 	store := models.NewArrSeedStore(db)
 	handler := &ArrSeedHandler{store: store, service: nil}

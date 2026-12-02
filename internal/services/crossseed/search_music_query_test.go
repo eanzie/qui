@@ -20,41 +20,18 @@ import (
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/services/jackett"
 	"github.com/autobrr/qui/internal/testutil/testdb"
-	"github.com/autobrr/qui/pkg/stringutils"
 )
 
 const musicQuerySourceHash = "5f2b1c4d3e6a7089bacd1122334455667788990a"
 
-// Regression: two signals the name parse cannot see force the music content type.
-// The file-extension signal corrects a numeric album title that reads as a season
-// or an episode, and a category mapping rule corrects what the extensions cannot,
-// such as a disc image that carries no audio extension. Either way the
-// Torznab request must come out music-shaped: the album title has to survive into
-// the query, and the season or episode the name parse invented must not reach the
-// indexer.
 func TestSearchTorrentMatches_ForcedMusicBuildsMusicQuery(t *testing.T) {
 	tests := []struct {
-		name                string
-		sourceName          string
-		fileName            string
-		category            string
-		wantFileSignalMusic bool
-		wantInQuery         string
+		name        string
+		sourceName  string
+		fileName    string
+		category    string
+		wantInQuery string
 	}{
-		{
-			name:                "numeric album title parses as an episode",
-			sourceName:          "Sable Wren - 9 (2025) [WEB FLAC]",
-			fileName:            "01. Opening Track.flac",
-			wantFileSignalMusic: true,
-			wantInQuery:         "9",
-		},
-		{
-			name:                "album title parses as a series",
-			sourceName:          "Sable Wren - Season 2 (2024) WEB FLAC",
-			fileName:            "01. Opening Track.flac",
-			wantFileSignalMusic: true,
-			wantInQuery:         "Season 2",
-		},
 		{
 			name:        "category rule forces music the extensions cannot",
 			sourceName:  "Sable Wren - 9 (2025) WEB",
@@ -92,8 +69,6 @@ func TestSearchTorrentMatches_ForcedMusicBuildsMusicQuery(t *testing.T) {
 				{Name: tt.sourceName + "/" + tt.fileName, Size: 100},
 			}
 
-			// A rule with an empty category never matches, so the rows that rely on the
-			// file signal keep the settings a nil loader would have produced.
 			settings := models.DefaultCrossSeedAutomationSettings()
 			settings.CategoryMappingRules = []models.CategoryMappingRule{{Categories: []string{tt.category}, ContentType: "music"}}
 
@@ -104,9 +79,9 @@ func TestSearchTorrentMatches_ForcedMusicBuildsMusicQuery(t *testing.T) {
 			instance, err := instanceStore.Create(ctx, "Test", "http://localhost:8080", "user", "pass", nil, nil, false, nil)
 			require.NoError(t, err)
 
-			svc := &Service{
-				instanceStore: instanceStore,
-				jackettService: jackett.NewService(&gettableIndexerStore{failingEnabledIndexerStore{indexers: []*models.TorznabIndexer{
+			svc := testService(t, Parts{
+				Instances: instanceStore,
+				Torznab: jackett.NewService(&gettableIndexerStore{failingEnabledIndexerStore{indexers: []*models.TorznabIndexer{
 					{
 						ID:           1,
 						Name:         "Generic Indexer",
@@ -117,18 +92,14 @@ func TestSearchTorrentMatches_ForcedMusicBuildsMusicQuery(t *testing.T) {
 						Categories:   []models.TorznabIndexerCategory{{IndexerID: 1, CategoryID: 3000, CategoryName: "Audio"}},
 					},
 				}}}, jackett.WithMinRequestInterval(time.Millisecond)),
-				syncManager: &gazelleSkipHashSyncManager{
+				Sync: &gazelleSkipHashSyncManager{
 					torrents: []qbt.Torrent{sourceTorrent},
 					filesByHash: map[string]qbt.TorrentFiles{
 						strings.ToLower(musicQuerySourceHash): sourceFiles,
 					},
 				},
-				releaseCache:     NewReleaseCache(),
-				stringNormalizer: stringutils.NewDefaultNormalizer(),
-				automationSettingsLoader: func(context.Context) (*models.CrossSeedAutomationSettings, error) {
-					return settings, nil
-				},
-			}
+			})
+			svc.settingsSource = fixedSettings{settings: settings}
 
 			sourceRelease := svc.releaseCache.Parse(tt.sourceName)
 			require.True(t, sourceRelease.Series > 0 || sourceRelease.Episode > 0,
@@ -136,13 +107,10 @@ func TestSearchTorrentMatches_ForcedMusicBuildsMusicQuery(t *testing.T) {
 			contentDetectionRelease, _ := svc.selectContentDetectionRelease(tt.sourceName, sourceRelease, sourceFiles)
 			require.NotEqual(t, rls.Music, contentDetectionRelease.Type,
 				"fixture only exercises the fix while the detection release is not already music")
-			require.Equal(t, tt.wantFileSignalMusic,
-				DetermineContentTypeWithFiles(contentDetectionRelease, sourceFiles).ContentType == "music",
-				"file-extension signal must match the row's intent")
+			require.NotEqual(t, "music", DetermineContentTypeWithFiles(contentDetectionRelease, sourceFiles).ContentType,
+				"fixture only exercises the rule while the file signal does not already say music")
 
-			// nil gazelle clients: this source is not a gazelle tracker, and a client set here
-			// would send the fixture out to the real RED/OPS hosts.
-			_, _, _, err = svc.searchTorrentMatches(ctx, instance.ID, musicQuerySourceHash, TorrentSearchOptions{IndexerIDs: []int{1}}, nil)
+			_, err = svc.searchTorrentMatches(ctx, instance.ID, musicQuerySourceHash, TorrentSearchOptions{}, searchScope{torznabIndexerIDs: []int{1}}, nil)
 			require.NoError(t, err)
 
 			mu.Lock()

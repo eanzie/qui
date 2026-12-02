@@ -54,9 +54,9 @@ func TestResolveInstances_SkipsDisabledInstances(t *testing.T) {
 	active := &models.Instance{ID: 1, Name: "active", IsActive: true}
 	disabled := &models.Instance{ID: 2, Name: "disabled", IsActive: false}
 
-	svc := &Service{
-		instanceStore: newOrderedInstanceStore(active, disabled),
-	}
+	svc := testService(t, Parts{
+		Instances: newOrderedInstanceStore(active, disabled),
+	})
 
 	tests := []struct {
 		name      string
@@ -76,26 +76,21 @@ func TestResolveInstances_SkipsDisabledInstances(t *testing.T) {
 	}
 }
 
-type findLocalMatchesSyncManager struct {
+type findCrossSeedsSyncManager struct {
 	localMatchSyncManager
 	sourceTorrent     qbt.Torrent
 	cachedInstanceIDs []int
 }
 
-//nolint:gocritic // Interface requires value type for TorrentFilterOptions
-func (m *findLocalMatchesSyncManager) GetTorrents(_ context.Context, instanceID int, filter qbt.TorrentFilterOptions) ([]qbt.Torrent, error) {
-	if instanceID == 1 && len(filter.Hashes) == 1 && normalizeHash(filter.Hashes[0]) == normalizeHash(m.sourceTorrent.Hash) {
-		return []qbt.Torrent{m.sourceTorrent}, nil
+func (m *findCrossSeedsSyncManager) GetCachedInstanceTorrents(_ context.Context, instanceID int) ([]internalqb.CrossInstanceTorrentView, error) {
+	m.cachedInstanceIDs = append(m.cachedInstanceIDs, instanceID)
+	if instanceID == 1 {
+		return []internalqb.CrossInstanceTorrentView{{TorrentView: &internalqb.TorrentView{Torrent: &m.sourceTorrent}, InstanceID: 1}}, nil
 	}
 	return nil, nil
 }
 
-func (m *findLocalMatchesSyncManager) GetCachedInstanceTorrents(_ context.Context, instanceID int) ([]internalqb.CrossInstanceTorrentView, error) {
-	m.cachedInstanceIDs = append(m.cachedInstanceIDs, instanceID)
-	return nil, nil
-}
-
-func TestFindLocalMatches_SkipsDisabledInstances(t *testing.T) {
+func TestFindCrossSeeds_SkipsDisabledInstances(t *testing.T) {
 	t.Parallel()
 
 	active := &models.Instance{ID: 1, Name: "active", IsActive: true}
@@ -107,17 +102,16 @@ func TestFindLocalMatches_SkipsDisabledInstances(t *testing.T) {
 		ContentPath: "/downloads/Movie.2025.1080p.BluRay.x264-GRP.mkv",
 	}
 
-	syncManager := &findLocalMatchesSyncManager{
+	syncManager := &findCrossSeedsSyncManager{
 		sourceTorrent: source,
 	}
 
-	svc := &Service{
-		instanceStore: newOrderedInstanceStore(active, disabled),
-		syncManager:   syncManager,
-		releaseCache:  NewReleaseCache(),
-	}
+	svc := testService(t, Parts{
+		Instances: newOrderedInstanceStore(active, disabled),
+		Sync:      syncManager,
+	})
 
-	resp, err := svc.FindLocalMatches(context.Background(), active.ID, source.Hash, false)
+	resp, err := svc.FindCrossSeeds(context.Background(), active.ID, mustParseHash(t, source.Hash))
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Equal(t, []int{active.ID}, syncManager.cachedInstanceIDs)

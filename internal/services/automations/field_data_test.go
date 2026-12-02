@@ -31,7 +31,6 @@ func TestNeedsFor(t *testing.T) {
 		rules []*models.Automation
 		want  RuleNeeds
 	}{
-		// One row per field in conditionFieldData.
 		{name: "HARDLINK_SCOPE", rules: onTag(FieldHardlinkScope), want: RuleNeeds{HardlinkScope: true}},
 		{name: "HARDLINK_SCOPE_CROSS", rules: onTag(FieldHardlinkScopeCross), want: RuleNeeds{HardlinkCrossScope: true}},
 		{name: "HAS_MISSING_FILES", rules: onTag(FieldHasMissingFiles), want: RuleNeeds{MissingFiles: true}},
@@ -44,8 +43,8 @@ func TestNeedsFor(t *testing.T) {
 		{name: "EXISTS_ON_OTHER_INSTANCE", rules: onTag(FieldExistsOnOtherInstance), want: RuleNeeds{CrossMatch: CrossMatchNeeds{OtherExists: true}}},
 		{name: "SEEDING_ON_OTHER_INSTANCE", rules: onTag(FieldSeedingOnOtherInstance), want: RuleNeeds{CrossMatch: CrossMatchNeeds{OtherSeeding: true}}},
 		{name: "FREE_SPACE", rules: onTag(FieldFreeSpace), want: RuleNeeds{FreeSpace: true}},
-		{name: "TRACKER", rules: onTag(FieldTracker), want: RuleNeeds{TrackerNames: true, TrackerEntries: true}},
-		{name: "TRACKERS", rules: onTag(FieldTrackers), want: RuleNeeds{TrackerNames: true, TrackerEntries: true}},
+		{name: "TRACKER", rules: onTag(FieldTracker), want: RuleNeeds{TrackerNames: true, TrackerURLs: true}},
+		{name: "TRACKERS", rules: onTag(FieldTrackers), want: RuleNeeds{TrackerNames: true, TrackerURLs: true}},
 		{name: "TRACKER_STATUS", rules: onTag(FieldTrackerStatus), want: RuleNeeds{TrackerEntries: true}},
 		{name: "TRACKER_MESSAGE", rules: onTag(FieldTrackerMessage), want: RuleNeeds{TrackerEntries: true}},
 		{name: "a torrent-only field", rules: onTag(FieldName)},
@@ -58,7 +57,6 @@ func TestNeedsFor(t *testing.T) {
 			want: RuleNeeds{FreeSpace: true},
 		},
 
-		// One row per action.
 		{name: "speed limits", rules: enabled(&models.ActionConditions{SpeedLimits: &models.SpeedLimitAction{Enabled: true, Condition: scope}}), want: RuleNeeds{HardlinkScope: true}},
 		{name: "share limits", rules: enabled(&models.ActionConditions{ShareLimits: &models.ShareLimitsAction{Enabled: true, Condition: scope}}), want: RuleNeeds{HardlinkScope: true}},
 		{name: "pause", rules: enabled(&models.ActionConditions{Pause: &models.PauseAction{Enabled: true, Condition: scope}}), want: RuleNeeds{HardlinkScope: true}},
@@ -99,7 +97,7 @@ func TestNeedsFor(t *testing.T) {
 		{
 			name:  "include hardlinks",
 			rules: enabled(&models.ActionConditions{Delete: &models.DeleteAction{Enabled: true, IncludeHardlinks: true, Mode: DeleteModeWithFilesIncludeCrossSeeds}}),
-			want:  RuleNeeds{HardlinkScope: true, CrossMatch: CrossMatchNeeds{SameContent: true}},
+			want:  RuleNeeds{HardlinkScope: true, CrossMatch: CrossMatchNeeds{SameContent: true, OtherShared: true}},
 		},
 		{
 			name:  "include hardlinks outside the include-cross-seeds mode",
@@ -122,12 +120,22 @@ func TestNeedsFor(t *testing.T) {
 		{
 			name:  "preserve cross-seeds delete",
 			rules: enabled(&models.ActionConditions{Delete: &models.DeleteAction{Enabled: true, Mode: DeleteModeWithFilesPreserveCrossSeeds}}),
-			want:  RuleNeeds{CrossMatch: CrossMatchNeeds{SameContent: true}},
+			want:  RuleNeeds{CrossMatch: CrossMatchNeeds{SameContent: true, OtherShared: true}},
 		},
 		{
 			name:  "plain delete with files counts free space once per cross-seed group",
 			rules: enabled(&models.ActionConditions{Delete: &models.DeleteAction{Enabled: true, Mode: DeleteModeWithFiles, Condition: &RuleCondition{Field: FieldFreeSpace, Operator: models.OperatorLessThan, Value: "1"}}}),
 			want:  RuleNeeds{FreeSpace: true, CrossMatch: CrossMatchNeeds{SameContent: true}},
+		},
+		{
+			name:  "include cross-seeds delete with FREE_SPACE reads the groups of its claims",
+			rules: enabled(&models.ActionConditions{Delete: &models.DeleteAction{Enabled: true, Mode: DeleteModeWithFilesIncludeCrossSeeds, Condition: &RuleCondition{Field: FieldFreeSpace, Operator: models.OperatorLessThan, Value: "1"}}}),
+			want:  RuleNeeds{FreeSpace: true, CrossMatch: CrossMatchNeeds{SameContent: true, OtherShared: true}},
+		},
+		{
+			name:  "tag that includes cross-seeds",
+			rules: enabled(&models.ActionConditions{Tags: []*models.TagAction{{Enabled: true, IncludeCrossSeeds: true, Tags: []string{"x"}}}}),
+			want:  RuleNeeds{CrossMatch: CrossMatchNeeds{SameContent: true}, TagCrossSeeds: true},
 		},
 		{
 			name:  "category that blocks on cross-seeds",
@@ -146,6 +154,14 @@ func TestNeedsFor(t *testing.T) {
 			t.Parallel()
 			require.Equal(t, tt.want, NeedsFor(tt.rules))
 		})
+	}
+}
+
+func TestConditionDataKnown_NoContextIsUnknown(t *testing.T) {
+	for field, spec := range ConditionFields {
+		if spec.known != nil {
+			require.False(t, conditionDataKnown(field, "hash", nil), field)
+		}
 	}
 }
 

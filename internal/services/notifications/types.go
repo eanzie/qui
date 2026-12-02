@@ -29,6 +29,9 @@ const (
 	EventCrossSeedWebhookFailed       EventType = "cross_seed_webhook_failed"
 	EventAutomationsActionsApplied    EventType = "automations_actions_applied"
 	EventAutomationsRunFailed         EventType = "automations_run_failed"
+	EventTransferFailed               EventType = "transfer_failed"
+	EventTransferFinished             EventType = "transfer_finished"
+	EventSystemNotice                 EventType = "system_notice"
 )
 
 type EventDefinition struct {
@@ -54,8 +57,15 @@ var eventDefinitions = []EventDefinition{
 	{Type: EventCrossSeedCompletionFailed, Label: "Cross-seed completion search failed", Description: "A completion search run fails."},
 	{Type: EventCrossSeedWebhookSucceeded, Label: "Cross-seed webhook torrent added", Description: "A webhook apply adds one or more torrents."},
 	{Type: EventCrossSeedWebhookFailed, Label: "Cross-seed webhook failed", Description: "A webhook check or apply fails."},
-	{Type: EventAutomationsActionsApplied, Label: "Automations actions applied", Description: "Automation rules applied actions (summary counts and samples; only when actions occur)."},
+	{Type: EventAutomationsActionsApplied, Label: "Automations actions applied", Description: "Automation rules applied actions or torrents started to wait for a delete (summary counts and samples; only when actions occur or torrents start to wait)."},
 	{Type: EventAutomationsRunFailed, Label: "Automations run failed", Description: "Automation rules failed to run for an instance (system error)."},
+	{Type: EventTransferFailed, Label: "Transfer failed", Description: "A Transfer that you or a rule started fails."},
+	{Type: EventTransferFinished, Label: "Transfer finished", Description: "A Transfer that you or a rule started moves its torrents to the target."},
+	{Type: EventSystemNotice, Label: "System notice", Description: "A fault in qui needs an action from you, for example when qui cannot record the Transfer history."},
+}
+
+func optIn(eventType EventType) bool {
+	return eventType == EventSystemNotice
 }
 
 var eventTypeIndex = func() map[string]int {

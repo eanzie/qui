@@ -4,12 +4,14 @@
  */
 
 import { useState, useEffect } from "react"
-import { getCurrentTheme, getCurrentThemeMode, getThemeVariation, setTheme as setThemeUtil, setThemeMode as setThemeModeUtil, setThemeVariation as setThemeVariationUtil } from "@/utils/theme"
+import { getCurrentTheme, getCurrentThemeMode, getThemeVariation, isDarkMode, setTheme as setThemeUtil, setThemeMode as setThemeModeUtil, setThemeVariation as setThemeVariationUtil } from "@/utils/theme"
 
 export function useTheme() {
   const [theme, setThemeState] = useState(() => getCurrentTheme().id)
   const [mode, setModeState] = useState(() => getCurrentThemeMode())
   const [variation, setVariationState] = useState(() => getThemeVariation())
+  const [dark, setDarkState] = useState(() => isDarkMode(getCurrentThemeMode()))
+  const [lightOnly, setLightOnlyState] = useState(() => getCurrentTheme().lightOnly === true)
 
   useEffect(() => {
     const handleThemeChange = (event: CustomEvent) => {
@@ -17,9 +19,10 @@ export function useTheme() {
       setThemeState(newTheme.id)
       setModeState(newMode)
       setVariationState(newVariant)
+      setDarkState(isDarkMode(newMode))
+      setLightOnlyState(newTheme.lightOnly === true)
     }
 
-    // Listen for theme changes
     window.addEventListener("themechange", handleThemeChange as EventListener)
 
     return () => {
@@ -31,6 +34,8 @@ export function useTheme() {
     theme,
     mode,
     variation,
+    dark,
+    lightOnly,
     setTheme: setThemeUtil,
     setThemeMode: setThemeModeUtil,
     setVariation: setThemeVariationUtil,

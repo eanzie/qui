@@ -13,9 +13,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/autobrr/qui/internal/models"
+	internalqb "github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/internal/services/crossseed"
+	"github.com/autobrr/qui/internal/services/systemnotice"
 )
 
-// A save that changes an OPS or RED key checks the key with the tracker first (#2809).
 func TestAutomationSettingsChecksGazelleKeyOnSave(t *testing.T) {
 	const (
 		accepted = `{"status":"success","response":{"username":"user"}}`
@@ -25,11 +29,11 @@ func TestAutomationSettingsChecksGazelleKeyOnSave(t *testing.T) {
 		name         string
 		method       string
 		body         string
-		reply        string // "" means the tracker is down
+		reply        string
 		wantStatus   int
 		wantRequests int32
 		wantText     string
-		host         string // stored key to read; "" means orpheus.network
+		keyName      string
 		wantStored   string
 	}{
 		{
@@ -58,7 +62,7 @@ func TestAutomationSettingsChecksGazelleKeyOnSave(t *testing.T) {
 			wantStatus:   http.StatusBadRequest,
 			wantRequests: 1,
 			wantText:     "RED rejected the API key or this IP",
-			host:         "redacted.sh",
+			keyName:      models.GazelleKeyRedacted,
 		},
 		{
 			name:         "one rejected key saves neither key",
@@ -74,7 +78,7 @@ func TestAutomationSettingsChecksGazelleKeyOnSave(t *testing.T) {
 			method:     http.MethodPatch,
 			body:       `{"gazelleEnabled":false,"orpheusApiKey":"bad-key"}`,
 			reply:      rejected,
-			wantStatus: http.StatusOK, // the store hides keys while gazelle is off
+			wantStatus: http.StatusOK,
 		},
 		{
 			name:         "other tracker failure saves with a warning",
@@ -114,11 +118,12 @@ func TestAutomationSettingsChecksGazelleKeyOnSave(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 			if tt.reply == "" {
-				server.Close() // loopback with nothing listening: a connection error
+				server.Close()
 			}
 
-			handler, store := newTestCrossSeedHandler(t)
-			handler.gazelleBaseURL = server.URL
+			store := newTestCrossSeedStore(t)
+			svc := newCrossSeedService(t, crossseed.Parts{Sync: internalqb.NewSyncManager(nil, nil), CrossSeedStore: store, Settings: store, GazelleRoute: gazelleSiteAt(server.URL)})
+			handler := &CrossSeedHandler{service: svc}
 
 			req := httptest.NewRequestWithContext(t.Context(), tt.method, "/api/cross-seed/settings", strings.NewReader(tt.body))
 			resp := httptest.NewRecorder()
@@ -140,9 +145,81 @@ func TestAutomationSettingsChecksGazelleKeyOnSave(t *testing.T) {
 			}
 			require.Contains(t, body.Error+body.Warning, tt.wantText)
 
-			key, _, err := store.GetDecryptedGazelleAPIKey(t.Context(), cmp.Or(tt.host, "orpheus.network"))
+			keys, err := store.GetDecryptedGazelleAPIKeys(t.Context())
 			require.NoError(t, err)
-			require.Equal(t, tt.wantStored, key)
+			require.Equal(t, tt.wantStored, keys.Keys[cmp.Or(tt.keyName, models.GazelleKeyOrpheus)])
+		})
+	}
+}
+
+func TestAutomationSettingsSaveChecksTheSubmittedKey(t *testing.T) {
+	tests := []struct {
+		method string
+		body   string
+	}{
+		{method: http.MethodPut, body: `{"seasonPackCoverageThreshold":0.75,"gazelleEnabled":true,"orpheusApiKey":"submitted-key"}`},
+		{method: http.MethodPatch, body: `{"orpheusApiKey":"submitted-key"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method, func(t *testing.T) {
+			var checked []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				checked = append(checked, r.Header.Get("Authorization"))
+				_, _ = w.Write([]byte(`{"status":"success","response":{"username":"user"}}`))
+			}))
+			t.Cleanup(server.Close)
+			store := newTestCrossSeedStore(t)
+			_, err := store.UpsertSettings(t.Context(), &models.CrossSeedAutomationSettings{GazelleEnabled: true, OrpheusAPIKey: "stored-key"})
+			require.NoError(t, err)
+			svc := newCrossSeedService(t, crossseed.Parts{Sync: internalqb.NewSyncManager(nil, nil), CrossSeedStore: store, Settings: store, GazelleRoute: gazelleSiteAt(server.URL)})
+			handler := &CrossSeedHandler{service: svc}
+
+			req := httptest.NewRequestWithContext(t.Context(), tt.method, "/api/cross-seed/settings", strings.NewReader(tt.body))
+			resp := httptest.NewRecorder()
+			if tt.method == http.MethodPut {
+				handler.UpdateAutomationSettings(resp, req)
+			} else {
+				handler.PatchAutomationSettings(resp, req)
+			}
+
+			require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+			require.Equal(t, []string{"submitted-key"}, checked)
+		})
+	}
+}
+
+func TestAutomationSettingsSaveClosesKeyRejectedNotice(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     string
+		wantOpen bool
+	}{
+		{name: "new key passes the check", body: `{"gazelleEnabled":true,"orpheusApiKey":"good-key"}`},
+		{name: "key cleared", body: `{"gazelleEnabled":true,"orpheusApiKey":""}`},
+		{name: "RED/OPS off", body: `{"gazelleEnabled":false}`},
+		{name: "unrelated save", body: `{"runIntervalMinutes":240}`, wantOpen: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"success","response":{"username":"user"}}`))
+			}))
+			t.Cleanup(server.Close)
+			store := newTestCrossSeedStore(t)
+			_, err := store.UpsertSettings(t.Context(), &models.CrossSeedAutomationSettings{GazelleEnabled: true, OrpheusAPIKey: "old-key"})
+			require.NoError(t, err)
+			notices := systemnotice.New(nil)
+			notices.Open(systemnotice.OrpheusKeyRejected, "rejected")
+			svc := newCrossSeedService(t, crossseed.Parts{Sync: internalqb.NewSyncManager(nil, nil), CrossSeedStore: store, Settings: store, SystemNotices: notices, GazelleRoute: gazelleSiteAt(server.URL)})
+			handler := &CrossSeedHandler{service: svc}
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPatch, "/api/cross-seed/settings", strings.NewReader(tt.body))
+			resp := httptest.NewRecorder()
+			handler.PatchAutomationSettings(resp, req)
+
+			require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+			require.Equal(t, tt.wantOpen, len(notices.List()) == 1)
 		})
 	}
 }

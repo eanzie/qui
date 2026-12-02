@@ -7,67 +7,44 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	qbt "github.com/autobrr/go-qbittorrent"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
 	"github.com/autobrr/qui/internal/fsops"
 	"github.com/autobrr/qui/internal/models"
-	"github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/internal/services/crossseedroute"
+	"github.com/autobrr/qui/internal/services/linktree"
 	"github.com/autobrr/qui/pkg/hardlinktree"
 	"github.com/autobrr/qui/pkg/reflinktree"
 )
 
-// linkModeResult represents the outcome of hardlink or reflink mode processing.
 type linkModeResult struct {
-	// Used indicates whether link mode was used for this cross-seed.
-	Used bool
-	// Success indicates the link mode completed successfully.
-	Success bool
-	// RequiresFullRecheck indicates that fallback to regular mode is allowed,
-	// but the regular add must only auto-resume after a full 100% recheck.
+	Used                bool
+	Success             bool
 	RequiresFullRecheck bool
-	// FallbackToRegular indicates link mode explicitly fell through to regular mode.
-	FallbackToRegular bool
-	// Result is the final InstanceCrossSeedResult when link mode is used.
-	// Only valid when Used is true.
-	Result InstanceCrossSeedResult
+	FallbackToRegular   bool
+	Result              InstanceCrossSeedResult
 }
 
-// linkMode lists everything that differs between hardlink and reflink mode.
-// processLinkMode is the one body behind both; see docs/adr/0006.
 type linkMode struct {
-	name    string
-	enabled func(*models.Instance) bool
-	// materialize creates the link tree. Reflink mode probes filesystem support
-	// first and returns *linkUnsupportedError when the probe fails.
-	materialize func(ctx context.Context, backend fsops.Backend, baseDir string, plan *hardlinktree.TreePlan) (*fsops.TreeCreateResult, error)
-	// poolMode is the persisted partial-pool mode value, kept apart from name so
-	// a display rename never changes a stored row.
-	poolMode string
-	// poolReplaceable allows the pool to replace placeholders that qBittorrent
-	// creates at paths missing before the add. Existing files stay protected.
-	poolReplaceable bool
-	// linkedPathsForResume hands the linked file set to the recheck-resume worker,
-	// which refuses to download into a linked file (ADR 0004). A reflink clone is
-	// copy-on-write, so reflink mode stays exempt.
-	linkedPathsForResume bool
-	// recoverMissingFilesWithResume lets the recheck-resume worker nudge a
-	// missingFiles torrent back to life.
+	name                          string
+	addedStatus, errorStatus      string
+	enabled                       func(*models.Instance) bool
+	poolMode                      string
+	poolReplaceable               bool
+	linkedPathsForResume          bool
 	recoverMissingFilesWithResume bool
-	// regularFallbackOnCreateError falls back to regular mode when the plan build
-	// or the tree creation fails. Reflink mode refuses regular fallback there so
-	// the add never lands inside the matched torrent's path.
-	regularFallbackOnCreateError bool
+	regularFallbackOnCreateError  bool
 }
 
 func (s *Service) processHardlinkMode(
 	ctx context.Context,
+	check PreAddCheck,
 	candidate CrossSeedCandidate,
 	torrentBytes []byte,
 	torrentHash string,
-	torrentHashV2 string,
 	torrentName string,
 	req *CrossSeedRequest,
 	matchedTorrent *qbt.Torrent,
@@ -76,14 +53,13 @@ func (s *Service) processHardlinkMode(
 	props *qbt.TorrentProperties,
 	baseCategory, crossCategory string,
 ) linkModeResult {
-	return s.processLinkMode(ctx, candidate, torrentBytes, torrentHash, torrentHashV2, torrentName, req,
+	return s.processLinkMode(ctx, check, candidate, torrentBytes, torrentHash, torrentName, req,
 		matchedTorrent, matchType, sourceFiles, candidateFiles, props, baseCategory, crossCategory,
 		linkMode{
-			name:    "hardlink",
-			enabled: func(instance *models.Instance) bool { return instance.UseHardlinks },
-			materialize: func(ctx context.Context, backend fsops.Backend, _ string, plan *hardlinktree.TreePlan) (*fsops.TreeCreateResult, error) {
-				return backend.HardlinkTree(ctx, plan)
-			},
+			name:                         "hardlink",
+			addedStatus:                  "added_hardlink",
+			errorStatus:                  "hardlink_error",
+			enabled:                      func(instance *models.Instance) bool { return instance.UseHardlinks },
 			poolMode:                     models.CrossSeedPartialPoolModeHardlink,
 			linkedPathsForResume:         true,
 			regularFallbackOnCreateError: true,
@@ -92,10 +68,10 @@ func (s *Service) processHardlinkMode(
 
 func (s *Service) processReflinkMode(
 	ctx context.Context,
+	check PreAddCheck,
 	candidate CrossSeedCandidate,
 	torrentBytes []byte,
 	torrentHash string,
-	torrentHashV2 string,
 	torrentName string,
 	req *CrossSeedRequest,
 	matchedTorrent *qbt.Torrent,
@@ -104,39 +80,17 @@ func (s *Service) processReflinkMode(
 	props *qbt.TorrentProperties,
 	baseCategory, crossCategory string,
 ) linkModeResult {
-	// A reflink clone is copy-on-write, so qBittorrent can repair bytes in the
-	// clone without touching the source. That is why reflink mode skips the
-	// linked-file resume gate and never falls back to regular mode on a create error.
-	return s.processLinkMode(ctx, candidate, torrentBytes, torrentHash, torrentHashV2, torrentName, req,
+	return s.processLinkMode(ctx, check, candidate, torrentBytes, torrentHash, torrentName, req,
 		matchedTorrent, matchType, sourceFiles, candidateFiles, props, baseCategory, crossCategory,
 		linkMode{
 			name:                          "reflink",
+			addedStatus:                   "added_reflink",
+			errorStatus:                   "reflink_error",
 			enabled:                       func(instance *models.Instance) bool { return instance.UseReflinks },
-			materialize:                   s.materializeReflink,
 			poolMode:                      models.CrossSeedPartialPoolModeReflink,
 			poolReplaceable:               true,
 			recoverMissingFilesWithResume: true,
 		})
-}
-
-// recheckPolicy keeps the link-mode recheck and completion decisions together so
-// hardlink and reflink mode cannot apply different safety rules to the same
-// candidate.
-type recheckPolicy struct {
-	requiresRecheck bool
-	requireComplete bool
-}
-
-// linkModeRecheckPolicy derives the shared hardlink/reflink safety policy. Extra
-// files need a paused add and a recheck, but may use the configured download
-// budget. Verification-required matches and disc layouts must also reach 100%.
-func linkModeRecheckPolicy(hasExtras, verifyBeforeSeed, discLayout bool) recheckPolicy {
-	requireComplete := verifyBeforeSeed || discLayout
-	requireRecheck := hasExtras || requireComplete
-	return recheckPolicy{
-		requiresRecheck: requireRecheck,
-		requireComplete: requireComplete,
-	}
 }
 
 func shouldWarnForReflinkCreateError(err error) bool {
@@ -153,94 +107,113 @@ func shouldWarnForReflinkCreateError(err error) bool {
 	return !joined
 }
 
-type linkUnsupportedError struct {
-	reason string
-}
-
-func (e *linkUnsupportedError) Error() string {
-	return e.reason
-}
-
-// materializeReflink owns the filesystem-dependent support probe and clone
-// operation so link-mode policy tests can exercise the portable code around it.
-func (s *Service) materializeReflink(ctx context.Context, backend fsops.Backend, baseDir string, plan *hardlinktree.TreePlan) (*fsops.TreeCreateResult, error) {
-	if s.reflinkMaterializer != nil {
-		return s.reflinkMaterializer(ctx, baseDir, plan)
+func linkSources(d fsops.PathDialect, pairs []catalogFilePair, toLink []hardlinktree.TorrentFile, existing []hardlinktree.ExistingFile) ([]linktree.Link, error) {
+	if len(pairs) > 0 {
+		return catalogLinks(d, pairs, existing)
 	}
-
-	supported, reason, err := backend.SupportsReflink(ctx, baseDir)
+	matched, err := hardlinktree.MatchFiles(toLink, existing)
 	if err != nil {
-		supported, reason = false, err.Error()
+		return nil, err
 	}
-	if !supported {
-		return nil, &linkUnsupportedError{reason: reason}
+	links := make([]linktree.Link, 0, len(matched))
+	for _, m := range matched {
+		links = append(links, linktree.Link{TorrentPath: m.RelPath, SourcePath: m.AbsPath})
 	}
-	return backend.ReflinkTree(ctx, plan)
+	return links, nil
 }
 
-// processLinkMode attempts to add a cross-seed torrent by creating a linked
-// file tree that matches the incoming torrent's layout, which removes the need
-// for reuse+rename alignment.
-//
-// Returns Used=false if the mode is not applicable (disabled, instance lacks
-// local access, filesystem mismatch, etc). Returns Used=true with the final
-// result when the mode is attempted.
+type singleAddTorrent struct {
+	hash, name                 string
+	files                      qbt.TorrentFiles
+	trackerDomain, indexerName string
+}
+
+func (s *Service) planSingleAddTree(
+	ctx context.Context,
+	backend fsops.Backend,
+	instance *models.Instance,
+	candidate CrossSeedCandidate,
+	torrent singleAddTorrent,
+	toLink []hardlinktree.TorrentFile,
+	matchedFiles qbt.TorrentFiles,
+	savePath string,
+) (*linktree.TreePlan, error) {
+	d := backend.Paths()
+	existing := make([]hardlinktree.ExistingFile, 0, len(matchedFiles))
+	for _, f := range matchedFiles {
+		existing = append(existing, hardlinktree.ExistingFile{
+			AbsPath: d.Join(savePath, d.FromSlash(f.Name)),
+			RelPath: f.Name,
+			Size:    f.Size,
+		})
+	}
+	links, err := linkSources(d, candidate.filePairs, toLink, existing)
+	if err != nil {
+		return nil, &linktree.Error{Kind: linktree.InvalidPlan, Err: err}
+	}
+
+	torrentFiles := make([]string, 0, len(torrent.files))
+	for _, f := range torrent.files {
+		torrentFiles = append(torrentFiles, f.Name)
+	}
+	cfg, _ := linktree.ConfigOf(instance)
+	var trackerFolder string
+	if cfg.Preset == linktree.PresetByTracker {
+		trackerFolder = linktree.TrackerFolderName(ctx, s.trackerCustomizationStore, torrent.trackerDomain, torrent.indexerName)
+	}
+	_, receiverName := candidate.receiver()
+	return linktree.Plan(ctx, linktree.Request{
+		Backend:        backend,
+		Config:         cfg,
+		TrackerFolder:  trackerFolder,
+		InstanceFolder: receiverName,
+		Torrent:        linktree.Torrent{InfoHash: torrent.hash, Name: torrent.name, Files: torrentFiles},
+		Links:          links,
+	})
+}
+
 func (s *Service) processLinkMode(
 	ctx context.Context,
+	check PreAddCheck,
 	candidate CrossSeedCandidate,
 	torrentBytes []byte,
 	torrentHash string,
-	torrentHashV2 string,
 	torrentName string,
 	req *CrossSeedRequest,
 	matchedTorrent *qbt.Torrent,
 	matchType string,
 	sourceFiles, candidateFiles qbt.TorrentFiles,
 	props *qbt.TorrentProperties,
-	_, crossCategory string, // baseCategory unused, crossCategory used for torrent options
+	_, crossCategory string,
 	mode linkMode,
 ) linkModeResult {
 	logPrefix := "[CROSSSEED] " + mode.name + " mode: "
 
-	// failure is a Used=true result that stops the dispatcher from trying regular mode.
 	failure := func(status, message string) linkModeResult {
-		return linkModeResult{
-			Used: true,
-			Result: InstanceCrossSeedResult{
-				InstanceID:   candidate.InstanceID,
-				InstanceName: candidate.InstanceName,
-				Status:       status,
-				Message:      message,
-			},
-		}
+		return linkModeResult{Used: true, Result: candidate.newResult(status, message)}
 	}
-	linkError := func(message string) linkModeResult { return failure(mode.name+"_error", message) }
+	linkError := func(message string) linkModeResult { return failure(mode.errorStatus, message) }
 
-	// Get instance to check link settings (per-instance)
-	instance, err := s.instanceStore.Get(ctx, candidate.InstanceID)
-	if err != nil || instance == nil {
-		// If we can't get the instance, we can't check if the mode is enabled.
-		// This is not a link error, just return linkModeResult{}
+	var instance *models.Instance
+	var err error
+	if candidate.route != nil {
+		instance = candidate.route.source
+	} else if instance, err = s.instanceStore.Get(ctx, candidate.InstanceID); err != nil || instance == nil {
 		return linkModeResult{}
 	}
 
-	// Check if the mode is disabled for this instance - only case where we return linkModeResult{}
 	if !mode.enabled(instance) {
 		return linkModeResult{}
 	}
 
-	// Reject unsafe paths before any error can fall back to regular mode.
 	for _, file := range candidateFiles {
 		if _, ok := safeTorrentRelativeFilePath(file.Name); !ok {
 			return linkError(fmt.Sprintf("Unsafe candidate file path: %q", file.Name))
 		}
 	}
 
-	// From here on, link mode is ENABLED
-	// Check if fallback is enabled - if so, errors return linkModeResult{} instead of <mode>_error
-	fallbackEnabled := instance.FallbackToRegularMode
+	fallbackEnabled := instance.FallbackToRegularMode && candidate.route == nil
 
-	// Helper to handle errors based on fallback setting
 	handleError := func(message string) linkModeResult {
 		if fallbackEnabled {
 			log.Info().
@@ -275,20 +248,29 @@ func (s *Service) processLinkMode(
 		handlePlanError, handleCreateError = handleError, handleFullRecheckFallback
 	}
 
-	// Build LINKABLE source files list. The selector keeps rename-friendly
-	// matching for content files but does not materialize sidecars on size alone.
-	// Files omitted by the selector will be downloaded by qBittorrent after recheck.
 	candidateTorrentFilesToLink := selectExistingSourceFiles(sourceFiles, candidateFiles)
+	if len(candidate.filePairs) > 0 {
+		candidateTorrentFilesToLink = make([]hardlinktree.TorrentFile, 0, len(candidate.filePairs))
+		for _, pair := range candidate.filePairs {
+			candidateTorrentFilesToLink = append(candidateTorrentFilesToLink, hardlinktree.TorrentFile{Path: pair.sourcePath, Size: sourceFiles[pair.sourceIndex].Size})
+		}
+	}
 	hasExtras := hasUnmaterializedSourceFiles(sourceFiles, candidateTorrentFilesToLink)
-	verifyBeforeSeed := candidateRequiresVerification(candidate, matchedTorrent.Hash, req)
-
-	// Early guard: if SkipRecheck is enabled and we have extras, or the match must
-	// be verified first, skip before any plan building
-	if req.SkipRecheck && (hasExtras || verifyBeforeSeed) {
-		return failure("skipped_recheck", skippedRecheckMessage)
+	addPolicy := PolicyForSourceFiles(sourceFiles)
+	facts := AddFacts{
+		LinkTree:            true,
+		PendingFiles:        hasExtras,
+		DiscMarker:          addPolicy.DiscMarker,
+		Verify:              verifyReason(candidate, matchedTorrent.Hash, req),
+		RecoverMissingFiles: mode.recoverMissingFilesWithResume,
+		SkipRecheck:         req.SkipRecheck,
+		SkipAutoResume:      req.SkipAutoResume,
 	}
 
-	// Validate base directory is configured (reflink mode reuses the hardlink base dir)
+	if v := facts.Verdict(); v.Refused {
+		return failure(v.Status, v.Message)
+	}
+
 	if instance.HardlinkBaseDir == "" {
 		log.Warn().
 			Int("instanceID", candidate.InstanceID).
@@ -296,16 +278,14 @@ func (s *Service) processLinkMode(
 		return handleError(mode.name + " mode enabled but base directory is not configured")
 	}
 
-	// Verify qui may write link trees on the instance
 	if !models.FilesystemCapabilitiesOf(instance).Write {
 		log.Warn().
 			Int("instanceID", candidate.InstanceID).
 			Str("instanceName", candidate.InstanceName).
-			Msg(logPrefix + "enabled but instance lacks local filesystem access")
-		return handleError(fmt.Sprintf("Instance '%s' does not have local filesystem access enabled", candidate.InstanceName))
+			Msg(logPrefix + "enabled but instance lacks filesystem write access")
+		return handleError(fmt.Sprintf("Instance '%s' does not have filesystem write access", candidate.InstanceName))
 	}
 
-	// Need a valid file path from matched torrent to check filesystem
 	if len(candidateFiles) == 0 {
 		return handleError("No candidate files available for " + mode.name + " matching")
 	}
@@ -332,57 +312,16 @@ func (s *Service) processLinkMode(
 			Msg(logPrefix + "skipping below-threshold match before add")
 		return failure("below_threshold", message)
 	}
-	resumeBudget := s.resumeBudgetBytes(ctx)
 
-	backend, err := s.getBackendForInstance(ctx, candidate.InstanceID, models.CapabilityWrite)
-	if err != nil {
+	var backend fsops.Backend
+	if candidate.route != nil {
+		backend = candidate.route.backend
+	} else if backend, err = s.getBackendForInstance(ctx, candidate.InstanceID, models.CapabilityWrite); err != nil {
 		return handleError(fmt.Sprintf("no filesystem backend: %v", err))
 	}
 	d := backend.Paths()
 
-	// Pick an actual matched file when available so symlinked file sources are
-	// resolved before choosing the link base directory.
-	existingFilePath, ok := matchedFilesystemProbePath(ctx, backend, matchedTorrent, props, candidateFiles)
-	if !ok {
-		log.Warn().
-			Int("instanceID", candidate.InstanceID).
-			Str("matchedHash", matchedTorrent.Hash).
-			Msg(logPrefix + "no content path or save path available")
-		return handleError("No content path or save path available for matched torrent")
-	}
-
-	// Link mode always uses Original layout to match the incoming torrent's structure exactly.
-	// We'll also set contentLayout=Original when adding the torrent to qBittorrent to avoid
-	// double-folder nesting issues when the instance default is Subfolder.
-	layout := hardlinktree.LayoutOriginal
-
-	// Build ALL source files list (for destDir calculation - reflects full torrent structure)
-	candidateTorrentFilesAll := make([]hardlinktree.TorrentFile, 0, len(sourceFiles))
-	for _, f := range sourceFiles {
-		candidateTorrentFilesAll = append(candidateTorrentFilesAll, hardlinktree.TorrentFile{
-			Path: f.Name,
-			Size: f.Size,
-		})
-	}
-
-	// Extract incoming tracker domain from torrent bytes (for "by-tracker" preset)
-	incomingTrackerDomain := ParseTorrentAnnounceDomain(torrentBytes)
-
-	// Build existing files list (all files on disk from matched torrent).
-	// We pass all existing files to BuildPlan so it can use path/name matching
-	// to select the correct source file for each target.
-	existingFiles := make([]hardlinktree.ExistingFile, 0, len(candidateFiles))
-	for _, f := range candidateFiles {
-		existingFiles = append(existingFiles, hardlinktree.ExistingFile{
-			AbsPath: d.Join(props.SavePath, d.FromSlash(f.Name)),
-			RelPath: f.Name,
-			Size:    f.Size,
-		})
-	}
-
-	addPolicy := PolicyForSourceFiles(sourceFiles)
-	recheckPolicy := linkModeRecheckPolicy(hasExtras, verifyBeforeSeed, addPolicy.DiscLayout)
-	pooledCompletion := s.partialPoolAdmissionEnabled(ctx, instance, hasExtras, req, recheckPolicy.requireComplete)
+	pooledCompletion := candidate.route == nil && s.partialPool.joinEnabled(ctx, instance, hasExtras, req, facts.Verify != VerifyNone || addPolicy.DiscLayout)
 	var poolDescriptors []partialPoolFileDescriptor
 	var poolDescriptorErr error
 	var poolReplaceablePaths map[string]struct{}
@@ -390,81 +329,91 @@ func (s *Service) processLinkMode(
 		_, _, _, poolDescriptors, poolDescriptorErr = partialPoolParsedIdentity(torrentBytes)
 	}
 
-	// The destination dir, the plan, and the category save path must all come
-	// from the base dir whose tree was created.
-	var (
-		selectedBaseDir, destDir string
-		plan                     *hardlinktree.TreePlan
-		planErr                  error
-		created                  *fsops.TreeCreateResult
-	)
-	err = LinkIntoMatchingBaseDir(ctx, instance.HardlinkBaseDir, existingFilePath, backend, func(baseDir string) error {
-		selectedBaseDir = baseDir
-		// Build destination directory based on preset and torrent structure
-		destDir = s.buildHardlinkDestDir(ctx, d, instance, baseDir, torrentHash, torrentName, candidate, incomingTrackerDomain, req, candidateTorrentFilesAll)
-		// Build link tree plan with only the linkable files
-		plan, planErr = hardlinktree.BuildPlan(d, candidateTorrentFilesToLink, existingFiles, layout, torrentName, destDir)
-		if planErr != nil {
-			return planErr
-		}
-		// Materialize only after the coverage and plan gates so clearly invalid
-		// partial matches are skipped before probing filesystem capabilities.
-		var materializeErr error
-		created, materializeErr = mode.materialize(ctx, backend, baseDir, plan)
-		return materializeErr
-	})
-	if errors.Is(err, ErrNoMatchingBaseDir) {
-		log.Warn().
+	const planFailed = "failed to build plan, aborting"
+	logLinkError := func(level zerolog.Level, err error, what string) {
+		log.WithLevel(level).
 			Err(err).
+			Int("instanceID", candidate.InstanceID).
+			Str("torrentName", torrentName).
 			Str("configuredDirs", instance.HardlinkBaseDir).
-			Str("existingPath", existingFilePath).
-			Msg(logPrefix + "no suitable base directory found")
-		return handleFullRecheckFallback(fmt.Sprintf("No suitable base directory: %v", err))
-	}
-	if planErr != nil {
-		log.Error().
-			Err(planErr).
-			Int("instanceID", candidate.InstanceID).
-			Str("torrentName", torrentName).
-			Str("destDir", destDir).
-			Msg(logPrefix + "failed to build plan, aborting")
-		return handlePlanError(fmt.Sprintf("Failed to build %s plan: %v", mode.name, planErr))
-	}
-	if unsupportedErr, ok := errors.AsType[*linkUnsupportedError](err); ok {
-		log.Warn().
-			Str("reason", unsupportedErr.reason).
-			Str("baseDir", selectedBaseDir).
-			Msg(logPrefix + "filesystem does not support " + mode.name)
-		return handleFullRecheckFallback(mode.name + " not supported: " + unsupportedErr.reason)
-	}
-	if err != nil {
-		logEvent := log.Error()
-		if shouldWarnForReflinkCreateError(err) {
-			logEvent = log.Warn()
-		}
-		logEvent.
-			Err(err).
-			Int("instanceID", candidate.InstanceID).
-			Str("torrentName", torrentName).
-			Str("destDir", destDir).
-			Msg(logPrefix + "failed to create link tree, aborting")
-		handle := handleCreateError
-		if errors.Is(err, hardlinktree.ErrTargetExists) {
-			// The target dir already holds a file: a crashed earlier run or a
-			// second tracker sharing the link path. Falling back would add the
-			// torrent in regular mode inside the matched torrent's path and leave
-			// the partial tree, so refuse and let the user clean up (#2942).
-			handle = handleMaterializationError
-		}
-		return handle(fmt.Sprintf("Failed to create %s tree: %v", mode.name, err))
+			Msg(logPrefix + what)
 	}
 
-	// Ensure cross-seed category exists with the correct save path derived from
-	// the base directory and directory preset, rather than the matched torrent's save path.
+	plan, err := s.planSingleAddTree(ctx, backend, instance, candidate, singleAddTorrent{
+		hash:          torrentHash,
+		name:          torrentName,
+		files:         sourceFiles,
+		trackerDomain: ParseTorrentAnnounceDomain(torrentBytes),
+		indexerName:   req.IndexerName,
+	}, candidateTorrentFilesToLink, candidateFiles, props.SavePath)
+	var tree *linktree.Tree
+	if err == nil {
+		tree, err = plan.Create(ctx)
+	}
+	if treeErr, failed := errors.AsType[*linktree.Error](err); failed {
+		message := fmt.Sprintf("Failed to create %s tree: %v", mode.name, treeErr.Err)
+		handle, level, what := handleCreateError, zerolog.ErrorLevel, "failed to create link tree, aborting"
+		switch treeErr.Kind {
+		case linktree.NoBaseDir:
+			message, handle = fmt.Sprintf("No suitable base directory: %v", treeErr.Err), handleFullRecheckFallback
+			level, what = zerolog.WarnLevel, "no suitable base directory found"
+		case linktree.NotSupported:
+			message, handle = fmt.Sprintf("%s not supported: %v", mode.name, treeErr.Err), handleFullRecheckFallback
+			level, what = zerolog.WarnLevel, "filesystem does not support "+mode.name
+		case linktree.InvalidPlan:
+			message, handle, what = fmt.Sprintf("Failed to build %s plan: %v", mode.name, treeErr.Err), handlePlanError, planFailed
+		case linktree.ConnectionLost:
+			handle = linkError
+		default:
+			if shouldWarnForReflinkCreateError(treeErr.Err) {
+				level = zerolog.WarnLevel
+			}
+		}
+		if treeErr.Partial {
+			message += "; a partial link tree can remain in " + treeErr.Dir
+			handle = linkError
+		}
+		if errors.Is(treeErr.Err, hardlinktree.ErrTargetExists) {
+			handle = handleMaterializationError
+		}
+		logLinkError(level, err, what)
+		return handle(message)
+	}
+
+	rollback := func() {
+		if rollbackErr := tree.Rollback(ctx); rollbackErr != nil {
+			log.Warn().
+				Err(rollbackErr).
+				Str("destDir", tree.SavePath).
+				Msg(logPrefix + "failed to rollback link tree")
+		}
+	}
+
+	savePath := tree.SavePath
+	if candidate.route != nil {
+		var mapped bool
+		if savePath, mapped = crossseedroute.ToCrossSeed(d, candidate.route.rows, tree.BaseDir, tree.SavePath); !mapped {
+			rollback()
+			err := fmt.Errorf("the cross-seed route has no row for base folder %s", tree.BaseDir)
+			logLinkError(zerolog.ErrorLevel, err, planFailed)
+			return handlePlanError(fmt.Sprintf("Failed to build %s plan: %v", mode.name, err))
+		}
+		if status, message := s.checkVisible(ctx, candidate.route, d, tree.BaseDir, tree.Files[0].LinkPath); status != "" {
+			rollback()
+			log.Warn().
+				Int("instanceID", candidate.InstanceID).
+				Str("torrentName", torrentName).
+				Str("reason", message).
+				Msg(logPrefix + "routed add stopped by the visibility check")
+			return failure(status, message)
+		}
+	}
+
 	categoryCreationFailed := false
 	if crossCategory != "" {
-		categorySavePath := s.buildCategorySavePath(ctx, d, instance, selectedBaseDir, incomingTrackerDomain, candidate, req)
-		if _, err := s.ensureCrossCategory(ctx, candidate.InstanceID, crossCategory, categorySavePath, false); err != nil {
+		categorySavePath := linkCategorySavePath(d, tree, candidate.route)
+		receiverID, _ := candidate.receiver()
+		if _, err := s.ensureCrossCategory(ctx, receiverID, crossCategory, categorySavePath, false); err != nil {
 			log.Warn().Err(err).
 				Str("category", crossCategory).
 				Str("savePath", categorySavePath).
@@ -474,37 +423,30 @@ func (s *Service) processLinkMode(
 		}
 	}
 
+	createdFiles := 0
+	for _, f := range tree.Files {
+		if f.Created {
+			createdFiles++
+		}
+	}
 	log.Info().
 		Int("instanceID", candidate.InstanceID).
 		Str("torrentName", torrentName).
-		Str("destDir", destDir).
-		Int("fileCount", len(plan.Files)).
+		Str("destDir", tree.SavePath).
+		Int("fileCount", len(tree.Files)).
+		Int("skippedExists", len(tree.Files)-createdFiles).
 		Msg(logPrefix + "created link tree")
 
 	if pooledCompletion && poolDescriptorErr == nil && mode.poolReplaceable {
-		poolReplaceablePaths = partialPoolReplaceableTargets(plan.RootDir, poolDescriptors)
+		poolReplaceablePaths = partialPoolReplaceableTargets(tree.SavePath, poolDescriptors)
 	}
 
-	// Build options for adding torrent
-	options := make(map[string]string)
-
-	// Set category if available
-	if crossCategory != "" {
-		options["category"] = crossCategory
+	placement := AddPlacement{
+		SavePath:      savePath,
+		Category:      crossCategory,
+		Tags:          buildCrossSeedTags(req.Tags, matchedTorrent.Tags, req.InheritSourceTags),
+		ContentLayout: "Original",
 	}
-
-	// Set tags
-	finalTags := buildCrossSeedTags(req.Tags, matchedTorrent.Tags, req.InheritSourceTags)
-	if len(finalTags) > 0 {
-		options["tags"] = strings.Join(finalTags, ",")
-	}
-
-	// Link mode: files are pre-created, so use savepath pointing to tree root
-	// Force contentLayout=Original to match the link tree layout exactly
-	// and avoid double-folder nesting when instance default is Subfolder
-	options["autoTMM"] = "false"
-	options["savepath"] = plan.RootDir
-	options["contentLayout"] = "Original"
 
 	if addPolicy.DiscLayout {
 		log.Info().
@@ -515,39 +457,10 @@ func (s *Service) processLinkMode(
 			Msg(logPrefix + "disc layout detected - torrent will be added paused and only resumed after full recheck")
 	}
 
-	if req.SkipRecheck && addPolicy.DiscLayout {
-		return failure("skipped_recheck", skippedRecheckMessage)
-	}
-
-	// Handle skip_checking and pause behavior based on extras:
-	// - No extras: skip_checking=true, start immediately (100% complete)
-	// - With extras: skip_checking=true, add paused, then recheck to find missing pieces
-	// - Verify-before-seed matches (title rescue, relaxed season/episode/group): same as extras
-	// - Disc layout: policy will override to paused via ApplyToAddOptions
-	options["skip_checking"] = "true"
-	switch {
-	case recheckPolicy.requiresRecheck:
-		// With extras, or a match that must be verified first: add paused, then
-		// trigger recheck.
-		options["stopped"] = "true"
-		options["paused"] = "true"
-	case req.SkipAutoResume:
-		// No extras but user wants paused
-		options["stopped"] = "true"
-		options["paused"] = "true"
-	default:
-		// No extras: start immediately
-		options["stopped"] = "false"
-		options["paused"] = "false"
-	}
-
-	// Apply add policy (e.g., disc layout forces paused)
-	addPolicy.ApplyToAddOptions(options)
-
 	log.Debug().
 		Int("instanceID", candidate.InstanceID).
 		Str("torrentName", torrentName).
-		Str("savepath", plan.RootDir).
+		Str("savepath", savePath).
 		Str("category", crossCategory).
 		Bool("hasExtras", hasExtras).
 		Bool("discLayout", addPolicy.DiscLayout).
@@ -555,63 +468,61 @@ func (s *Service) processLinkMode(
 		Int("totalFiles", totalFiles).
 		Msg(logPrefix + "adding torrent")
 
-	// Add the torrent
-	addResponse, err := s.syncManager.AddTorrent(ctx, candidate.InstanceID, torrentBytes, options)
-	if err != nil {
-		// Rollback only what this attempt created: the destination can be shared
-		// with an earlier successful add for the same release (discussion #2282).
-		// WithoutCancel: a cancelled run must still roll back its partial tree.
-		if rollbackErr := backend.RemoveTree(context.WithoutCancel(ctx), created); rollbackErr != nil {
-			log.Warn().
-				Err(rollbackErr).
-				Str("destDir", destDir).
-				Msg(logPrefix + "failed to rollback link tree")
-		}
-		log.Error().
-			Err(err).
-			Int("instanceID", candidate.InstanceID).
-			Str("torrentName", torrentName).
-			Int("rolledBackFiles", len(created.Files)).
-			Msg(logPrefix + "failed to add torrent, aborting")
-		return handleError(fmt.Sprintf("Failed to add torrent: %v", err))
+	facts.PoolMember = pooledCompletion
+	if mode.linkedPathsForResume {
+		facts.LinkedPaths = linkedTreePaths(candidateTorrentFilesToLink)
 	}
-	var addedTorrentIDs []string
-	if addResponse != nil {
-		addedTorrentIDs = append([]string(nil), addResponse.AddedTorrentIds...)
-	}
-
 	var pooledMember *models.CrossSeedPartialPoolMember
 	var poolRegistrationErr error
-	if pooledCompletion {
-		if poolDescriptorErr != nil {
-			poolRegistrationErr = fmt.Errorf("describe partial pool files: %w", poolDescriptorErr)
-		} else {
-			_, pooledMember, poolRegistrationErr = s.registerPartialPoolAdmission(
-				ctx,
-				candidate,
-				torrentBytes,
-				addedTorrentIDs,
-				req,
-				matchedTorrent,
-				mode.poolMode,
-				plan.RootDir,
-				candidateTorrentFilesToLink,
-				poolReplaceablePaths,
-				poolDescriptors,
-			)
-		}
-	}
-	if poolRegistrationErr != nil {
-		poolRegistrationErr = fmt.Errorf("register partial pool admission: %w", poolRegistrationErr)
-		log.Warn().
-			Err(poolRegistrationErr).
-			Str("mode", mode.poolMode).
+	added := s.adder.Add(ctx, AddRequest{
+		Check:     check,
+		Torrent:   torrentBytes,
+		Facts:     facts,
+		Placement: placement,
+		AfterAdd: func(ctx context.Context, addedTorrentIDs []string) (string, bool) {
+			if !pooledCompletion {
+				return "", true
+			}
+			if poolDescriptorErr != nil {
+				poolRegistrationErr = fmt.Errorf("describe partial pool files: %w", poolDescriptorErr)
+			} else {
+				_, pooledMember, poolRegistrationErr = s.partialPool.join(
+					ctx,
+					candidate,
+					torrentBytes,
+					addedTorrentIDs,
+					req,
+					matchedTorrent,
+					mode.poolMode,
+					tree.SavePath,
+					candidateTorrentFilesToLink,
+					poolReplaceablePaths,
+					poolDescriptors,
+				)
+			}
+			if poolRegistrationErr != nil {
+				poolRegistrationErr = fmt.Errorf("register partial pool admission: %w", poolRegistrationErr)
+				log.Warn().
+					Err(poolRegistrationErr).
+					Str("mode", mode.poolMode).
+					Int("instanceID", candidate.InstanceID).
+					Str("torrentHash", torrentHash).
+					Msg("[CROSSSEED] Partial pool registration failed after qBittorrent add")
+			}
+			return "", poolRegistrationErr == nil
+		},
+	})
+	if added.Outcome == AddRefused {
+		rollback()
+		log.Error().
+			Str("reason", added.Message).
 			Int("instanceID", candidate.InstanceID).
-			Str("torrentHash", torrentHash).
-			Msg("[CROSSSEED] Partial pool registration failed after qBittorrent add")
+			Str("torrentName", torrentName).
+			Int("rolledBackFiles", createdFiles).
+			Msg(logPrefix + "failed to add torrent, aborting")
+		return handleError(added.Message)
 	}
 
-	// Build result message
 	var statusMsg string
 	switch {
 	case categoryCreationFailed:
@@ -621,71 +532,11 @@ func (s *Service) processLinkMode(
 	default:
 		statusMsg = fmt.Sprintf("Added via %s mode (match: %s, files: %d/%d)", mode.name, matchType, linkedFiles, totalFiles)
 	}
-	if addPolicy.DiscLayout {
-		statusMsg += addPolicy.StatusSuffix()
+	statusMsg += added.Message
+	if added.Outcome == AddPooled {
+		s.partialPool.wake(partialPoolWake{poolID: pooledMember.PoolID})
+		statusMsg += " - pooled completion pending"
 	}
-
-	// Handle recheck and auto-resume when extras exist, or disc layout or the
-	// search decision requires verification
-	if recheckPolicy.requiresRecheck {
-		switch {
-		case poolRegistrationErr != nil:
-		case pooledMember != nil:
-			s.signalPartialPoolWake(partialPoolWake{poolID: pooledMember.PoolID})
-			statusMsg += " - pooled completion pending"
-		default:
-			recheckHashes := []string{torrentHash}
-			if torrentHashV2 != "" && !strings.EqualFold(torrentHash, torrentHashV2) {
-				recheckHashes = append(recheckHashes, torrentHashV2)
-			}
-
-			// Trigger recheck so qBittorrent discovers which pieces are present (linked)
-			// and which are missing (extras to download)
-			recheckCtx := qbittorrent.WithPostAddBulkActionRetry(ctx)
-			recheckErr := s.syncManager.BulkAction(recheckCtx, candidate.InstanceID, recheckHashes, "recheck")
-			switch {
-			case recheckErr != nil:
-				log.Warn().
-					Err(recheckErr).
-					Int("instanceID", candidate.InstanceID).
-					Str("torrentHash", torrentHash).
-					Msg(logPrefix + "failed to trigger recheck after add")
-				statusMsg += " - recheck failed, manual intervention required"
-			case req.SkipAutoResume:
-				statusMsg += s.titleRescueMonitorSuffix(candidate.titleRescue, candidate.InstanceID, torrentHash)
-				// User requested to skip auto-resume - leave paused after recheck
-				log.Debug().
-					Int("instanceID", candidate.InstanceID).
-					Str("torrentHash", torrentHash).
-					Msg(logPrefix + "skipping auto-resume per user settings")
-				statusMsg += " - auto-resume skipped per settings"
-			default:
-				// Queue for background resume - worker will resume when recheck completes within budget
-				log.Debug().
-					Int("instanceID", candidate.InstanceID).
-					Str("torrentHash", torrentHash).
-					Int("extraFiles", totalFiles-linkedFiles).
-					Msg(logPrefix + "queuing torrent for recheck resume")
-				var linkedPaths map[string]struct{}
-				if mode.linkedPathsForResume {
-					linkedPaths = linkedTreePaths(candidateTorrentFilesToLink)
-				}
-				queueErr := error(nil)
-				switch {
-				case verifyBeforeSeed:
-					queueErr = s.queueVerificationRecheckResume(candidate.InstanceID, torrentHash)
-				case recheckPolicy.requireComplete:
-					queueErr = s.queueRecheckResumeWithBudget(candidate.InstanceID, torrentHash, 0, false, linkedPaths)
-				default:
-					queueErr = s.queueRecheckResumeWithBudget(candidate.InstanceID, torrentHash, resumeBudget, mode.recoverMissingFilesWithResume, linkedPaths)
-				}
-				if queueErr != nil {
-					statusMsg += " - auto-resume queue full, manual resume required"
-				}
-			}
-		}
-	}
-	// Add note about low completion behavior
 	if hasExtras {
 		statusMsg += " (below threshold = remains paused for manual review)"
 	}
@@ -693,29 +544,20 @@ func (s *Service) processLinkMode(
 		statusMsg += fmt.Sprintf(" - qBittorrent added torrent, but pooled registration failed: %v; torrent remains stopped for manual intervention", poolRegistrationErr)
 	}
 
-	s.runPostInjectionHooks(ctx, candidate.InstanceID, torrentHash)
 	success := poolRegistrationErr == nil
-	status := "added_" + mode.name
+	status := mode.addedStatus
 	if !success {
 		status = partialPoolRegistrationErrorStatus
 	}
 
-	return linkModeResult{
-		Used:    true,
-		Success: success,
-		Result: InstanceCrossSeedResult{
-			InstanceID:         candidate.InstanceID,
-			InstanceName:       candidate.InstanceName,
-			Success:            success,
-			Status:             status,
-			Message:            statusMsg,
-			partialPoolPending: pooledMember != nil,
-			MatchedTorrent: &MatchedTorrent{
-				Hash:     matchedTorrent.Hash,
-				Name:     matchedTorrent.Name,
-				Progress: matchedTorrent.Progress,
-				Size:     matchedTorrent.Size,
-			},
-		},
+	result := candidate.newResult(status, statusMsg)
+	result.Success = success
+	result.partialPoolPending = pooledMember != nil
+	result.MatchedTorrent = &MatchedTorrent{
+		Hash:     matchedTorrent.Hash,
+		Name:     matchedTorrent.Name,
+		Progress: matchedTorrent.Progress,
+		Size:     matchedTorrent.Size,
 	}
+	return linkModeResult{Used: true, Success: success, Result: result}
 }

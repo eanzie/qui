@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,230 +17,221 @@ import (
 	"github.com/autobrr/qui/pkg/hardlink"
 )
 
-// mediaExtensions defines common video/audio file extensions to scan.
 var mediaExtensions = map[string]struct{}{
-	// Video
 	".mkv": {}, ".mp4": {}, ".avi": {}, ".m4v": {}, ".wmv": {}, ".mov": {},
 	".ts": {}, ".m2ts": {}, ".vob": {}, ".mpg": {}, ".mpeg": {}, ".webm": {}, ".flv": {},
-	// Audio
 	".flac": {}, ".mp3": {}, ".wav": {}, ".aac": {}, ".ogg": {}, ".m4a": {},
 	".wma": {}, ".ape": {}, ".alac": {}, ".dsd": {}, ".dsf": {}, ".dff": {},
-	// Common torrent extras (often included in releases)
 	".nfo": {}, ".sfv": {}, ".srt": {}, ".sub": {}, ".idx": {}, ".ass": {}, ".ssa": {},
 }
 
-// discLayoutMarkers identifies disc-layout directories.
 var discLayoutMarkers = map[string]struct{}{
-	"bdmv":     {}, // Blu-ray
-	"video_ts": {}, // DVD
-	"audio_ts": {}, // DVD Audio
+	"bdmv":     {},
+	"video_ts": {},
+	"audio_ts": {},
 }
 
-// ScannedFile represents a file found during directory scanning.
 type ScannedFile struct {
-	Path      string          // Absolute path to the file
-	RelPath   string          // Relative path from searchee root
-	Size      int64           // File size in bytes
-	ModTime   time.Time       // Modification time
-	FileID    hardlink.FileID // Platform-specific file identifier
-	LinkCount uint64          // Hardlink count
-	HasLinks  bool            // True if file has multiple hardlinks (count > 1)
+	Path      string
+	RelPath   string
+	Size      int64
+	ModTime   time.Time
+	FileID    hardlink.FileID
+	LinkCount uint64
+	HasLinks  bool
 }
 
-// Searchee represents a unit to search for on indexers (folder or single file).
 type Searchee struct {
-	Name   string         // Release name (folder or file base name)
-	Path   string         // Absolute path to the searchee root
-	Files  []*ScannedFile // Files in this searchee
-	IsDisc bool           // True if this is a disc-layout folder
+	Name   string
+	Path   string
+	Files  []*ScannedFile
+	IsDisc bool
 }
 
-// ScanResult holds the results of a directory scan.
 type ScanResult struct {
-	Searchees    []*Searchee // Searchees found
-	TotalFiles   int         // Total media files found
-	TotalSize    int64       // Total size in bytes
-	SkippedFiles int         // Files skipped (already seeding, etc.)
+	Searchees    []*Searchee
+	TotalFiles   int
+	TotalSize    int64
+	SkippedFiles int
 }
 
-// Scanner walks directories and collects media files into searchees.
 type Scanner struct {
 	backend fsops.Backend
 
-	// Identities of files already seeding, for skipping them.
 	seenFileIDs *seedingIndex
+	ignorePaths []string
 }
 
-// NewScanner creates a new directory scanner.
 func NewScanner(backend fsops.Backend) *Scanner {
 	return &Scanner{backend: backend, seenFileIDs: &seedingIndex{}}
 }
 
-// SetFileIDIndex sets the FileID index for detecting already-seeding files.
 func (s *Scanner) SetFileIDIndex(index *seedingIndex) {
 	s.seenFileIDs = index
 }
 
-// ScanDirectory walks a directory and returns searchees.
-func (s *Scanner) ScanDirectory(ctx context.Context, rootPath string) (*ScanResult, error) {
-	result := &ScanResult{}
-	rootPath = s.backend.Paths().Clean(rootPath)
+type rootEntry struct {
+	searchee *Searchee
+	failed   bool
+	symlink  bool
+}
 
-	dirEntries, err := s.backend.ReadDir(ctx, rootPath)
+func (s *Scanner) ScanDirectory(ctx context.Context, rootPath string) (*ScanResult, error) {
+	d := s.backend.Paths()
+	rootPath = d.Clean(rootPath)
+
+	walkCtx, cancelWalk := context.WithCancel(ctx)
+	ch, err := s.backend.WalkDir(walkCtx, rootPath, fsops.WalkOptions{
+		SkipHidden:  true,
+		IgnorePaths: s.ignorePaths,
+		WantFileID:  true,
+		FollowRoot:  true,
+	})
 	if err != nil {
+		cancelWalk()
 		return nil, fmt.Errorf("read directory %s: %w", rootPath, err)
 	}
-
-	for _, entry := range dirEntries {
-		if ctx.Err() != nil {
-			return result, fmt.Errorf("scan directory: %w", ctx.Err())
+	defer func() {
+		cancelWalk()
+		for range ch {
 		}
+	}()
 
-		if strings.HasPrefix(entry.Name, ".") {
+	var order []*rootEntry
+	byName := map[string]*rootEntry{}
+	for entry := range ch {
+		if entry.Path == rootPath {
+			if err := checkScanRoot(&entry, rootPath); err != nil {
+				return nil, err
+			}
 			continue
 		}
-
-		entryPath := s.backend.Paths().Join(rootPath, entry.Name)
-		s.processRootEntry(ctx, entry, entryPath, result)
-		if err := ctx.Err(); err != nil {
-			return result, fmt.Errorf("scan directory: %w", err)
+		if errors.Is(entry.Err, fsops.ErrConnectionLost) {
+			return nil, fmt.Errorf("scan directory: %w", entry.Err)
 		}
+
+		name, rest, nested := strings.Cut(entry.RelPath, d.Separator())
+		top, seen := byName[name]
+		if !seen {
+			top = newRootEntry(d, rootPath, name, &entry, nested)
+			byName[name] = top
+			if top != nil {
+				order = append(order, top)
+			}
+		}
+		switch {
+		case top == nil:
+		case entry.Err != nil:
+			if !errors.Is(entry.Err, fs.ErrPermission) {
+				top.failed = true
+			}
+		case nested:
+			top.add(&entry, rest, d)
+		}
+	}
+	if err := s.resolveRootSymlinks(ctx, order); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("scan directory: %w", err)
+	}
+
+	result := &ScanResult{}
+	for _, top := range order {
+		if top.failed {
+			continue
+		}
+		searchee := top.searchee
+		if !searchee.IsDisc {
+			searchee.Files = slices.Clone(slices.DeleteFunc(searchee.Files, func(f *ScannedFile) bool {
+				return !isMediaFile(d.Base(f.Path))
+			}))
+		}
+		if len(searchee.Files) == 0 {
+			continue
+		}
+		s.addSearchee(result, searchee)
 	}
 
 	return result, nil
 }
 
-// processRootEntry handles a single entry in the root directory.
-func (s *Scanner) processRootEntry(ctx context.Context, entry fsops.DirEntry, entryPath string, result *ScanResult) {
-	if entry.IsDir {
-		s.processDirEntry(ctx, entryPath, entry.Name, result)
-	} else if isMediaFile(entry.Name) {
-		s.processFileEntry(ctx, entryPath, result)
+func newRootEntry(d fsops.PathDialect, rootPath, name string, entry *fsops.WalkEntry, nested bool) *rootEntry {
+	if entry.IsDir || nested || entry.Err != nil {
+		return &rootEntry{searchee: &Searchee{Name: strings.Clone(name), Path: d.Join(rootPath, name)}}
 	}
+	if !isMediaFile(name) {
+		return nil
+	}
+	if entry.IsSymlink {
+		return &rootEntry{searchee: &Searchee{Path: entry.Path}, symlink: true}
+	}
+	if !entry.Mode.IsRegular() {
+		return nil
+	}
+	return &rootEntry{searchee: singleFileSearchee(entry.Path, name, &entry.LstatInfo)}
 }
 
-// processDirEntry scans a directory and adds it as a searchee.
-func (s *Scanner) processDirEntry(ctx context.Context, entryPath, name string, result *ScanResult) {
-	searchee, err := s.scanSearcheeDir(ctx, entryPath, name)
-	if err != nil || len(searchee.Files) == 0 {
+func (top *rootEntry) add(entry *fsops.WalkEntry, rest string, d fsops.PathDialect) {
+	if entry.IsDir && !strings.Contains(rest, d.Separator()) && isDiscLayoutMarker(rest) {
+		top.searchee.IsDisc = true
 		return
 	}
-
-	alreadySeeding, _ := s.CheckAlreadySeeding(searchee)
-	if alreadySeeding {
-		result.SkippedFiles += len(searchee.Files)
-	}
-
-	result.Searchees = append(result.Searchees, searchee)
-	if !alreadySeeding {
-		for _, f := range searchee.Files {
-			result.TotalFiles++
-			result.TotalSize += f.Size
-		}
-	}
-}
-
-// processFileEntry scans a single file and adds it as a searchee.
-func (s *Scanner) processFileEntry(ctx context.Context, entryPath string, result *ScanResult) {
-	searchee, err := s.scanSingleFile(ctx, entryPath)
-	if err != nil || searchee == nil {
+	if !entry.Mode.IsRegular() {
 		return
 	}
-
-	alreadySeeding, _ := s.CheckAlreadySeeding(searchee)
-	if alreadySeeding {
-		result.SkippedFiles++
-	}
-
-	result.Searchees = append(result.Searchees, searchee)
-	if !alreadySeeding {
-		result.TotalFiles++
-		result.TotalSize += searchee.Files[0].Size
-	}
-}
-
-// scanSearcheeDir scans a directory as a searchee using the backend's WalkDir.
-func (s *Scanner) scanSearcheeDir(ctx context.Context, dirPath, name string) (*Searchee, error) {
-	searchee := &Searchee{
-		Name:   name,
-		Path:   dirPath,
-		IsDisc: s.isDiscLayoutRoot(ctx, dirPath),
-	}
-
-	walkCtx, cancelWalk := context.WithCancel(ctx)
-	ch, err := s.backend.WalkDir(walkCtx, dirPath, fsops.WalkOptions{
-		SkipHidden: true,
-		WantFileID: true,
+	top.searchee.Files = append(top.searchee.Files, &ScannedFile{
+		Path:      entry.Path,
+		RelPath:   rest,
+		Size:      entry.Size,
+		ModTime:   entry.ModTime,
+		FileID:    entry.FileID,
+		LinkCount: entry.Nlinks,
+		HasLinks:  entry.Nlinks > 1,
 	})
-	if err != nil {
-		cancelWalk()
-		return nil, fmt.Errorf("walk directory %s: %w", dirPath, err)
-	}
-	defer func() {
-		cancelWalk()
-		for range ch { //nolint:revive // drain channel to release the walk goroutine
-		}
-	}()
-
-	for entry := range ch {
-		if entry.Err != nil {
-			if errors.Is(entry.Err, fs.ErrPermission) {
-				continue
-			}
-			return nil, fmt.Errorf("walk entry %s: %w", entry.Path, entry.Err)
-		}
-
-		// Skip symlinks
-		if entry.IsSymlink {
-			continue
-		}
-
-		// Skip directories (WalkDir yields them for traversal, we only want files)
-		if entry.IsDir {
-			continue
-		}
-
-		// For non-disc layouts, only process media files
-		if !searchee.IsDisc && !isMediaFile(filepath.Base(entry.Path)) {
-			continue
-		}
-
-		relPath := entry.RelPath
-		if relPath == "" {
-			relPath = filepath.Base(entry.Path)
-		}
-
-		searchee.Files = append(searchee.Files, &ScannedFile{
-			Path:      entry.Path,
-			RelPath:   relPath,
-			Size:      entry.Size,
-			ModTime:   entry.ModTime,
-			FileID:    entry.FileID,
-			LinkCount: entry.Nlinks,
-			HasLinks:  entry.Nlinks > 1,
-		})
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("walk directory %s: %w", dirPath, err)
-	}
-
-	return searchee, nil
 }
 
-// scanSingleFile creates a searchee for a single file. Stat, not Lstat:
-// root-level symlinked media files are scanned via their target, unlike the
-// directory walk which skips links inside a searchee.
-func (s *Scanner) scanSingleFile(ctx context.Context, filePath string) (*Searchee, error) {
-	info, err := s.backend.Stat(ctx, filePath)
-	if err != nil {
-		return nil, fmt.Errorf("stat file %s: %w", filePath, err)
+func checkScanRoot(entry *fsops.WalkEntry, rootPath string) error {
+	if entry.Err != nil {
+		return fmt.Errorf("read directory %s: %w", rootPath, entry.Err)
+	}
+	if !entry.IsDir {
+		return fmt.Errorf("read directory %s: not a directory", rootPath)
+	}
+	return nil
+}
+
+func (s *Scanner) resolveRootSymlinks(ctx context.Context, order []*rootEntry) error {
+	var links []*rootEntry
+	var paths []string
+	for _, top := range order {
+		if top.symlink {
+			links = append(links, top)
+			paths = append(paths, top.searchee.Path)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
 	}
 
-	base := filepath.Base(filePath)
-	name := strings.TrimSuffix(base, filepath.Ext(base))
+	infos, errs := fsops.StatAll(ctx, s.backend, paths)
+	for i, top := range links {
+		if lost := lostConnectionErr(infos[i], errs[i]); lost != nil {
+			return fmt.Errorf("scan directory: %w", lost)
+		}
+		if errs[i] != nil || !infos[i].Mode.IsRegular() {
+			top.failed = true
+			continue
+		}
+		base := s.backend.Paths().Base(paths[i])
+		top.searchee = singleFileSearchee(paths[i], base, infos[i])
+	}
+	return nil
+}
 
+func singleFileSearchee(filePath, base string, info *fsops.LstatInfo) *Searchee {
 	return &Searchee{
-		Name: name,
+		Name: strings.TrimSuffix(base, filepath.Ext(base)),
 		Path: filePath,
 		Files: []*ScannedFile{{
 			Path:      filePath,
@@ -250,10 +242,21 @@ func (s *Scanner) scanSingleFile(ctx context.Context, filePath string) (*Searche
 			LinkCount: info.Nlinks,
 			HasLinks:  info.Nlinks > 1,
 		}},
-	}, nil
+	}
 }
 
-// CheckAlreadySeeding checks if a searchee's files are already being seeded.
+func (s *Scanner) addSearchee(result *ScanResult, searchee *Searchee) {
+	result.Searchees = append(result.Searchees, searchee)
+	if alreadySeeding, _ := s.CheckAlreadySeeding(searchee); alreadySeeding {
+		result.SkippedFiles += len(searchee.Files)
+		return
+	}
+	for _, f := range searchee.Files {
+		result.TotalFiles++
+		result.TotalSize += f.Size
+	}
+}
+
 func (s *Scanner) CheckAlreadySeeding(searchee *Searchee) (allSeeding bool, torrentHash string) {
 	if s.seenFileIDs.len() == 0 || len(searchee.Files) == 0 {
 		return false, ""
@@ -269,32 +272,16 @@ func (s *Scanner) CheckAlreadySeeding(searchee *Searchee) (allSeeding bool, torr
 		}
 	}
 
-	// All files must be seeding to consider the searchee as already seeding
 	return matchedCount == len(searchee.Files) && matchedCount > 0, torrentHash
 }
 
-// isMediaFile checks if a filename has a media extension.
 func isMediaFile(name string) bool {
 	ext := strings.ToLower(filepath.Ext(name))
 	_, ok := mediaExtensions[ext]
 	return ok
 }
 
-// isDiscLayoutRoot checks if a directory is a disc layout root.
-func (s *Scanner) isDiscLayoutRoot(ctx context.Context, dirPath string) bool {
-	entries, err := s.backend.ReadDir(ctx, dirPath)
-	if err != nil {
-		return false
-	}
-
-	for _, entry := range entries {
-		if !entry.IsDir {
-			continue
-		}
-		if _, ok := discLayoutMarkers[strings.ToLower(entry.Name)]; ok {
-			return true
-		}
-	}
-
-	return false
+func isDiscLayoutMarker(name string) bool {
+	_, ok := discLayoutMarkers[strings.ToLower(name)]
+	return ok
 }

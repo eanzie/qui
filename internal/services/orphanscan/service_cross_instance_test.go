@@ -73,16 +73,13 @@ func TestGetOverlapCandidateInstances(t *testing.T) {
 		scanned *models.Instance
 		want    []int
 	}{
-		// Same host and port protects whatever the instance's key, pin or local flag.
 		{"remote scan pairs by stored endpoint", listed[0], []int{2, 3, 4, 5}},
 		{"local scan ignores remote instances", listed[7], []int{5}},
-		// A local scan through a mount of the seedbox pairs with the instances reaching it over SSH.
 		{"local scan with an SSH host pairs by stored endpoint", mounted, []int{1, 2, 3, 4, 8}},
-		// The endpoint is the scanned row's, not the one the list holds for it now.
 		{"remote scan pairs by the scanned row, not the list", remoteInstance(1, "other.example", 22), []int{6}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := svc.getOverlapCandidateInstances(context.Background(), tc.scanned)
+			got, err := svc.getOverlapCandidateInstances(context.Background(), tc.scanned, nil)
 			if err != nil {
 				t.Fatalf("getOverlapCandidateInstances: %v", err)
 			}
@@ -97,7 +94,6 @@ func TestGetOverlapCandidateInstances(t *testing.T) {
 	}
 }
 
-// An instance with credentials but no SSH host never pairs with a remote scan.
 func TestGetOverlapCandidateInstances_EmptyHostIsIgnored(t *testing.T) {
 	t.Parallel()
 
@@ -109,7 +105,7 @@ func TestGetOverlapCandidateInstances_EmptyHostIsIgnored(t *testing.T) {
 		}, nil
 	}
 
-	got, err := svc.getOverlapCandidateInstances(context.Background(), remoteInstance(1, "box.example", 22))
+	got, err := svc.getOverlapCandidateInstances(context.Background(), remoteInstance(1, "box.example", 22), nil)
 	if err != nil {
 		t.Fatalf("getOverlapCandidateInstances: %v", err)
 	}
@@ -118,7 +114,6 @@ func TestGetOverlapCandidateInstances_EmptyHostIsIgnored(t *testing.T) {
 	}
 }
 
-// The error names the reason the unavailable peer was a candidate, not the scanned instance's mode.
 func TestBuildFileMap_FailsWhenOverlapPeerUnavailable(t *testing.T) {
 	t.Parallel()
 
@@ -150,10 +145,10 @@ func TestBuildFileMap_FailsWhenOverlapPeerUnavailable(t *testing.T) {
 				return stubHealthChecker{healthy: true, lastSync: time.Now().Add(-10 * time.Second)}, nil
 			}
 			stubSync(svc).getAllTorrents = func(_ context.Context, _ int) ([]qbt.Torrent, error) {
-				return []qbt.Torrent{{Hash: "A", SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
+				return []qbt.Torrent{{Hash: hA, SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
 			}
 			stubSync(svc).getTorrentFilesBatch = func(_ context.Context, _ int, _ []string) (map[string]qbt.TorrentFiles, error) {
-				return map[string]qbt.TorrentFiles{"a": {{Name: "one.mkv", Size: 1}}}, nil
+				return map[string]qbt.TorrentFiles{ha: {{Name: "one.mkv", Size: 1}}}, nil
 			}
 			stubSync(svc).getLastCompletedRun = func(_ context.Context, _ int) (*models.OrphanScanRun, error) { return nil, nil }
 
@@ -197,11 +192,11 @@ func TestBuildFileMap_CrossInstance(t *testing.T) {
 	stubSync(svc).getAllTorrents = func(_ context.Context, instanceID int) ([]qbt.Torrent, error) {
 		switch instanceID {
 		case 1:
-			return []qbt.Torrent{{Hash: "A", SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
+			return []qbt.Torrent{{Hash: hA, SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
 		case 2:
 			return []qbt.Torrent{
-				{Hash: "B", SavePath: root, State: qbt.TorrentStatePausedUp},
-				{Hash: "C", SavePath: metadataRoot, State: qbt.TorrentStateStoppedDl, HasMetadata: &hasMetadata},
+				{Hash: hB, SavePath: root, State: qbt.TorrentStatePausedUp},
+				{Hash: hC, SavePath: metadataRoot, State: qbt.TorrentStateStoppedDl, HasMetadata: &hasMetadata},
 			}, nil
 		default:
 			return nil, nil
@@ -212,11 +207,11 @@ func TestBuildFileMap_CrossInstance(t *testing.T) {
 		switch instanceID {
 		case 1:
 			return map[string]qbt.TorrentFiles{
-				"a": {{Name: "one.mkv", Size: 1}},
+				ha: {{Name: "one.mkv", Size: 1}},
 			}, nil
 		case 2:
 			return map[string]qbt.TorrentFiles{
-				"b": {{Name: "two.mkv", Size: 1}},
+				hb: {{Name: "two.mkv", Size: 1}},
 			}, nil
 		default:
 			return map[string]qbt.TorrentFiles{}, nil
@@ -228,10 +223,10 @@ func TestBuildFileMap_CrossInstance(t *testing.T) {
 		t.Fatalf("buildFileMap: %v", err)
 	}
 
-	if !result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(root, "one.mkv"))) {
+	if !newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(root, "one.mkv")) {
 		t.Fatalf("expected instance 1 file to be protected")
 	}
-	if !result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(root, "two.mkv"))) {
+	if !newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(root, "two.mkv")) {
 		t.Fatalf("expected instance 2 file to be protected")
 	}
 
@@ -277,14 +272,14 @@ func TestBuildFileMap_MergesOtherInstanceWhenOnlyContentPathsOverlap(t *testing.
 		switch instanceID {
 		case 1:
 			return []qbt.Torrent{{
-				Hash:        "A",
+				Hash:        hA,
 				SavePath:    instanceOneSaveRoot,
 				ContentPath: filepath.Join(sharedContentRoot, "Movie.One", "file1.mkv"),
 				State:       qbt.TorrentStatePausedUp,
 			}}, nil
 		case 2:
 			return []qbt.Torrent{{
-				Hash:        "B",
+				Hash:        hB,
 				SavePath:    instanceTwoSaveRoot,
 				ContentPath: filepath.Join(sharedContentRoot, "Movie.Two", "file1.mkv"),
 				State:       qbt.TorrentStatePausedUp,
@@ -298,11 +293,11 @@ func TestBuildFileMap_MergesOtherInstanceWhenOnlyContentPathsOverlap(t *testing.
 		switch instanceID {
 		case 1:
 			return map[string]qbt.TorrentFiles{
-				"a": {{Name: "Movie.One/file1.mkv", Size: 1}},
+				ha: {{Name: "Movie.One/file1.mkv", Size: 1}},
 			}, nil
 		case 2:
 			return map[string]qbt.TorrentFiles{
-				"b": {{Name: "Movie.Two/file1.mkv", Size: 1}},
+				hb: {{Name: "Movie.Two/file1.mkv", Size: 1}},
 			}, nil
 		default:
 			return map[string]qbt.TorrentFiles{}, nil
@@ -314,10 +309,10 @@ func TestBuildFileMap_MergesOtherInstanceWhenOnlyContentPathsOverlap(t *testing.
 		t.Fatalf("buildFileMap: %v", err)
 	}
 
-	if !result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(sharedContentRoot, "Movie.One", "file1.mkv"))) {
+	if !newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(sharedContentRoot, "Movie.One", "file1.mkv")) {
 		t.Fatalf("expected instance 1 actual content path to be protected")
 	}
-	if !result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(sharedContentRoot, "Movie.Two", "file1.mkv"))) {
+	if !newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(sharedContentRoot, "Movie.Two", "file1.mkv")) {
 		t.Fatalf("expected instance 2 actual content path to be merged when content paths overlap")
 	}
 }
@@ -352,12 +347,12 @@ func TestBuildFileMap_BailsWhenOtherLocalInstanceUnavailable(t *testing.T) {
 	}
 
 	stubSync(svc).getAllTorrents = func(_ context.Context, _ int) ([]qbt.Torrent, error) {
-		return []qbt.Torrent{{Hash: "A", SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
+		return []qbt.Torrent{{Hash: hA, SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
 	}
 
 	stubSync(svc).getTorrentFilesBatch = func(_ context.Context, _ int, _ []string) (map[string]qbt.TorrentFiles, error) {
 		return map[string]qbt.TorrentFiles{
-			"a": {{Name: "one.mkv", Size: 1}},
+			ha: {{Name: "one.mkv", Size: 1}},
 		}, nil
 	}
 
@@ -399,9 +394,9 @@ func TestBuildFileMap_BailsWhenOverlappingInstanceFileMapUnavailable(t *testing.
 	stubSync(svc).getAllTorrents = func(_ context.Context, instanceID int) ([]qbt.Torrent, error) {
 		switch instanceID {
 		case 1:
-			return []qbt.Torrent{{Hash: "A", SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
+			return []qbt.Torrent{{Hash: hA, SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
 		case 2:
-			return []qbt.Torrent{{Hash: "B", SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
+			return []qbt.Torrent{{Hash: hB, SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
 		default:
 			return nil, nil
 		}
@@ -412,7 +407,7 @@ func TestBuildFileMap_BailsWhenOverlappingInstanceFileMapUnavailable(t *testing.
 			return nil, offlineErr
 		}
 		return map[string]qbt.TorrentFiles{
-			"a": {{Name: "one.mkv", Size: 1}},
+			ha: {{Name: "one.mkv", Size: 1}},
 		}, nil
 	}
 
@@ -453,9 +448,9 @@ func TestBuildFileMap_DoesNotMergeWhenNoOverlap(t *testing.T) {
 	stubSync(svc).getAllTorrents = func(_ context.Context, instanceID int) ([]qbt.Torrent, error) {
 		switch instanceID {
 		case 1:
-			return []qbt.Torrent{{Hash: "A", SavePath: rootA, State: qbt.TorrentStatePausedUp}}, nil
+			return []qbt.Torrent{{Hash: hA, SavePath: rootA, State: qbt.TorrentStatePausedUp}}, nil
 		case 2:
-			return []qbt.Torrent{{Hash: "B", SavePath: rootB, State: qbt.TorrentStatePausedUp}}, nil
+			return []qbt.Torrent{{Hash: hB, SavePath: rootB, State: qbt.TorrentStatePausedUp}}, nil
 		default:
 			return nil, nil
 		}
@@ -465,11 +460,11 @@ func TestBuildFileMap_DoesNotMergeWhenNoOverlap(t *testing.T) {
 		switch instanceID {
 		case 1:
 			return map[string]qbt.TorrentFiles{
-				"a": {{Name: "one.mkv", Size: 1}},
+				ha: {{Name: "one.mkv", Size: 1}},
 			}, nil
 		case 2:
 			return map[string]qbt.TorrentFiles{
-				"b": {{Name: "two.mkv", Size: 1}},
+				hb: {{Name: "two.mkv", Size: 1}},
 			}, nil
 		default:
 			return map[string]qbt.TorrentFiles{}, nil
@@ -481,10 +476,10 @@ func TestBuildFileMap_DoesNotMergeWhenNoOverlap(t *testing.T) {
 		t.Fatalf("buildFileMap: %v", err)
 	}
 
-	if !result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(rootA, "one.mkv"))) {
+	if !newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(rootA, "one.mkv")) {
 		t.Fatalf("expected instance 1 file to be protected")
 	}
-	if result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(rootB, "two.mkv"))) {
+	if newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(rootB, "two.mkv")) {
 		t.Fatalf("did not expect instance 2 file to be merged without overlap")
 	}
 }
@@ -553,9 +548,9 @@ func TestBuildFileMap_MergesSkippedRootsFromOverlappingInstance(t *testing.T) {
 	stubSync(svc).getAllTorrents = func(_ context.Context, instanceID int) ([]qbt.Torrent, error) {
 		switch instanceID {
 		case 1:
-			return []qbt.Torrent{{Hash: "A", SavePath: stableRoot, State: qbt.TorrentStatePausedUp}}, nil
+			return []qbt.Torrent{{Hash: hA, SavePath: stableRoot, State: qbt.TorrentStatePausedUp}}, nil
 		case 2:
-			return []qbt.Torrent{{Hash: "B", SavePath: skippedRoot, State: qbt.TorrentStateCheckingResumeData}}, nil
+			return []qbt.Torrent{{Hash: hB, SavePath: skippedRoot, State: qbt.TorrentStateCheckingResumeData}}, nil
 		default:
 			return nil, nil
 		}
@@ -565,7 +560,7 @@ func TestBuildFileMap_MergesSkippedRootsFromOverlappingInstance(t *testing.T) {
 		switch instanceID {
 		case 1:
 			return map[string]qbt.TorrentFiles{
-				"a": {{Name: "one.mkv", Size: 1}},
+				ha: {{Name: "one.mkv", Size: 1}},
 			}, nil
 		case 2:
 			return map[string]qbt.TorrentFiles{}, nil
@@ -579,7 +574,7 @@ func TestBuildFileMap_MergesSkippedRootsFromOverlappingInstance(t *testing.T) {
 		t.Fatalf("buildFileMap: %v", err)
 	}
 
-	if !result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(stableRoot, "one.mkv"))) {
+	if !newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(stableRoot, "one.mkv")) {
 		t.Fatalf("expected instance 1 file to be protected")
 	}
 	if !slices.Equal(result.scanRoots, []string{filepath.Clean(stableRoot)}) {
@@ -619,9 +614,9 @@ func TestBuildFileMap_DropsScanRootsCoveredByOverlappingSkippedRoots(t *testing.
 	stubSync(svc).getAllTorrents = func(_ context.Context, instanceID int) ([]qbt.Torrent, error) {
 		switch instanceID {
 		case 1:
-			return []qbt.Torrent{{Hash: "A", SavePath: stableRoot, State: qbt.TorrentStatePausedUp}}, nil
+			return []qbt.Torrent{{Hash: hA, SavePath: stableRoot, State: qbt.TorrentStatePausedUp}}, nil
 		case 2:
-			return []qbt.Torrent{{Hash: "B", SavePath: skippedRoot, State: qbt.TorrentStateCheckingResumeData}}, nil
+			return []qbt.Torrent{{Hash: hB, SavePath: skippedRoot, State: qbt.TorrentStateCheckingResumeData}}, nil
 		default:
 			return nil, nil
 		}
@@ -631,7 +626,7 @@ func TestBuildFileMap_DropsScanRootsCoveredByOverlappingSkippedRoots(t *testing.
 		switch instanceID {
 		case 1:
 			return map[string]qbt.TorrentFiles{
-				"a": {{Name: "one.mkv", Size: 1}},
+				ha: {{Name: "one.mkv", Size: 1}},
 			}, nil
 		case 2:
 			return map[string]qbt.TorrentFiles{}, nil
@@ -645,7 +640,7 @@ func TestBuildFileMap_DropsScanRootsCoveredByOverlappingSkippedRoots(t *testing.
 		t.Fatalf("buildFileMap: %v", err)
 	}
 
-	if !result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, filepath.Join(stableRoot, "one.mkv"))) {
+	if !newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(filepath.Join(stableRoot, "one.mkv")) {
 		t.Fatalf("expected instance 1 file to be protected")
 	}
 	if len(result.scanRoots) != 0 {
@@ -695,14 +690,14 @@ func TestBuildFileMap_StaleNonOverlappingRootsDoNotBypassSafety(t *testing.T) {
 
 	stubSync(svc).getAllTorrents = func(_ context.Context, instanceID int) ([]qbt.Torrent, error) {
 		if instanceID == 1 {
-			return []qbt.Torrent{{Hash: "A", SavePath: rootA, State: qbt.TorrentStatePausedUp}}, nil
+			return []qbt.Torrent{{Hash: hA, SavePath: rootA, State: qbt.TorrentStatePausedUp}}, nil
 		}
 		return nil, nil
 	}
 
 	stubSync(svc).getTorrentFilesBatch = func(_ context.Context, _ int, _ []string) (map[string]qbt.TorrentFiles, error) {
 		return map[string]qbt.TorrentFiles{
-			"a": {{Name: "one.mkv", Size: 1}},
+			ha: {{Name: "one.mkv", Size: 1}},
 		}, nil
 	}
 
@@ -712,5 +707,58 @@ func TestBuildFileMap_StaleNonOverlappingRootsDoNotBypassSafety(t *testing.T) {
 	}
 	if !errors.Is(err, offlineErr) {
 		t.Fatalf("expected offline error, got %v", err)
+	}
+}
+
+func TestBuildFileMap_SameHostKeyUnderAnotherNameProtects(t *testing.T) {
+	t.Parallel()
+
+	pin, otherPin := []byte("host-key-a"), []byte("host-key-b")
+	for _, tc := range []struct {
+		name       string
+		peer       *models.Instance
+		pins       map[int][]byte
+		wantMerged bool
+	}{
+		{"same pin under an IP and a hostname", remoteInstance(2, "box.example.com", 22), map[int][]byte{1: pin, 2: pin}, true},
+		{"same pin on another port", remoteInstance(2, "10.0.0.5", 2222), map[int][]byte{1: pin, 2: pin}, true},
+		{"same host and port with different pins", remoteInstance(2, "10.0.0.5", 22), map[int][]byte{1: pin, 2: otherPin}, true},
+		{"same host and port without pins", remoteInstance(2, "10.0.0.5", 22), nil, true},
+		{"different pins under another name", remoteInstance(2, "box.example.com", 22), map[int][]byte{1: pin, 2: otherPin}, false},
+		{"peer without a pin under another name", remoteInstance(2, "box.example.com", 22), map[int][]byte{1: pin}, false},
+		{"scanned without a pin under another name", remoteInstance(2, "box.example.com", 22), map[int][]byte{2: pin}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			root := t.TempDir()
+			scanned := remoteInstance(1, "10.0.0.5", 22)
+			svc := NewService(DefaultConfig(), nil, nil, nil, nil, nil)
+			stubSync(svc).hostKeyPins = tc.pins
+			stubSync(svc).listInstances = func(_ context.Context) ([]*models.Instance, error) {
+				return []*models.Instance{scanned, tc.peer}, nil
+			}
+			stubSync(svc).getClient = func(_ context.Context, _ int) (healthChecker, error) {
+				return stubHealthChecker{healthy: true, lastSync: time.Now().Add(-10 * time.Second)}, nil
+			}
+			stubSync(svc).getAllTorrents = func(_ context.Context, instanceID int) ([]qbt.Torrent, error) {
+				return []qbt.Torrent{{Hash: fmt.Sprintf("%040d", instanceID), SavePath: root, State: qbt.TorrentStatePausedUp}}, nil
+			}
+			stubSync(svc).getTorrentFilesBatch = func(_ context.Context, instanceID int, _ []string) (map[string]qbt.TorrentFiles, error) {
+				return map[string]qbt.TorrentFiles{fmt.Sprintf("%040d", instanceID): {{Name: fmt.Sprintf("seeded-by-%d.mkv", instanceID), Size: 1}}}, nil
+			}
+
+			result, err := svc.buildFileMap(context.Background(), scanned, newTestBackend(), scanScope{})
+			if err != nil {
+				t.Fatalf("buildFileMap: %v", err)
+			}
+			protected := newTestProtected(t, fsops.HostPaths, nil, result.fileMap)
+			if !protected.torrentFile(filepath.Join(root, "seeded-by-1.mkv")) {
+				t.Fatal("the scanned instance's own file must be protected")
+			}
+			if got := protected.torrentFile(filepath.Join(root, "seeded-by-2.mkv")); got != tc.wantMerged {
+				t.Fatalf("peer's file protected = %v, want %v", got, tc.wantMerged)
+			}
+		})
 	}
 }

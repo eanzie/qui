@@ -1,9 +1,13 @@
 {
   "nav": {
     "dashboard": "Painel",
+    "statistics": "Estatísticas",
     "search": "Busca",
     "crossSeed": "Cross-Seed",
     "automations": "Automações",
+    "transfers": "Transferências",
+    "transfersQueued_one": "{{count}} item em andamento ou aguardando",
+    "transfersQueued_other": "{{count}} itens em andamento ou aguardando",
     "backups": "Backups",
     "rss": "RSS",
     "settings": "Configurações",
@@ -27,14 +31,196 @@
     "rssRunning": "RSS de cross-seed rodando",
     "rssEnabled": "RSS de cross-seed ativado",
     "scanRunning": "Scan rodando",
+    "collapseToIcons": "Recolher para ícones",
+    "expandSidebar": "Expandir barra lateral",
+    "hideSidebar": "Ocultar barra lateral",
     "showSidebar": "Mostrar barra lateral",
-    "hideSidebar": "Ocultar barra lateral"
+    "keepOpen": "Manter barra lateral aberta",
+    "menu": "Menu"
+  },
+  "problemReports": {
+    "reportProblem": "Relatar um problema",
+    "reportThis": "Relatar",
+    "subtitle": "Seu relato vai para os mantenedores do qui.",
+    "textLabel": "Seu relato",
+    "image": {
+      "hint": "Cole, solte ou escolha uma imagem PNG, JPEG ou WebP.",
+      "pick": "Escolher uma imagem",
+      "replace": "Substituir",
+      "remove": "Remover",
+      "reading": "Preparando a imagem…",
+      "preview": "A imagem a enviar",
+      "secrets": "O qui remove os metadados da imagem, mas não os segredos nela. Confira a imagem antes de enviar.",
+      "errors": {
+        "unsupported": "Escolha uma imagem PNG, JPEG ou WebP.",
+        "unreadable": "O qui não conseguiu ler esta imagem.",
+        "tooLarge": "A imagem tem mais de 10 MB."
+      }
+    },
+    "subject": {
+      "notice": "Aviso do sistema",
+      "noticeNote": "O aviso acima. Deixe-o de fora para relatar outra coisa.",
+      "search": "Busca de cross-seed para {{name}}",
+      "searchSummary": "Resultados: {{results}}, correspondências: {{matches}}",
+      "lookupSummary": "Consultas ao RED/OPS: {{lookups}}"
+    },
+    "breakdown": {
+      "title": "Detalhes da busca",
+      "note": "Da busca acima, com até 5 nomes de release rejeitados para cada motivo."
+    },
+    "placeholders": {
+      "menu": "O que aconteceu e o que você esperava?",
+      "notice": "O que você estava fazendo quando isso aconteceu?",
+      "search": "Qual correspondência você esperava e em qual indexador?"
+    },
+    "sentWithIt": "Incluído no seu relato",
+    "summary_one": "qui {{version}} e {{count}} instância",
+    "summary_other": "qui {{version}} e {{count}} instâncias",
+    "details": "Detalhes",
+    "view": "Ver",
+    "whatGetsSent": "O que é enviado",
+    "whatGetsSentNote": "O qui preenche isso. Nada sai do qui até você enviar o relato.",
+    "loadingFacts": "Carregando os detalhes...",
+    "factsFailed": "Não foi possível carregar os detalhes: {{message}}",
+    "facts": {
+      "version": "Versão",
+      "system": "Sistema",
+      "appContainer": "Em um contêiner",
+      "database": "Banco de dados",
+      "logLevel": "Nível de log",
+      "started": "Iniciado",
+      "experimentalFeatures": "Experimental",
+      "instance": "Instância {{number}}",
+      "versions": "qBittorrent {{qbittorrent}}, libtorrent {{libtorrent}}",
+      "unknownVersion": "desconhecida",
+      "states": {
+        "connected": "Conectado",
+        "offline": "Offline",
+        "disabled": "Desativado"
+      },
+      "torrentCount_one": "{{count}} torrent",
+      "torrentCount_other": "{{count}} torrents",
+      "notices": "Avisos do sistema",
+      "openCount_one": "{{count}} aberto",
+      "openCount_other": "{{count}} abertos",
+      "matchPolicy": "Regras de correspondência",
+      "sizeTolerance": "Tolerância de tamanho {{percent}}%",
+      "searchScope": "Escopo da busca",
+      "scopeCounts": "Indexadores: {{indexers}}, sites RED/OPS: {{sites}}",
+      "skipped": "ignorado",
+      "gazelleOff": "não consultado: RED/OPS está desligado",
+      "gazelleNoKey": "não consultado: nenhuma chave de API",
+      "policy": {
+        "titleRescue": "Recuperar títulos divergentes",
+        "individualEpisodes": "Buscar episódios individuais",
+        "allowMissingCandidateGroup": "Corresponder sem grupo de release",
+        "skipSizeCheck": "Pular a verificação de tamanho",
+        "skipRepackCompare": "Ignorar diferenças de REPACK/PROPER",
+        "simplifyHdrCompare": "Simplificar correspondência HDR",
+        "simplifyWebCompare": "Simplificar correspondência de fontes WEB",
+        "skipYearCompare": "Ignorar diferenças de ano"
+      },
+      "page": "Página",
+      "browser": "Navegador",
+      "screen": "{{width}} × {{height}}, proporção de pixels {{ratio}}",
+      "failedRequests": "Requisições com falha",
+      "failedCount_one": "{{count}} nesta sessão",
+      "failedCount_other": "{{count}} nesta sessão",
+      "noAnswer": "sem resposta",
+      "none": "Nenhum"
+    },
+    "logs": {
+      "title": "Logs",
+      "scopeLabel": "Linhas de log a incluir",
+      "scopes": {
+        "warnings": "Avisos e erros",
+        "all": "Tudo recente",
+        "none": "Deixar de fora"
+      },
+      "notes": {
+        "warnings_one": "{{count}} aviso ou erro recente. O qui remove as senhas, chaves e endereços que armazena, e o texto que parece uma chave.",
+        "warnings_other": "{{count}} avisos e erros recentes. O qui remove as senhas, chaves e endereços que armazena, e o texto que parece uma chave.",
+        "all_one": "{{count}} linha recente no nível de log {{level}}. O qui remove as senhas, chaves e endereços que armazena, e o texto que parece uma chave.",
+        "all_other": "{{count}} linhas recentes no nível de log {{level}}. O qui remove as senhas, chaves e endereços que armazena, e o texto que parece uma chave.",
+        "none": "Nenhuma linha de log vai com o seu relato."
+      },
+      "empty": "Nenhuma linha de log.",
+      "debugMissing": "O nível de log é {{level}}, então o qui não registra linhas de depuração. Para incluí-las, defina Nível de log como DEBUG em Configurações > Logs, reproduza o problema e relate de novo.",
+      "debugMissingSearch": "O nível de log é {{level}}, então o qui não registra linhas de depuração desta busca. Defina Nível de log como DEBUG em Configurações > Logs, busque de novo e relate a busca."
+    },
+    "privacy": {
+      "anonymous": "Anônimo: sem nome, sem conta. O brrbin não guarda endereço IP.",
+      "signedIn": "Os mantenedores veem seu nome no {{provider}} ({{name}}) e podem entrar em contato com você.",
+      "link": "Política de privacidade"
+    },
+    "sender": {
+      "label": "Enviar como",
+      "anonymous": "Anônimo",
+      "providers": {
+        "github": "GitHub",
+        "discord": "Discord"
+      },
+      "signInWith": "Entrar com {{provider}}",
+      "signOut": "Sair",
+      "waiting": "Aguardando {{provider}}",
+      "errors": {
+        "discordNotMember": "Sua conta do Discord não está no servidor do autobrr no Discord. Entre no servidor e faça login de novo, entre com GitHub ou envie anonimamente.",
+        "refused": "Login recusado: {{reason}}",
+        "expired": "O login expirou. Entre de novo.",
+        "popupBlocked": "Seu navegador bloqueou a janela de login. Permita pop-ups para o qui e entre de novo.",
+        "unavailable": "O brrbin não pode fazer seu login agora. Tente de novo mais tarde.",
+        "rateLimited": "Tentativas demais da sua rede. Espere um minuto e entre de novo.",
+        "startFailed": "Não foi possível iniciar o login: {{message}}",
+        "signOutFailed": "Não foi possível sair: {{message}}"
+      }
+    },
+    "newerRelease": "Você usa {{running}}. <release>{{newer}}</release> já saiu.",
+    "send": "Enviar",
+    "sendAnyway": "Enviar mesmo assim",
+    "sending": "Enviando",
+    "sent": "Relato enviado",
+    "errors": {
+      "anonymousFull": {
+        "title": "Os relatos anônimos de hoje acabaram",
+        "body": "Entre para enviar agora ou tente de novo amanhã. Seu texto continua aqui como rascunho."
+      },
+      "signInRequired": "Entre para enviar este relato. Seu texto continua aqui como rascunho.",
+      "accountLimit": "Você enviou muitos relatos na última hora. Tente de novo mais tarde.",
+      "rateLimited": "Tentativas demais da sua rede. Espere um minuto e envie de novo. Seu texto continua aqui como rascunho.",
+      "reporterFull": "Seus relatos ocupam todo o espaço que o brrbin dá a uma pessoa. Exclua um relato antigo em Relatos enviados e envie de novo.",
+      "tooLarge": "O relato é grande demais. Escolha menos linhas de log ou uma imagem menor.",
+      "tokenRejected": "Sua sessão terminou. Entre de novo e envie.",
+      "unavailable": "O brrbin não pode receber relatos agora. Tente de novo mais tarde.",
+      "secretFound": "O qui não enviou este relato, porque ainda havia um segredo nele depois que o qui removeu as chaves. Isso é um bug do qui.",
+      "sendFailed": "Não foi possível enviar o relato: {{message}}"
+    },
+    "sentReports": {
+      "title": "Relatos enviados",
+      "subtitle": "O qui verifica o status dos relatos toda vez que você abre esta lista.",
+      "changed_one": "{{count}} status alterado",
+      "changed_other": "{{count}} status alterados",
+      "status": {
+        "received": "Recebido",
+        "issue": "Virou a issue #{{number}}",
+        "issueClosed": "Issue #{{number}} fechada",
+        "closed": "Fechado: {{reason}}",
+        "closedNoReason": "Fechado",
+        "notSent": "Não enviado"
+      },
+      "sentAnonymously": "Enviado anonimamente",
+      "viewOnBrrbin": "Ver no brrbin",
+      "viewOnBrrbinHint": "Entre no brrbin com {{provider}} como {{name}} para abrir este relato.",
+      "delete": "Excluir relato",
+      "deleteUnavailable": "O brrbin não pode excluir relatos agora. Tente de novo mais tarde.",
+      "deleteFailed": "Não foi possível excluir o relato: {{message}}",
+      "empty": "Nenhum relato enviado.",
+      "back": "Voltar para o relato"
+    }
   },
   "header": {
     "currentInstance": "Instância atual: {{name}}. Clique para trocar de instância.",
     "connected": "Conectado",
     "disconnected": "Desconectado",
-    "noActiveInstances": "Nenhuma instância ativa",
     "showFilters": "Mostrar filtros",
     "hideFilters": "Ocultar filtros",
     "addTorrent": "Adicionar torrent",
@@ -46,23 +232,22 @@
     "tasksForInstance": "Tarefas para a instância",
     "settingsForInstance": "Configurações para a instância",
     "clearSearch": "Limpar busca",
-    "searchTorrents": "Buscar torrents... ({{shortcutKey}})",
+    "searchTorrents": "Buscar torrents...",
     "globPattern": "Padrão Glob...",
     "smartSearchTitle": "Recursos de Busca Inteligente:",
     "smartSearchGlob": "Padrões Glob:",
     "smartSearchGlobExamples": "*.mkv, *1080p*, *S[0-9][0-9]E[0-9][0-9]*",
+    "smartSearchExclude": "Ocultar correspondências:",
+    "smartSearchExcludeExamples": "-x265, -*.mkv",
     "smartSearchFuzzy": "Busca Aproximada (Fuzzy):",
     "smartSearchFuzzyExample": "\"breaking bad\" encontra \"Breaking.Bad\"",
     "smartSearchDots": "Lida com pontos, sublinhados e colchetes",
     "smartSearchFields": "Busca no nome, categoria e tags",
     "smartSearchEnter": "Pressione Enter para busca instantânea",
     "smartSearchAuto": "Busca automaticamente após pausa de 500ms",
+    "smartSearchShortcut": "Pressione {{shortcutKey}} para ir à busca",
+    "smartSearchPalette": "Pressione {{shortcutKey}} para abrir a paleta de comandos",
     "torrentCreationTasksTitle": "Tarefas de Criação de Torrent",
-    "updateAvailable": "Atualização Disponível",
-    "updateVersion": "Versão {{version}}",
-    "rssRunning": "RSS de cross-seed rodando",
-    "rssEnabled": "RSS de cross-seed ativado",
-    "scanRunning": "Scan rodando",
     "allScope": "TODOS",
     "unified": "Unificado"
   },
@@ -75,13 +260,40 @@
     "expandScope": "Expandir escopo unificado",
     "allActive": "Todos ativos ({{count}})"
   },
+  "commandPalette": {
+    "title": "Paleta de comandos",
+    "placeholder": "Buscar páginas, configurações e torrents...",
+    "placeholderIn": "Buscar em {{name}}...",
+    "groups": {
+      "pages": "Páginas",
+      "actions": "Ações"
+    },
+    "current": "Atual",
+    "statisticsNote": "Histórico de upload e download das suas instâncias",
+    "searchTorrentsFor": "Buscar \"{{query}}\" nos torrents",
+    "torrentMatches_one": "{{count}} torrent corresponde",
+    "torrentMatches_other": "{{count}} torrents correspondem",
+    "noTorrentMatches": "Nenhum torrent corresponde",
+    "searching": "Buscando...",
+    "searchFailed": "A busca de torrents falhou",
+    "listFiltersApply": "Os filtros da lista se aplicam",
+    "noMatchIn": "Nenhum resultado em {{name}}",
+    "moreOf": "Mais opções de {{name}}",
+    "hints": {
+      "navigate": "Navegar",
+      "open": "Abrir",
+      "more": "Mais",
+      "searchTorrents": "Buscar torrents",
+      "back": "Voltar"
+    }
+  },
   "mobileNav": {
     "dashboard": "Painel",
+    "statistics": "Estatísticas",
     "clients": "Clientes",
     "settings": "Configurações",
     "qbittorrentClients": "Clientes qBittorrent",
     "instances": "Instâncias",
-    "noActiveInstances": "Nenhuma instância ativa",
     "loading": "Carregando...",
     "noActiveClients": "Nenhum cliente ativo",
     "updateAvailable": "Atualização Disponível",
@@ -100,24 +312,35 @@
     "cancel": "Cancelar",
     "close": "Fechar",
     "create": "Criar",
-    "copyPath": "Copiar caminho",
     "scrollToTop": "Rolar para o topo",
     "search": "Buscar",
-    "select": "Selecionar"
+    "select": "Selecionar",
+    "copyValue": "Copiar {{label}}"
+  },
+  "featureNotice": {
+    "gotIt": "Entendi",
+    "problemReports": {
+      "title": "Relate um problema pelo qui",
+      "description": "Conte aos mantenedores o que deu errado. O qui adiciona os detalhes de que eles precisam e não envia nada até você enviar."
+    }
   },
   "placeholders": {
     "search": "Buscar...",
     "selectItems": "Selecionar itens..."
   },
   "feedback": {
-    "noResultsFound": "Nenhum resultado encontrado."
+    "noResultsFound": "Nenhum resultado encontrado.",
+    "copied": "{{label}} copiado para a área de transferência",
+    "copyFailed": "Falha ao copiar para a área de transferência"
   },
   "errors": {
     "unknown": "Erro desconhecido",
     "httpStatus": "Erro HTTP! Status: {{status}}",
     "httpStatusHtml": "Erro HTTP! Status: {{status}} (o servidor retornou uma página de erro HTML)",
     "ssoHtmlResponse": "A API retornou uma resposta HTML em vez de JSON. Se você estiver atrás de um proxy SSO (Cloudflare Access, Pangolin etc.), tente atualizar a página ou reabrir a URL em uma nova aba.",
-    "torrentFileDownloadFailed": "Falha ao baixar o arquivo torrent: {{status}}"
+    "torrentFileDownloadFailed": "Falha ao baixar o arquivo torrent: {{status}}",
+    "altSpeedToggle": "Não foi possível alterar os limites de velocidade alternativos: {{message}}",
+    "altSpeedToggleHidden": "Não foi possível alterar os limites de velocidade alternativos. O modo anônimo oculta a causa."
   },
   "status": {
     "disabled": "Desativado",
@@ -126,6 +349,7 @@
     "updating": "Atualizando",
     "error": "Erro",
     "unknown": "Desconhecido",
+    "unavailable": "Indisponível",
     "trackerError": "Erro no tracker",
     "unreachable": "Inacessível"
   },
@@ -149,22 +373,188 @@
     "dark": "Escuro",
     "system": "Sistema",
     "theme": "Tema",
-    "premium": "Premium",
     "switchedToMode": "Alterado para o modo {{mode}}",
     "switchedToTheme": "Alterado para o tema {{theme}}",
     "switchedToThemeVariation": "Alterado para o tema {{theme}} ({{variation}})",
-    "premiumThemeError": "Este é um tema premium. Abra Configurações → Temas para ativar uma licença."
+    "premiumThemeError": "Este tema precisa de uma licença. Abra Configurações → Temas para ativar uma licença."
   },
   "updateBanner": {
     "updateAvailable": "Atualização Disponível",
     "versionAvailable": "A versão {{version}} já está disponível",
-    "dismiss": "Dispensar"
+    "dismiss": "Dispensar",
+    "whatsNew": "Novidades",
+    "updatedTo": "Atualizado para {{version}}"
   },
-  "pwaUpdate": {
+  "whatsNew": {
+    "title": "Novidades da {{version}}",
+    "released": "Lançada {{when}}",
+    "releasedWithCurrent": "Lançada {{when}} · Você usa a v{{version}}",
+    "empty": "Esta versão não tem notas.",
+    "allChanges": "Todas as alterações",
+    "groups": {
+      "breaking": "Alterações incompatíveis",
+      "features": "Novos recursos",
+      "fixes": "Correções de bugs",
+      "improvements": "Melhorias"
+    },
+    "general": "Geral",
+    "areas": {
+      "api": "API",
+      "authentication": "Autenticação",
+      "automations": "Automações",
+      "backups": "Backups",
+      "clientMigration": "Migração de clientes",
+      "clientProxy": "Proxy de Cliente",
+      "configuration": "Configuração",
+      "crossSeed": "Cross-Seed",
+      "dashboard": "Painel",
+      "database": "Banco de dados",
+      "dirScan": "Scanner de Diretório",
+      "docker": "Docker",
+      "filesAndPaths": "Arquivos e caminhos",
+      "indexers": "Indexadores",
+      "instances": "Instâncias",
+      "integrations": "Integrações",
+      "license": "Licença",
+      "liveUpdates": "Atualizações ao vivo",
+      "logs": "Logs",
+      "metrics": "Métricas",
+      "orphanScan": "Varredura de Órfãos",
+      "peers": "Peers",
+      "preferences": "Preferências",
+      "problemReports": "Relatos de problemas",
+      "qbittorrent": "qBittorrent",
+      "rss": "RSS",
+      "search": "Busca",
+      "selfUpdate": "Atualização automática",
+      "shares": "Compartilhamentos",
+      "ssh": "SSH",
+      "statistics": "Estatísticas",
+      "support": "Apoio",
+      "systemNotices": "Avisos do sistema",
+      "themes": "Temas",
+      "torrents": "Torrents",
+      "trackerIcons": "Ícones dos trackers",
+      "transfers": "Transferências",
+      "webUi": "Web UI",
+      "windows": "Windows"
+    },
+    "contributors": "Colaboradores:",
+    "fullNotes": "Notas da versão completas"
+  },
+  "systemNotice": {
+    "needsAttention": "Requer atenção",
+    "since": "Desde {{time}}, {{age}}",
+    "causeLabel": "Causa",
+    "actionFallback": "Ir para a correção",
+    "kinds": {
+      "recording_stopped": {
+        "short": "Gravação parada",
+        "title": "Gravação parada",
+        "effect": "O qui não consegue gravar o histórico de transferências. Ele tenta novamente na próxima gravação.",
+        "fix": "Verifique se o disco tem espaço livre e se o qui pode gravar o arquivo do banco de dados.",
+        "menuFix": "Libere espaço em disco para o banco"
+      },
+      "shrink_failed": {
+        "short": "Falha ao reduzir",
+        "title": "Falha ao reduzir",
+        "effect": "O qui não conseguiu reduzir o arquivo do banco de dados. O banco de dados não mudou e o qui funciona normalmente.",
+        "fix": "O log do qui tem os detalhes.",
+        "menuFix": "Ler o log do qui",
+        "reasons": {
+          "disk_full": {
+            "fix": "O disco tem pouco espaço livre. Uma redução precisa de até duas vezes o tamanho do arquivo do banco de dados. Libere espaço no disco e tente novamente.",
+            "menuFix": "Libere espaço e tente novamente"
+          },
+          "locked": {
+            "fix": "Outro programa estava usando o arquivo do banco de dados. Feche esse programa, por exemplo uma ferramenta de backup ou um visualizador de banco de dados, e tente novamente.",
+            "menuFix": "Feche o outro programa e tente novamente"
+          }
+        }
+      },
+      "pre_migration_copy_failed": {
+        "short": "Falha ao copiar o banco",
+        "title": "Falha ao copiar o banco",
+        "effect": "O qui não conseguiu salvar uma cópia do banco de dados para esta atualização, então não há como voltar à versão anterior.",
+        "fix": "O qui funciona normalmente. Verifique se a pasta de dados tem espaço livre e se o qui pode gravar nela, para que o qui possa salvar uma cópia antes da próxima atualização.",
+        "menuFix": "Libere espaço antes da próxima atualização"
+      },
+      "low_disk": {
+        "short": "Pouco espaço em disco",
+        "title": "Pouco espaço em disco",
+        "effect": "O disco do banco de dados do qui tem pouco espaço livre. Quando o disco fica cheio, toda gravação do qui falha.",
+        "fix": "Libere espaço no disco, reduza “Manter detalhes diários por” ou exclua o histórico antigo nas configurações de Estatísticas.",
+        "menuFix": "Libere espaço em disco para o banco",
+        "action": "Abrir as configurações de Estatísticas"
+      },
+      "redacted_key_rejected": {
+        "short": "Chave do Redacted recusada",
+        "title": "O Redacted recusou a chave de API",
+        "effect": "O Redacted recusou a última pesquisa. O qui consulta o site de novo na próxima pesquisa.",
+        "fix": "Se a chave estiver errada, crie uma chave de API com a permissão \"Torrents\" nas configurações do seu perfil no Redacted e cole-a nas configurações Gazelle (OPS/RED) do qui. Se o Redacted baniu o IP do qui, uma nova chave não resolve: fale com a equipe do Redacted.",
+        "menuFix": "Cole uma nova chave nas configurações",
+        "action": "Abrir configurações Gazelle (OPS/RED)"
+      },
+      "orpheus_key_rejected": {
+        "short": "Chave do Orpheus recusada",
+        "title": "O Orpheus recusou a chave de API",
+        "effect": "O Orpheus recusou a última pesquisa. O qui consulta o site de novo na próxima pesquisa.",
+        "fix": "Se a chave estiver errada, crie uma chave de API com a permissão \"Torrents\" nas configurações do seu perfil no Orpheus e cole-a nas configurações Gazelle (OPS/RED) do qui. Se o Orpheus baniu o IP do qui, uma nova chave não resolve: fale com a equipe do Orpheus.",
+        "menuFix": "Cole uma nova chave nas configurações",
+        "action": "Abrir configurações Gazelle (OPS/RED)"
+      },
+      "library_scan_schedule_blocked": {
+        "short": "Agendamento da Busca na Biblioteca bloqueado",
+        "title": "O agendamento da Busca na Biblioteca não pode ser executado",
+        "effect": "O qui não consegue iniciar a execução agendada da Busca na Biblioteca. Ele tenta de novo a cada hora.",
+        "fix": "Confira as configurações da Busca na Biblioteca. O qui tenta de novo a cada hora.",
+        "menuFix": "Conferir as configurações da Busca na Biblioteca",
+        "action": "Abrir as configurações da Busca na Biblioteca",
+        "reasons": {
+          "torznab_pick_no_indexer": {
+            "fix": "As configurações da Busca na Biblioteca escolhem só indexadores Torznab, e nenhum indexador Torznab está ativado. Ative um indexador Torznab, ou escolha outros sites nas configurações da Busca na Biblioteca. O qui tenta de novo a cada hora.",
+            "menuFix": "Ativar um indexador Torznab"
+          },
+          "gazelle_pick_no_key": {
+            "fix": "As configurações da Busca na Biblioteca escolhem só o RED ou o OPS, e nenhum site escolhido tem chave de API. Adicione a chave nas configurações Gazelle (OPS/RED), ou escolha outros sites nas configurações da Busca na Biblioteca. O qui tenta de novo a cada hora.",
+            "menuFix": "Adicionar a chave do RED ou do OPS"
+          },
+          "no_indexer": {
+            "fix": "Nenhum indexador está ativado. Ative um indexador Torznab, ou adicione uma chave do RED ou do OPS nas configurações Gazelle (OPS/RED). O qui tenta de novo a cada hora.",
+            "menuFix": "Ativar um indexador"
+          },
+          "instance_missing": {
+            "fix": "A instância das configurações salvas da Busca na Biblioteca não existe. Escolha uma instância nas configurações da Busca na Biblioteca e salve. O qui tenta de novo a cada hora.",
+            "menuFix": "Escolher uma instância e salvar"
+          }
+        }
+      }
+    },
+    "actions": {
+      "tryAgain": "Tentar novamente",
+      "dismiss": "Dispensar",
+      "openLog": "Abrir o log"
+    },
+    "unknown": {
+      "short": "Aviso do sistema",
+      "title": "Aviso do sistema",
+      "effect": "O qui encontrou uma falha que precisa de uma ação sua.",
+      "fix": "O log do qui tem os detalhes.",
+      "menuFix": "Leia o log do qui"
+    }
+  },
+  "databaseShrink": {
+    "done": "Arquivo do banco de dados reduzido de {{before}} para {{after}}",
+    "nextStart": "A redução será executada na próxima inicialização do qui",
+    "failed": "Falha ao solicitar a redução"
+  },
+  "pageVersion": {
+    "updated": "O qui agora é {{version}}",
+    "pageShows": "Esta página ainda mostra {{pageVersion}}",
+    "buildChanged": "A build do qui mudou",
+    "pageShowsPrevious": "Esta página ainda mostra a interface anterior",
     "reload": "Recarregar",
-    "waitingDescription": "Recarregue para aplicar a versão mais recente do qui.",
-    "activatedTitle": "qui atualizado",
-    "activatedDescription": "Recarregue quando for conveniente para concluir a instalação da versão mais recente."
+    "reloading": "Recarregando..."
   },
   "notFound": {
     "title": "Ops! Perdido no swarm?",
@@ -238,11 +628,85 @@
   },
   "support": {
     "title": "Apoiar o qui",
-    "description": "Já tem os temas e quer ajudar ainda mais? Tudo no qui já é seu. Uma assinatura não desbloqueia recursos, ela financia o tempo dedicado a construí-los.",
-    "perkPrefix": "Apoiadores recebem o cargo",
-    "perkSuffix": "no Discord e nossa eterna gratidão.",
-    "yearly": "{{price}} / ano",
-    "monthly": "{{price}} / mês",
-    "notLicense": "Os temas premium são uma compra única à parte."
+    "description": "As formas de apoiar o qui e seus preços.",
+    "heading": "Ajude a manter o qui",
+    "intro": "O qui é gratuito e funciona igual, pagando ou não. O apoio paga o tempo e as ferramentas dedicados ao qui.",
+    "licensed": "Obrigado pela sua licença dos temas.",
+    "releases_one": "O qui teve {{count}} versão nos últimos 12 meses.",
+    "releases_other": "O qui teve {{count}} versões nos últimos 12 meses.",
+    "releaseMap": "As últimas 52 semanas, um quadrado para cada dia. Um quadrado claro é um dia com uma nova versão.",
+    "releaseDay": "Um dia com uma nova versão",
+    "plans": {
+      "yearly": "{{price}} por ano",
+      "yearlyNote": "{{price}} por mês, pago anualmente",
+      "yearlyNoteWithLicense": "{{price}} por mês, pago anualmente. Inclui a licença dos temas.",
+      "license": "Licença dos temas, a partir de {{price}}",
+      "licenseNote": "Todos os temas premium atuais e futuros, por toda a vida",
+      "onePayment": "pagamento único"
+    },
+    "checkout": "Continuar para o checkout",
+    "fromPrice": "a partir de {{price}}",
+    "terms": {
+      "yearly": "Você paga {{price}} hoje e depois {{price}} por ano até cancelar.",
+      "license": "Um pagamento único de {{price}} ou mais, definido no checkout. Sem assinatura."
+    },
+    "perks": {
+      "yearly": "Apoiadores recebem o selo Apoiador no qui e o cargo de apoiador no Discord. Após o checkout, adicione sua chave de apoiador a este servidor.",
+      "license": "A licença desbloqueia os temas premium. Após o checkout, adicione sua chave de licença a este servidor."
+    },
+    "existing": "Já é apoiador?",
+    "addKey": "Adicionar chave de apoiador",
+    "key": {
+      "help": "Sua chave de apoiador está na página do checkout e no e-mail com o seu recibo.",
+      "label": "Chave de apoiador",
+      "submit": "Adicionar chave",
+      "back": "Voltar"
+    },
+    "ended": "A chave de apoiador deste servidor não é mais válida. O qui a verifica de novo todos os dias. Se o seu apoio terminou, sua licença dos temas continua. Encontre a chave dela no <portal>portal de licenças</portal> e adicione-a em Configurações, em Temas.",
+    "removeKey": "Remover a chave de apoiador deste servidor",
+    "supporter": {
+      "badge": "Apoiador",
+      "title": "Você apoia o qui",
+      "thanks": "Obrigado. Seu apoio paga o tempo e as ferramentas dedicados ao qui.",
+      "detail": "Você tem o selo Apoiador no qui e o cargo de apoiador no Discord. Seu apoio também desbloqueia os temas premium e inclui uma licença dos temas vitalícia. Encontre a chave de licença no <portal>portal de licenças</portal>.",
+      "manage": "Gerenciar ou cancelar o apoio"
+    },
+    "reminder": {
+      "title_one": "{{count}} dia de qui neste servidor",
+      "title_other": "{{count}} dias de qui neste servidor",
+      "tooltip": "Contado neste servidor e nunca enviado. O qui pergunta uma vez por ano.",
+      "subtitle": "Apoiar o qui. O qui pergunta uma vez por ano.",
+      "notNow": "Agora não",
+      "serverDays_one": "Este servidor roda o qui há {{count}} dia. O qui conta isso neste servidor e nunca envia.",
+      "serverDays_other": "Este servidor roda o qui há {{count}} dias. O qui conta isso neste servidor e nunca envia.",
+      "notNowToast": "O qui pergunta de novo em um ano",
+      "dontAskAgain": "Não perguntar de novo",
+      "offToast": "O qui não vai perguntar de novo",
+      "offToastDescription": "O atalho de apoio continua. Ative o lembrete de novo em Configurações, em Aplicativo.",
+      "undo": "Desfazer",
+      "hiddenToast": "O atalho de apoio está oculto",
+      "hiddenToastDescription": "O qui não vai perguntar de novo. Traga o atalho de volta em Configurações, em Aplicativo.",
+      "notForYou": "Não é para você? <reminder>Desative o lembrete anual</reminder> ou <heart>oculte o coração</heart>. As configurações trazem os dois de volta.",
+      "notForYouHeart": "Não é para você? <heart>Oculte o coração</heart>. As configurações o trazem de volta."
+    }
+  },
+  "labels": {
+    "path": "Caminho",
+    "beta": "Beta"
+  },
+  "kit": {
+    "loadFailed": "Não foi possível carregar esta seção.",
+    "retry": "Tentar novamente",
+    "edit": "Editar",
+    "moreActions": "Mais ações",
+    "enabled": "Ativado",
+    "clearSelection": "Limpar seleção"
+  },
+  "listFilter": {
+    "all": "Todos"
+  },
+  "indexerWait": {
+    "unavailableInProwlarr": "Indisponível no Prowlarr até {{time}}",
+    "prowlarrQueryLimit": "Limite de consultas do Prowlarr atingido"
   }
 }

@@ -4,12 +4,11 @@
  */
 
 import { api } from "@/lib/api"
+import { serverBuildQuery } from "@/lib/page-version"
 import { resolveStreamRow } from "@/lib/torrent-utils"
+import { isClientConnectionErrorCode, isStreamUsable, STREAM_ERROR_DISCONNECTED, STREAM_ERROR_RETRY_EXHAUSTED, streamFallbackPollInterval } from "@/lib/sync-stream-state"
 import {
   createStreamKey,
-  isClientConnectionErrorCode,
-  STREAM_ERROR_DISCONNECTED,
-  STREAM_ERROR_RETRY_EXHAUSTED,
   SyncStreamProvider,
   useActivityStream,
   useSyncStream,
@@ -17,14 +16,12 @@ import {
   type StreamParams,
   type StreamState
 } from "@/contexts/SyncStreamContext"
-import type { TorrentStreamPayload } from "@/types"
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import type { ApplicationInfo, TorrentStreamPayload } from "@/types"
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query"
 import { act, cleanup, render } from "@testing-library/react"
-import { useEffect, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useState, type ReactNode } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-// SyncStreamProvider now reads a QueryClient (to invalidate queries on activity
-// events), so every render must be wrapped in one.
 function TestProviders({ children }: { children: ReactNode }) {
   const [client] = useState(() => new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -36,16 +33,7 @@ function TestProviders({ children }: { children: ReactNode }) {
   )
 }
 
-// ---------------------------------------------------------------------------
-// Controllable EventSource mock
-//
-// jsdom ships no EventSource, so the provider's `typeof EventSource` guard would
-// otherwise short-circuit before ever opening a connection. We install a fully
-// controllable fake on globalThis (and window) that records every constructed
-// instance and lets each test drive open / error / event emission by hand.
-// ---------------------------------------------------------------------------
-
-type SourceEventName = "init" | "update" | "delta" | "stream-error" | "heartbeat" | "activity"
+type SourceEventName = "connection" | "init" | "update" | "delta" | "stream-error" | "heartbeat" | "activity"
 
 class MockEventSource {
   static readonly CONNECTING = 0
@@ -85,23 +73,17 @@ class MockEventSource {
     this.readyState = MockEventSource.CLOSED
   }
 
-  // ----- test driver helpers -------------------------------------------------
-
   emitOpen() {
     this.readyState = MockEventSource.OPEN
     this.onopen?.(new Event("open"))
   }
 
   emitError() {
-    // Match the browser behaviour: a fatal error transitions the source to
-    // CLOSED before onerror fires.
     this.readyState = MockEventSource.CLOSED
     this.onerror?.(new Event("error"))
   }
 
   emitTransientError() {
-    // Browser behaviour on a transient drop: it keeps the source in CONNECTING
-    // and auto-retries; onerror still fires but readyState stays CONNECTING.
     this.readyState = MockEventSource.CONNECTING
     this.onerror?.(new Event("error"))
   }
@@ -129,9 +111,6 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  // Unmount any rendered tree so each provider's document-level listeners
-  // (visibilitychange / beforeunload) are detached. Without this, providers from
-  // earlier tests linger and respond to a dispatched visibilitychange.
   act(() => {
     cleanup()
   })
@@ -144,18 +123,11 @@ afterEach(() => {
   }
   vi.clearAllTimers()
   vi.useRealTimers()
-  // jsdom's document.visibilityState is read-only and defaults to "visible";
-  // tests override it via defineProperty, so restore the default here to avoid
-  // leaking a "hidden" getter into later tests.
   Object.defineProperty(document, "visibilityState", {
     configurable: true,
     get: () => "visible",
   })
 })
-
-// ---------------------------------------------------------------------------
-// Test harness
-// ---------------------------------------------------------------------------
 
 const BASE_PARAMS: StreamParams = {
   instanceId: 1,
@@ -174,9 +146,6 @@ function makeParams(overrides: Partial<StreamParams> = {}): StreamParams {
   return { ...BASE_PARAMS, ...overrides }
 }
 
-// Renders a single useSyncStream subscriber and exposes its latest state plus
-// every payload delivered to onMessage. Mounting/unmounting is driven through
-// the returned `unmount` so teardown timing can be asserted.
 function renderSubscriber(params: StreamParams | null, enabled = true) {
   const controls: HarnessControls = {
     getState: () => DEFAULT,
@@ -219,10 +188,6 @@ const DEFAULT: StreamState = {
   nextRetryAt: undefined,
 }
 
-// Renders a single useSyncStream subscriber whose params can be swapped while the
-// provider stays mounted. Changing sort/search/filters mints a new stream key,
-// which is exactly the view-parameter swap that drives openConnection's handoff
-// path. Exposes the latest state plus a `swap` to drive new params imperatively.
 function renderSwappableSubscriber(initialParams: StreamParams) {
   const controls: HarnessControls = {
     getState: () => DEFAULT,
@@ -261,10 +226,6 @@ function renderSwappableSubscriber(initialParams: StreamParams) {
   }
 }
 
-// Renders a subscriber whose mount state can be toggled while the surrounding
-// SyncStreamProvider stays mounted. This is required to observe the debounced
-// (ENTRY_TEARDOWN_DELAY_MS) teardown path: unmounting the whole tree would also
-// unmount the provider, whose own cleanup closes the connection immediately.
 function renderToggleableSubscriber(params: StreamParams) {
   let setMounted: (mounted: boolean) => void = () => {}
 
@@ -288,7 +249,6 @@ function renderToggleableSubscriber(params: StreamParams) {
   }
 }
 
-// Flush the 0ms queueConnectionUpdate debounce so openConnection actually runs.
 function flushConnectionQueue() {
   act(() => {
     vi.advanceTimersByTime(0)
@@ -300,7 +260,6 @@ describe("SyncStreamContext", () => {
     it("opens exactly one EventSource at the batch URL and closes it on teardown", () => {
       const { unmountSubscriber } = renderToggleableSubscriber(BASE_PARAMS)
 
-      // queueConnectionUpdate batches the open behind a 0ms timeout.
       expect(MockEventSource.instances).toHaveLength(0)
       flushConnectionQueue()
 
@@ -322,26 +281,47 @@ describe("SyncStreamContext", () => {
       expect(source.url).toBe(expectedUrl)
       expect(source.withCredentials).toBe(true)
 
-      // All four server event listeners are attached.
       expect(source.hasListener("init")).toBe(true)
       expect(source.hasListener("update")).toBe(true)
       expect(source.hasListener("stream-error")).toBe(true)
       expect(source.hasListener("heartbeat")).toBe(true)
 
-      // Unmounting the subscriber removes the listener, but entry teardown is
-      // debounced by ENTRY_TEARDOWN_DELAY_MS (200ms) so the source stays open.
       unmountSubscriber()
       expect(source.closed).toBe(false)
 
-      // The teardown timer fires at the 200ms boundary and itself queues a 0ms
-      // connection update; advancing just past the boundary lets that nested
-      // timer run so ensureConnection sees zero entries and closes the source.
       act(() => {
-        vi.advanceTimersByTime(201) // ENTRY_TEARDOWN_DELAY_MS + queued update
+        vi.advanceTimersByTime(201)
       })
 
       expect(source.closed).toBe(true)
       expect(MockEventSource.instances).toHaveLength(1)
+    })
+
+    it("sends the summary option on the wire", () => {
+      renderSubscriber({ ...BASE_PARAMS, summary: true })
+      flushConnectionQueue()
+
+      const url = new URL(MockEventSource.instances[0].url, "http://localhost")
+      const streams = JSON.parse(url.searchParams.get("streams") ?? "[]")
+      expect(streams[0].summary).toBe(true)
+    })
+
+    it("gives a grouped subscription its own key and sends groupCopies only on it", () => {
+      const grouped = { ...BASE_PARAMS, groupCopies: true }
+      expect(createStreamKey(grouped)).not.toBe(createStreamKey(BASE_PARAMS))
+      expect(createStreamKey({ ...BASE_PARAMS, groupCopies: false })).toBe(createStreamKey(BASE_PARAMS))
+      expect(createStreamKey(BASE_PARAMS)).not.toContain("groupCopies")
+
+      renderSubscriber(BASE_PARAMS)
+      renderSubscriber(grouped)
+      flushConnectionQueue()
+
+      const [flat, groupedStream] = MockEventSource.instances.map(source =>
+        JSON.parse(new URL(source.url, "http://localhost").searchParams.get("streams") ?? "[]")[0])
+      expect(flat.key).toBe(createStreamKey(BASE_PARAMS))
+      expect("groupCopies" in flat).toBe(false)
+      expect(groupedStream.key).toBe(createStreamKey(grouped))
+      expect(groupedStream.groupCopies).toBe(true)
     })
 
     it("marks the entry connected once an update payload arrives", () => {
@@ -423,8 +403,6 @@ describe("SyncStreamContext", () => {
           meta: { instanceId: 1, timestamp: "now", streamKey: key },
           data: { torrents: [], total: 0 },
         })
-        // Frame 5 was missed. The next aggregate-only frame proves the gap even
-        // though it carries no changed rows.
         source.emit("delta", {
           type: "delta",
           version: { major: 3, minor: 6 },
@@ -432,8 +410,6 @@ describe("SyncStreamContext", () => {
           meta: { instanceId: 1, timestamp: "now", streamKey: key },
           data: { torrents: [], total: 0 },
         })
-        // A second bad frame before the queued reconnect runs must not create a
-        // second replacement connection.
         source.emit("delta", {
           type: "delta",
           version: { major: 3, minor: 7 },
@@ -563,6 +539,38 @@ describe("SyncStreamContext", () => {
       expect(stateB.retryAttempt).toBe(0)
     })
 
+    it("keeps a server-error subscription polling while shared recovery waits", () => {
+      const paramsB = makeParams({ instanceId: 2 })
+      let stateB = DEFAULT
+      function Subscribers() {
+        useSyncStream(BASE_PARAMS)
+        stateB = useSyncStream(paramsB)
+        return null
+      }
+      render(<TestProviders><Subscribers /></TestProviders>)
+      flushConnectionQueue()
+      const source = MockEventSource.instances[0]
+      act(() => {
+        source.emitOpen()
+        source.emit("init", {
+          type: "init", version: { major: 1, minor: 1 },
+          meta: { streamKey: createStreamKey(BASE_PARAMS) }, data: { torrents: [] },
+        })
+        source.emit("stream-error", {
+          type: "stream-error", error: "instance unreachable",
+          meta: { streamKey: createStreamKey(paramsB) },
+        })
+      })
+      expect(streamFallbackPollInterval(stateB, 3000)).toBe(false)
+      act(() => source.emit("delta", {
+        type: "delta", version: { major: 1, minor: 3 },
+        delta: { baseVersion: { major: 1, minor: 2 } },
+        meta: { streamKey: createStreamKey(BASE_PARAMS) }, data: { torrents: [] },
+      }))
+      expect(source.closed).toBe(true)
+      expect(streamFallbackPollInterval(stateB, 3000)).toBe(3000)
+    })
+
     it("resets recovery using only subscriptions sent to the source", () => {
       let state = DEFAULT
       function Subscribers() {
@@ -629,8 +637,6 @@ describe("SyncStreamContext", () => {
 
       const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_000_000)
 
-      // attempt 1 -> 4000, 2 -> 8000, 3 -> 16000, 4 -> 30000 (cap),
-      // 5 -> 30000, 6 -> 30000.
       const expectedDelays = [4000, 8000, 16000, 30000, 30000, 30000]
 
       for (let i = 0; i < expectedDelays.length; i++) {
@@ -645,12 +651,9 @@ describe("SyncStreamContext", () => {
         expect(state.retryAttempt).toBe(i + 1)
         expect(state.nextRetryAt).toBe(1_000_000 + expectedDelays[i])
 
-        // Fire the scheduled reconnect so the next attempt can be scheduled.
         act(() => {
           vi.advanceTimersByTime(expectedDelays[i])
         })
-        // ensureConnection reopens via the same synchronous path here (no
-        // queueConnectionUpdate), so a fresh source already exists.
       }
 
       nowSpy.mockRestore()
@@ -669,7 +672,6 @@ describe("SyncStreamContext", () => {
         })
 
         if (i < delays.length - 1) {
-          // Not yet at the cap: error is the generic disconnect code.
           expect(controls.getState().error).toBe(STREAM_ERROR_DISCONNECTED)
           expect(controls.getState().error).not.toBe(STREAM_ERROR_RETRY_EXHAUSTED)
           act(() => {
@@ -678,9 +680,7 @@ describe("SyncStreamContext", () => {
         }
       }
 
-      expect(controls.getState().retryAttempt).toBe(6) // MAX_RETRY_ATTEMPTS
-      // The error is a stable machine code (not English prose) so the UI can map it
-      // to localized streamStatus.* copy instead of leaking English to non-en locales.
+      expect(controls.getState().retryAttempt).toBe(6)
       expect(controls.getState().error).toBe(STREAM_ERROR_RETRY_EXHAUSTED)
       expect(isClientConnectionErrorCode(controls.getState().error)).toBe(true)
     })
@@ -694,19 +694,15 @@ describe("SyncStreamContext", () => {
       const source = MockEventSource.instances[0]
       act(() => {
         source.emitOpen()
-        // The first event switches the watchdog from the init grace to the 15s
-        // steady-state budget this test exercises.
         source.emit("heartbeat")
       })
       expect(MockEventSource.instances).toHaveLength(1)
 
-      // 14.999s: still alive.
       act(() => {
         vi.advanceTimersByTime(STALE - 1)
       })
       expect(source.closed).toBe(false)
 
-      // Crossing 15s trips the watchdog -> closeConnection + scheduleReconnect.
       act(() => {
         vi.advanceTimersByTime(1)
       })
@@ -716,9 +712,6 @@ describe("SyncStreamContext", () => {
     })
 
     it("does NOT kill a slow init whose first event lands after 15s but within the grace", () => {
-      // The init is a single large SSE event that can take longer than the 15s
-      // steady-state budget to drain on a big instance; the pre-first-event grace
-      // must keep the connection alive so it is not torn down into a reconnect storm.
       renderSubscriber(BASE_PARAMS)
       flushConnectionQueue()
 
@@ -727,14 +720,12 @@ describe("SyncStreamContext", () => {
         source.emitOpen()
       })
 
-      // 30s with no event yet: past the old 15s watchdog, still within the grace.
       act(() => {
         vi.advanceTimersByTime(30_000)
       })
       expect(source.closed).toBe(false)
       expect(MockEventSource.instances).toHaveLength(1)
 
-      // The init finally lands; from here the normal 15s budget applies.
       act(() => {
         source.emit("init", { type: "init", version: { major: 1, minor: 1 }, meta: { instanceId: 1, timestamp: "now", streamKey: createStreamKey(BASE_PARAMS) }, data: { torrents: [], total: 0 } })
       })
@@ -757,8 +748,6 @@ describe("SyncStreamContext", () => {
         source.emitOpen()
       })
 
-      // Emit a heartbeat every 10s for 50s. The 15s watchdog never elapses
-      // because each heartbeat resets it.
       for (let i = 0; i < 5; i++) {
         act(() => {
           vi.advanceTimersByTime(10_000)
@@ -767,7 +756,6 @@ describe("SyncStreamContext", () => {
         expect(source.closed).toBe(false)
       }
 
-      // Only ever one source: no reconnect happened.
       expect(MockEventSource.instances).toHaveLength(1)
       expect(source.closed).toBe(false)
     })
@@ -817,7 +805,6 @@ describe("SyncStreamContext", () => {
         expect(stateB.dataStalled).toBe(false)
       }
 
-      // B also goes silent. Recovering A must not extend B's remaining budget.
       for (let elapsed = 0; elapsed < 60_000; elapsed += 10_000) {
         act(() => {
           vi.advanceTimersByTime(10_000)
@@ -1023,34 +1010,26 @@ describe("SyncStreamContext", () => {
 
       const source = MockEventSource.instances[0]
       act(() => {
-        source.emitOpen() // readyState = OPEN
-        // First event -> steady-state 15s watchdog (this test asserts that budget).
+        source.emitOpen()
         source.emit("heartbeat")
       })
 
-      // Tab goes hidden: the stale timer is cleared (timing is meaningless while throttled).
       act(() => {
         setVisibility("hidden")
       })
 
-      // Simulate a throttled background tab: advance WELL past the stale window. With the
-      // old code an overdue timer would have fired; with the hidden-clear it must not.
       act(() => {
         vi.advanceTimersByTime(STALE * 3)
       })
       expect(source.closed).toBe(false)
       expect(MockEventSource.instances).toHaveLength(1)
 
-      // Refocus: connection is still OPEN, so we must re-arm a FRESH watchdog and NOT
-      // tear down / reconnect the healthy connection.
       act(() => {
         setVisibility("visible")
       })
       expect(source.closed).toBe(false)
       expect(MockEventSource.instances).toHaveLength(1)
 
-      // The fresh watchdog has the full STREAM_STALE_TIMEOUT_MS again: just under it,
-      // still alive; crossing it trips a reconnect (proving the timer was actually re-armed).
       act(() => {
         vi.advanceTimersByTime(STALE - 1)
       })
@@ -1067,16 +1046,13 @@ describe("SyncStreamContext", () => {
 
       const source = MockEventSource.instances[0]
       act(() => {
-        source.emitOpen() // arms the 15s stale watchdog, readyState = OPEN
+        source.emitOpen()
       })
 
       act(() => {
         setVisibility("hidden")
       })
 
-      // Background heartbeats keep arriving. They must NOT resurrect the watchdog
-      // while hidden: a re-armed timer under background throttling false-fires and
-      // flips the stream to REST polling. Emit one, then blow well past the window.
       act(() => {
         source.emit("heartbeat", { type: "heartbeat", meta: { timestamp: "now" } })
         vi.advanceTimersByTime(STALE * 3)
@@ -1084,7 +1060,6 @@ describe("SyncStreamContext", () => {
       expect(source.closed).toBe(false)
       expect(MockEventSource.instances).toHaveLength(1)
 
-      // Refocus re-arms a fresh watchdog: still alive just under it, trips just over.
       act(() => {
         setVisibility("visible")
       })
@@ -1105,10 +1080,8 @@ describe("SyncStreamContext", () => {
       const first = MockEventSource.instances[0]
       act(() => {
         first.emitOpen()
-        first.emitError() // network error -> source CLOSED, closeConnection
+        first.emitError()
       })
-      // The error path schedules a reconnect; the visibility path then resets retry
-      // state and reopens immediately.
       expect(controls.getState().retrying).toBe(true)
 
       const countAfterError = MockEventSource.instances.length
@@ -1118,9 +1091,7 @@ describe("SyncStreamContext", () => {
       })
       flushConnectionQueue()
 
-      // A new source was opened by the visibility reconnect path.
       expect(MockEventSource.instances.length).toBeGreaterThan(countAfterError)
-      // Retry state was reset (resetRetry:true).
       expect(controls.getState().retryAttempt).toBe(0)
     })
   })
@@ -1145,7 +1116,6 @@ describe("SyncStreamContext", () => {
         source.emitTransientError()
       })
 
-      // The native EventSource retry is left to proceed: nothing is torn down.
       expect(source.closed).toBe(false)
       expect(MockEventSource.instances).toHaveLength(1)
       expect(controls.getState().connected).toBe(true)
@@ -1163,7 +1133,7 @@ describe("SyncStreamContext", () => {
         source.emitOpen()
       })
       act(() => {
-        source.emitError() // terminal: readyState=CLOSED before onerror fires
+        source.emitError()
       })
 
       expect(source.closed).toBe(true)
@@ -1179,15 +1149,13 @@ describe("SyncStreamContext", () => {
       const source = MockEventSource.instances[0]
 
       act(() => {
-        source.emitOpen() // arms the watchdog (init grace, no event yet)
+        source.emitOpen()
       })
       act(() => {
-        source.emitTransientError() // CONNECTING: does not escalate
+        source.emitTransientError()
       })
       expect(source.closed).toBe(false)
 
-      // No event ever arrives, so the longer pre-first-event grace applies; just
-      // under it the connection is still alive, and crossing it escalates.
       act(() => {
         vi.advanceTimersByTime(INITIAL_GRACE - 1)
       })
@@ -1206,18 +1174,12 @@ describe("SyncStreamContext", () => {
       flushConnectionQueue()
       const source = MockEventSource.instances[0]
 
-      // Server unreachable from mount: the browser keeps retrying (CONNECTING) and
-      // never fires onopen, so handleSourceError defers to the native retry...
       act(() => {
         source.emitTransientError()
       })
       expect(source.closed).toBe(false)
       expect(controls.getState().retrying).toBe(false)
 
-      // ...but a connection that never opens must still escalate via the stale
-      // watchdog armed at connection creation (not only in onopen), so qui's own
-      // backoff and offline state engage instead of waiting silently forever. No
-      // event ever arrives, so the longer pre-first-event grace governs the timing.
       act(() => {
         vi.advanceTimersByTime(INITIAL_GRACE)
       })
@@ -1249,9 +1211,6 @@ describe("SyncStreamContext", () => {
       emitInitFor(first, BASE_PARAMS)
       expect(controls.getState().connected).toBe(true)
 
-      // Each swap mints a new stream key, tearing down the old EventSource and
-      // opening a new one. The new socket opens and delivers init well within the
-      // grace window, so connected must never flip false during the handoff.
       const sorts = ["name", "size", "added_on", "progress"]
       for (const sort of sorts) {
         const nextParams = makeParams({ sort })
@@ -1259,7 +1218,6 @@ describe("SyncStreamContext", () => {
         flushConnectionQueue()
 
         const source = MockEventSource.instances[MockEventSource.instances.length - 1]
-        // Socket opens, then a fast init resolves it -- still inside the grace window.
         act(() => {
           source.emitOpen()
           vi.advanceTimersByTime(100)
@@ -1282,7 +1240,6 @@ describe("SyncStreamContext", () => {
       emitInitFor(first, BASE_PARAMS)
       expect(controls.getState().connected).toBe(true)
 
-      // Swap to a new key (cold filter): teardown + reopen.
       const nextParams = makeParams({ sort: "size" })
       swap(nextParams)
       flushConnectionQueue()
@@ -1290,23 +1247,16 @@ describe("SyncStreamContext", () => {
       const second = MockEventSource.instances[MockEventSource.instances.length - 1]
       expect(second).not.toBe(first)
 
-      // The replacement socket opens promptly, but its first snapshot is slow.
       act(() => {
         second.emitOpen()
       })
 
-      // Advance PAST the base grace window with no init yet. Because the socket has
-      // demonstrably opened, onopen refreshed the handoff and the stream must not
-      // flip offline / re-enable polling.
       act(() => {
         vi.advanceTimersByTime(GRACE + 500)
       })
       expect(controls.getState().connected).toBe(true)
       expect(controls.getState().error).toBeNull()
 
-      // The slow init finally arrives on the live source and resolves the handoff
-      // cleanly. (Tearing down the prior view's entry may have reopened a fresh
-      // source meanwhile, so deliver init on whichever source is current.)
       const live = MockEventSource.instances[MockEventSource.instances.length - 1]
       emitInitFor(live, nextParams)
       expect(controls.getState().connected).toBe(true)
@@ -1324,13 +1274,10 @@ describe("SyncStreamContext", () => {
       emitInitFor(first, BASE_PARAMS)
       expect(controls.getState().connected).toBe(true)
 
-      // Swap to a new key, but never open the replacement socket nor deliver init.
       swap(makeParams({ sort: "size" }))
       flushConnectionQueue()
-      expect(controls.getState().connected).toBe(true) // still in the grace window
+      expect(controls.getState().connected).toBe(true)
 
-      // The grace window elapses with no onopen and no init: the existing fixed-window
-      // behaviour must still flip the stream offline so REST polling resumes.
       act(() => {
         vi.advanceTimersByTime(GRACE)
       })
@@ -1345,13 +1292,6 @@ describe("SyncStreamContext", () => {
 
       expect(MockEventSource.instances).toHaveLength(0)
       expect(controls.getState().connected).toBe(false)
-    })
-
-    it("does not open an EventSource for a negative instanceId", () => {
-      renderSubscriber(makeParams({ instanceId: -5 }))
-      flushConnectionQueue()
-
-      expect(MockEventSource.instances).toHaveLength(0)
     })
   })
 
@@ -1381,7 +1321,6 @@ describe("SyncStreamContext", () => {
       })
       flushConnectionQueue()
 
-      // Identical StreamParams collapse to one entry / signature -> one source.
       expect(MockEventSource.instances).toHaveLength(1)
 
       const source = MockEventSource.instances[0]
@@ -1395,7 +1334,6 @@ describe("SyncStreamContext", () => {
         })
       })
 
-      // Both subscribers share the same entry and both receive the payload.
       expect(controlsA.payloads).toHaveLength(1)
       expect(controlsB.payloads).toHaveLength(1)
       expect(controlsA.getState().connected).toBe(true)
@@ -1496,8 +1434,6 @@ describe("SyncStreamContext", () => {
       })
       flushConnectionQueue()
 
-      // Two distinct entries -> still a single multiplexed source, but the URL
-      // carries both stream payloads.
       expect(MockEventSource.instances).toHaveLength(1)
       const decoded = decodeStreamsParam(MockEventSource.instances[0].url)
       expect(decoded).toHaveLength(2)
@@ -1506,12 +1442,10 @@ describe("SyncStreamContext", () => {
   })
 })
 
-const STALE = 15000 // STREAM_STALE_TIMEOUT_MS (applies once the first event has arrived)
-const INITIAL_GRACE = 60000 // STREAM_INITIAL_TIMEOUT_MS (applies until the first event)
-const GRACE = 1200 // HANDOFF_GRACE_PERIOD_MS
+const STALE = 15000
+const INITIAL_GRACE = 60000
+const GRACE = 1200
 
-// jsdom defaults document.visibilityState to "visible" and makes it read-only,
-// so override it via a getter and fire the real visibilitychange event.
 function setVisibility(state: "visible" | "hidden") {
   Object.defineProperty(document, "visibilityState", {
     configurable: true,
@@ -1554,7 +1488,6 @@ describe("SyncStreamContext activity channel", () => {
     })
     flushConnectionQueue()
 
-    // A single EventSource opens with activity=1 and no streams param.
     expect(MockEventSource.instances).toHaveLength(1)
     const source = MockEventSource.instances[0]
     expect(source.url).toContain("activity=1")
@@ -1596,16 +1529,12 @@ describe("SyncStreamContext activity channel", () => {
 
     act(() => {
       source.emitOpen()
-      // Malformed activity payload must not throw or invalidate.
       source.emit("activity", { type: "activity" })
-      // A heartbeat keeps the watchdog alive (no reconnect) without invalidating.
       source.emit("heartbeat", { type: "heartbeat", meta: { timestamp: "now" } })
     })
 
     expect(invalidateSpy).not.toHaveBeenCalled()
 
-    // Advancing past the stale window without any event would reconnect; the
-    // heartbeat above reset it, so the original source is still the only one.
     act(() => {
       vi.advanceTimersByTime(STALE - 1)
     })
@@ -1634,20 +1563,16 @@ describe("SyncStreamContext activity channel", () => {
     flushConnectionQueue()
 
     const first = MockEventSource.instances[0]
-    // First open arms reconnect reconciliation but must NOT invalidate: the
-    // activity-backed queries just mounted and fetched.
     act(() => {
       first.emitOpen()
     })
     expect(invalidateSpy).not.toHaveBeenCalled()
 
-    // Drop the connection and let the backoff timer reopen it. The new per-session
-    // activity topic cannot replay anything published while we were down.
     act(() => {
       first.emitError()
     })
     act(() => {
-      vi.advanceTimersByTime(4000) // RETRY_BASE_DELAY_MS
+      vi.advanceTimersByTime(4000)
     })
 
     const second = MockEventSource.instances[MockEventSource.instances.length - 1]
@@ -1658,7 +1583,6 @@ describe("SyncStreamContext activity channel", () => {
       second.emitOpen()
     })
 
-    // No activity event was emitted; reconciliation came purely from the reconnect.
     const invalidatedKeys = invalidateSpy.mock.calls.map(
       ([arg]) => (arg as { queryKey: unknown }).queryKey
     )
@@ -1688,18 +1612,14 @@ describe("SyncStreamContext activity channel", () => {
     })
     flushConnectionQueue()
 
-    // The first attempt fails before it ever opens (events could be missed during
-    // this pre-first-open window).
     const first = MockEventSource.instances[0]
     act(() => {
       first.emitError()
     })
     expect(invalidateSpy).not.toHaveBeenCalled()
 
-    // Backoff reopens. This is the first *successful* open, but because it followed
-    // a failure it must still reconcile rather than trust mount-time data.
     act(() => {
-      vi.advanceTimersByTime(4000) // RETRY_BASE_DELAY_MS
+      vi.advanceTimersByTime(4000)
     })
     const second = MockEventSource.instances[MockEventSource.instances.length - 1]
     expect(second).not.toBe(first)
@@ -1716,6 +1636,83 @@ describe("SyncStreamContext activity channel", () => {
   })
 })
 
+describe("SyncStreamContext server build", () => {
+  async function openActivityStream() {
+    vi.spyOn(api, "getApplicationInfo")
+      .mockResolvedValueOnce({ version: "1.14.2" } as unknown as ApplicationInfo)
+      .mockResolvedValue({ version: "1.15.0" } as unknown as ApplicationInfo)
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+
+    function ActivityConsumer() {
+      useActivityStream()
+      return null
+    }
+
+    function BuildConsumer() {
+      const { data } = useQuery(serverBuildQuery)
+      return <output>{data?.version}</output>
+    }
+
+    const view = render(
+      <QueryClientProvider client={client}>
+        <SyncStreamProvider>
+          <ActivityConsumer />
+          <BuildConsumer />
+        </SyncStreamProvider>
+      </QueryClientProvider>
+    )
+    flushConnectionQueue()
+
+    const first = MockEventSource.instances[0]
+    act(() => {
+      first.emitOpen()
+      first.emit("connection", { connectionId: "first" })
+    })
+    await settle()
+    const shownBuild = () => view.container.querySelector("output")?.textContent
+    return { first, shownBuild }
+  }
+
+  async function settle() {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+  }
+
+  it("shows the new server build when the browser reconnects the stream by itself", async () => {
+    const { first, shownBuild } = await openActivityStream()
+    expect(shownBuild()).toBe("1.14.2")
+
+    act(() => {
+      first.emitTransientError()
+      first.emitOpen()
+    })
+    await settle()
+
+    expect(shownBuild()).toBe("1.15.0")
+  })
+
+  it("shows the new server build when the stream opens after a failed attempt", async () => {
+    const { first, shownBuild } = await openActivityStream()
+    expect(shownBuild()).toBe("1.14.2")
+
+    act(() => {
+      first.emitError()
+    })
+    act(() => {
+      vi.advanceTimersByTime(4000)
+    })
+    const second = MockEventSource.instances[MockEventSource.instances.length - 1]
+    expect(second).not.toBe(first)
+    act(() => {
+      second.emitOpen()
+    })
+    await settle()
+
+    expect(shownBuild()).toBe("1.15.0")
+  })
+})
+
 describe("isClientConnectionErrorCode", () => {
   it("recognizes client connection-state codes so the UI shows localized copy", () => {
     expect(isClientConnectionErrorCode(STREAM_ERROR_DISCONNECTED)).toBe(true)
@@ -1723,10 +1720,373 @@ describe("isClientConnectionErrorCode", () => {
   })
 
   it("treats backend payload error text and empty values as non-client errors", () => {
-    // Dynamic backend text must still be displayed verbatim, so it is not a client code.
     expect(isClientConnectionErrorCode("instance unreachable: connection refused")).toBe(false)
     expect(isClientConnectionErrorCode(null)).toBe(false)
     expect(isClientConnectionErrorCode(undefined)).toBe(false)
     expect(isClientConnectionErrorCode("")).toBe(false)
+  })
+})
+
+describe("stream fallback poll interval", () => {
+  it("slows a stalled view, stops on a server error, and polls again after a dropped connection", async () => {
+    const poll = vi.fn(async () => null)
+    function Poller() {
+      const state = useSyncStream(BASE_PARAMS, { enabled: true })
+      useQuery({
+        queryKey: ["fallback-poll"],
+        queryFn: poll,
+        enabled: !isStreamUsable(state),
+        refetchInterval: streamFallbackPollInterval(state, 3000),
+      })
+      return null
+    }
+    act(() => {
+      render(<Poller />, { wrapper: TestProviders })
+    })
+    flushConnectionQueue()
+    const source = MockEventSource.instances[0]
+    const key = createStreamKey(BASE_PARAMS)
+    const countPolls = async (ms: number, heartbeats = true) => {
+      poll.mockClear()
+      for (let left = ms; left > 0; left -= 10_000) {
+        await act(() => vi.advanceTimersByTimeAsync(Math.min(left, 10_000)))
+        if (heartbeats) act(() => source.emit("heartbeat"))
+      }
+      return poll.mock.calls.length
+    }
+
+    act(() => {
+      source.emitOpen()
+      source.emit("init", {
+        type: "init", version: { major: 1, minor: 1 },
+        meta: { streamKey: key }, data: { torrents: [], total: 0 },
+      })
+    })
+    await countPolls(120_000)
+    expect(await countPolls(29_000)).toBe(0)
+    expect(await countPolls(2_000)).toBe(1)
+
+    act(() => source.emit("stream-error", {
+      type: "stream-error", error: "Temporary sync failure", meta: { streamKey: key },
+    }))
+    expect(await countPolls(60_000)).toBe(0)
+
+    act(() => source.emitError())
+    expect(await countPolls(9_500, false)).toBe(3)
+  })
+})
+
+describe("subscription changes on an open stream", () => {
+  const MAIN = makeParams({ page: 0, limit: 300 })
+  const SPEEDS = makeParams({ page: 0, limit: 1, summary: true })
+  const details = (hash: string) => makeParams({ page: 0, limit: 1, filters: { hashes: [hash] } as StreamParams["filters"] })
+
+  function renderTableWithDetails() {
+    let setHash: (hash: string | null) => void = () => {}
+    let remountExtra: () => void = () => {}
+    let showSpeeds: () => void = () => {}
+    function Extra() {
+      useSyncStream(MAIN, {})
+      return null
+    }
+    function Speeds() {
+      useSyncStream(SPEEDS, {})
+      return null
+    }
+    function Details({ hash }: { hash: string }) {
+      useSyncStream(useMemo(() => details(hash), [hash]), {})
+      return null
+    }
+    function Root() {
+      const [hash, updateHash] = useState<string | null>(null)
+      const [extra, updateExtra] = useState(0)
+      const [speeds, updateSpeeds] = useState(false)
+      setHash = updateHash
+      remountExtra = () => updateExtra(n => n + 1)
+      showSpeeds = () => updateSpeeds(true)
+      useSyncStream(MAIN, {})
+      return <>{hash ? <Details hash={hash} /> : null}{extra > 0 ? <Extra key={extra} /> : null}{speeds ? <Speeds /> : null}</>
+    }
+    act(() => {
+      render(<Root />, { wrapper: TestProviders })
+    })
+    flushConnectionQueue()
+    const source = MockEventSource.instances[0]
+    act(() => {
+      source.emitOpen()
+      source.emit("connection", { type: "connection", connectionId: "qui-conn-7" })
+      source.emit("init", {
+        type: "init", version: { major: 1, minor: 1 },
+        meta: { streamKey: createStreamKey(MAIN) }, data: { torrents: [], total: 0 },
+      })
+    })
+    return {
+      source,
+      select: (hash: string | null) => {
+        act(() => setHash(hash))
+        flushConnectionQueue()
+      },
+      remountMainView: () => {
+        act(() => remountExtra())
+        flushConnectionQueue()
+      },
+      addSpeedsView: () => {
+        act(() => showSpeeds())
+        flushConnectionQueue()
+      },
+    }
+  }
+
+  const streamKeysOf = (url: string) => decodeStreamsParam(url).map(s => (s as { key?: string }).key).sort()
+
+  async function settle() {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500)
+    })
+  }
+
+  afterEach(() => vi.restoreAllMocks())
+
+  it("adds and removes a view with a change request and keeps the stream open", async () => {
+    const change = vi.spyOn(api, "changeStreamSubscriptions").mockResolvedValue(undefined)
+    const { source, select } = renderTableWithDetails()
+
+    select("aaa")
+    await settle()
+    expect(change).toHaveBeenCalledTimes(1)
+    expect(change).toHaveBeenLastCalledWith("qui-conn-7", [expect.objectContaining({ key: createStreamKey(details("aaa")), limit: 1 })], [], expect.any(AbortSignal))
+
+    select(null)
+    await settle()
+    expect(change).toHaveBeenCalledTimes(2)
+    expect(change).toHaveBeenLastCalledWith("qui-conn-7", [], [createStreamKey(details("aaa"))], expect.any(AbortSignal))
+
+    expect(MockEventSource.instances).toEqual([source])
+    expect(source.closed).toBe(false)
+  })
+
+  it.each([false, true])("switches from one torrent to another with one change request, gap=%s", async gap => {
+    const change = vi.spyOn(api, "changeStreamSubscriptions").mockResolvedValue(undefined)
+    const { source, select, remountMainView, addSpeedsView } = renderTableWithDetails()
+    select("aaa")
+    await settle()
+    act(() => source.emit("init", {
+      type: "init", version: { major: 2, minor: 1 },
+      meta: { streamKey: createStreamKey(details("aaa")) }, data: { torrents: [], total: 0 },
+    }))
+    change.mockClear()
+
+    if (gap) {
+      select(null)
+      remountMainView()
+    }
+    select("bbb")
+    remountMainView()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50)
+    })
+    expect(change).toHaveBeenCalledTimes(1)
+    expect(change).toHaveBeenLastCalledWith(
+      "qui-conn-7",
+      [expect.objectContaining({ key: createStreamKey(details("bbb")) })],
+      [createStreamKey(details("aaa"))],
+      expect.any(AbortSignal)
+    )
+
+    addSpeedsView()
+    await settle()
+    expect(change).toHaveBeenCalledTimes(2)
+    expect(change).toHaveBeenLastCalledWith("qui-conn-7", [expect.objectContaining({ key: createStreamKey(SPEEDS) })], [], expect.any(AbortSignal))
+    expect(MockEventSource.instances).toEqual([source])
+  })
+
+  it("adds a view back when it mounts again after a change removed it", async () => {
+    const change = vi.spyOn(api, "changeStreamSubscriptions").mockResolvedValue(undefined)
+    const { select, addSpeedsView } = renderTableWithDetails()
+    select("aaa")
+    await settle()
+    change.mockClear()
+
+    select(null)
+    addSpeedsView()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50)
+    })
+    expect(change).toHaveBeenLastCalledWith("qui-conn-7", [expect.objectContaining({ key: createStreamKey(SPEEDS) })], [createStreamKey(details("aaa"))], expect.any(AbortSignal))
+
+    select("aaa")
+    await settle()
+    expect(change).toHaveBeenCalledTimes(2)
+    expect(change).toHaveBeenLastCalledWith("qui-conn-7", [expect.objectContaining({ key: createStreamKey(details("aaa")) })], [], expect.any(AbortSignal))
+  })
+
+  it("reopens the stream when a change request fails, with the current views in the URL", async () => {
+    vi.spyOn(api, "changeStreamSubscriptions").mockRejectedValue(new Error("connection not found"))
+    const { source, select } = renderTableWithDetails()
+
+    select("aaa")
+    await settle()
+    expect(source.closed).toBe(true)
+    expect(MockEventSource.instances).toHaveLength(2)
+    expect(streamKeysOf(MockEventSource.instances[1].url)).toEqual([createStreamKey(MAIN), createStreamKey(details("aaa"))].sort())
+  })
+
+  it("gives the first init its grace after the connection event", () => {
+    function Root() {
+      useSyncStream(MAIN, {})
+      return null
+    }
+    act(() => {
+      render(<Root />, { wrapper: TestProviders })
+    })
+    flushConnectionQueue()
+    const source = MockEventSource.instances[0]
+    act(() => {
+      source.emitOpen()
+      source.emit("connection", { type: "connection", connectionId: "qui-conn-7" })
+    })
+    act(() => {
+      vi.advanceTimersByTime(INITIAL_GRACE - 1)
+    })
+    expect(source.closed).toBe(false)
+  })
+
+  it("gives the first init after a native retry its grace", () => {
+    function Root() {
+      useSyncStream(MAIN, {})
+      return null
+    }
+    act(() => {
+      render(<Root />, { wrapper: TestProviders })
+    })
+    flushConnectionQueue()
+    const source = MockEventSource.instances[0]
+    act(() => {
+      source.emitOpen()
+      source.emit("init", {
+        type: "init", version: { major: 1, minor: 1 },
+        meta: { streamKey: createStreamKey(MAIN) }, data: { torrents: [], total: 0 },
+      })
+      source.emitTransientError()
+      source.emitOpen()
+    })
+    act(() => {
+      vi.advanceTimersByTime(INITIAL_GRACE - 1)
+    })
+    expect(source.closed).toBe(false)
+  })
+
+  it("sends the views that changed to the new server connection after a native retry", async () => {
+    const change = vi.spyOn(api, "changeStreamSubscriptions").mockResolvedValue(undefined)
+    const { source, select } = renderTableWithDetails()
+    select("aaa")
+    await settle()
+    change.mockClear()
+
+    act(() => source.emit("connection", { type: "connection", connectionId: "qui-conn-8" }))
+    await settle()
+    expect(change).toHaveBeenCalledTimes(1)
+    expect(change).toHaveBeenLastCalledWith("qui-conn-8", [expect.objectContaining({ key: createStreamKey(details("aaa")) })], [], expect.any(AbortSignal))
+    expect(MockEventSource.instances).toEqual([source])
+  })
+
+  it("lists the current views in the URL of the stream after a reconnect", async () => {
+    vi.spyOn(api, "changeStreamSubscriptions").mockResolvedValue(undefined)
+    const { source, select } = renderTableWithDetails()
+    select("aaa")
+    await settle()
+    select("bbb")
+    await settle()
+
+    act(() => source.emitError())
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(MockEventSource.instances).toHaveLength(2)
+    expect(streamKeysOf(MockEventSource.instances[1].url)).toEqual([createStreamKey(MAIN), createStreamKey(details("bbb"))].sort())
+  })
+
+  it.each([false, true])("reopens the stream when a change request gets no answer, retry=%s", async retry => {
+    const change = vi.spyOn(api, "changeStreamSubscriptions").mockImplementation((_id, _add, _remove, signal) =>
+      new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason))))
+    const { source, select } = renderTableWithDetails()
+    select("aaa")
+    if (retry) {
+      act(() => source.emit("connection", { type: "connection", connectionId: "qui-conn-8" }))
+    }
+    for (let elapsed = 0; elapsed <= INITIAL_GRACE; elapsed += 5000) {
+      act(() => source.emit("heartbeat"))
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+      })
+    }
+    expect(source.closed).toBe(true)
+    expect(streamKeysOf(MockEventSource.instances[1].url)).toEqual([createStreamKey(MAIN), createStreamKey(details("aaa"))].sort())
+    expect((change.mock.calls[0][3]?.reason as Error | undefined)?.name).toBe("TimeoutError")
+  })
+
+  it("keeps the stream while the server holds a change until the first inits are sent", async () => {
+    const change = vi.spyOn(api, "changeStreamSubscriptions").mockImplementation((_id, _add, _remove, signal) =>
+      new Promise((resolve, reject) => {
+        window.setTimeout(resolve, STALE + 5000)
+        signal?.addEventListener("abort", () => reject(signal.reason))
+      }))
+    const { source, select } = renderTableWithDetails()
+    select("aaa")
+    for (let elapsed = 0; elapsed <= STALE + 5000; elapsed += 5000) {
+      act(() => source.emit("heartbeat"))
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+      })
+    }
+    expect(change).toHaveBeenCalledTimes(1)
+    expect(source.closed).toBe(false)
+    expect(MockEventSource.instances).toEqual([source])
+  })
+
+  it("gives the init of a view that joins the open stream its grace", async () => {
+    vi.spyOn(api, "changeStreamSubscriptions").mockResolvedValue(undefined)
+    const { source, select } = renderTableWithDetails()
+    select("aaa")
+    await settle()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(STALE + 5000)
+    })
+    expect(source.closed).toBe(false)
+
+    act(() => source.emit("init", {
+      type: "init", version: { major: 2, minor: 1 },
+      meta: { streamKey: createStreamKey(details("aaa")) }, data: { torrents: [], total: 0 },
+    }))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(STALE + 1)
+    })
+    expect(source.closed).toBe(true)
+  })
+
+  it("does not hold changes on a new stream behind a stuck request of the old one", async () => {
+    const change = vi.spyOn(api, "changeStreamSubscriptions").mockReturnValueOnce(new Promise(() => {}))
+    const { source, select } = renderTableWithDetails()
+    select("aaa")
+    await settle()
+
+    act(() => source.emitError())
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000)
+    })
+    const next = MockEventSource.instances[1]
+    act(() => {
+      next.emitOpen()
+      next.emit("connection", { type: "connection", connectionId: "qui-conn-9" })
+    })
+    change.mockResolvedValue(undefined)
+    select("bbb")
+    await settle()
+    expect(change).toHaveBeenLastCalledWith(
+      "qui-conn-9",
+      [expect.objectContaining({ key: createStreamKey(details("bbb")) })],
+      [createStreamKey(details("aaa"))],
+      expect.any(AbortSignal)
+    )
   })
 })

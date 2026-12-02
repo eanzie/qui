@@ -14,27 +14,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestNew_DatabaseFilesOwnerOnly verifies the SQLite database and its WAL/SHM
-// sidecars are created owner-only, even under a permissive process umask. A
-// content-sharing UMASK (discussion #1704) must not expose the encrypted
-// credentials and API keys the database holds. Not parallel: umask is
-// process-global.
 func TestNew_DatabaseFilesOwnerOnly(t *testing.T) {
 	old := syscall.Umask(0)
 	defer syscall.Umask(old)
 
 	dbPath := filepath.Join(t.TempDir(), "test.db")
-	db, err := New(dbPath)
+	db, err := New(dbPath, "")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 
-	// WAL mode creates -wal and -shm; all three must be owner-only on disk.
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		p := dbPath + suffix
 		info, statErr := os.Stat(p)
 		if statErr != nil {
-			// -wal/-shm may be absent depending on checkpoint state; only the
-			// main file is guaranteed to exist.
 			if suffix == "" {
 				t.Fatalf("stat %s: %v", p, statErr)
 			}
@@ -44,4 +36,20 @@ func TestNew_DatabaseFilesOwnerOnly(t *testing.T) {
 			t.Errorf("%s mode = %04o, want 0600 (must not be loosened by umask)", p, got)
 		}
 	}
+}
+
+func TestPreMigrationCopyIsOwnerOnly(t *testing.T) {
+	old := syscall.Umask(0)
+	defer syscall.Umask(old)
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "qui.db")
+	openForCopy(t, dbPath, "v1.38.0", copyTestMigrations(t))
+
+	copied := openForCopy(t, dbPath, "v1.39.0-nightly.20261201", copyTestMigrations(t, "a"))
+
+	require.NoError(t, copied.Err)
+	info, err := os.Stat(copied.Path)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 }

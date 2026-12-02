@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import type { Category, Torrent, TorrentCounts, TorrentFilters } from "@/types"
+import type { ListFacts, TorrentSelectionSummary } from "@/contexts/TorrentSelectionContext"
+import type { ActionTarget } from "@/lib/torrent-selection"
+import type { Category, Torrent, TorrentCounts } from "@/types"
 import { useEffect, useRef } from "react"
 
 type FilteredDataUpdate = (
@@ -16,19 +18,7 @@ type FilteredDataUpdate = (
   supportsTrackerHealth?: boolean
 ) => void
 
-type SelectionChange = (
-  selectedHashes: string[],
-  selectedTorrents: Torrent[],
-  isAllSelected: boolean,
-  totalSelectionCount: number,
-  excludeHashes: string[],
-  excludeTargets: Array<{ instanceId: number; hash: string }>,
-  selectedTotalSize: number,
-  selectionFilters?: TorrentFilters
-) => void
-
 export interface UseTorrentTableNotificationsParams {
-  // onFilteredDataUpdate effect inputs
   onFilteredDataUpdate?: FilteredDataUpdate
   isLoading: boolean
   instanceId: number
@@ -37,37 +27,16 @@ export interface UseTorrentTableNotificationsParams {
   tags?: string[]
   totalCount: number
   torrents: Torrent[]
-  // The fully-derived "subcategories active right now" flag (folds in capabilities,
-  // the always-enabled flag, and the user's use_subcategories preference) — the same
-  // value the table/cards render from, so the parent receives a consistent flag.
   allowSubcategories: boolean
   supportsTrackerHealth: boolean
-  // onSelectionChange effect inputs
-  onSelectionChange?: SelectionChange
-  selectedHashes: string[]
-  selectedTorrents: Torrent[]
-  isAllSelected: boolean
-  effectiveSelectionCount: number
-  selectAllExcludeHashes?: string[]
-  selectAllExcludedTargets: Array<{ instanceId: number; hash: string }>
-  selectedTotalSize: number
-  selectAllFilters?: TorrentFilters
-  filters?: TorrentFilters
+  onSelectionChange?: (summary: TorrentSelectionSummary | null) => void
+  actionTarget: ActionTarget
+  totalSize: number
+  excludedSize: number
+  instanceIds?: number[]
+  listFacts: ListFacts
 }
 
-/**
- * Fires the parent-facing onFilteredDataUpdate / onSelectionChange callbacks
- * when the relevant state changes.
- *
- * onFilteredDataUpdate uses an internal lastMetadataRef no-op suppression: it
- * caches the last-emitted metadata per instance and skips the callback when
- * nothing meaningful changed. This is load-bearing for re-render-loop safety —
- * even if the parent supplies an unmemoized callback identity, an unchanged
- * payload is not re-emitted. Keep the comparison and the instanceId cache-key
- * reset byte-for-byte; do not add instanceId to the effect deps.
- *
- * Parents should still memoize the callbacks where practical.
- */
 export function useTorrentTableNotifications({
   onFilteredDataUpdate,
   isLoading,
@@ -80,15 +49,11 @@ export function useTorrentTableNotifications({
   allowSubcategories,
   supportsTrackerHealth,
   onSelectionChange,
-  selectedHashes,
-  selectedTorrents,
-  isAllSelected,
-  effectiveSelectionCount,
-  selectAllExcludeHashes,
-  selectAllExcludedTargets,
-  selectedTotalSize,
-  selectAllFilters,
-  filters,
+  actionTarget,
+  totalSize,
+  excludedSize,
+  instanceIds,
+  listFacts,
 }: UseTorrentTableNotificationsParams): void {
   const lastMetadataRef = useRef<{
     instanceId?: number
@@ -101,7 +66,6 @@ export function useTorrentTableNotifications({
     supportsTrackerHealth?: boolean
   }>({})
 
-  // Call the callback when filtered data updates
   useEffect(() => {
     if (!onFilteredDataUpdate || isLoading) {
       return
@@ -164,24 +128,12 @@ export function useTorrentTableNotifications({
       allowSubcategories: nextAllowSubcategories,
       supportsTrackerHealth: nextSupportsTrackerHealth,
     }
-    // instanceId is intentionally NOT a dependency — it's only a ref cache key
-    // (adding it would change the effect's re-run timing).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [counts, categories, tags, totalCount, torrents, isLoading, onFilteredDataUpdate, allowSubcategories, supportsTrackerHealth])
 
-  // Call the callback when selection state changes
   useEffect(() => {
-    if (onSelectionChange) {
-      onSelectionChange(
-        selectedHashes,
-        selectedTorrents,
-        isAllSelected,
-        effectiveSelectionCount,
-        selectAllExcludeHashes ?? [],
-        isAllSelected ? selectAllExcludedTargets : [],
-        selectedTotalSize,
-        selectAllFilters ?? filters
-      )
-    }
-  }, [onSelectionChange, selectedHashes, selectedTorrents, isAllSelected, effectiveSelectionCount, selectAllExcludeHashes, selectAllExcludedTargets, selectedTotalSize, selectAllFilters, filters])
+    onSelectionChange?.({ actionTarget, totalSize, excludedSize, instanceId, instanceIds, listFacts })
+  }, [onSelectionChange, actionTarget, totalSize, excludedSize, instanceId, instanceIds, listFacts])
+
+  useEffect(() => () => onSelectionChange?.(null), [onSelectionChange])
 }

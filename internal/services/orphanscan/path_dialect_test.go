@@ -6,12 +6,15 @@ package orphanscan
 import (
 	"context"
 	"errors"
+	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"path"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	qbt "github.com/autobrr/go-qbittorrent"
 	"github.com/stretchr/testify/require"
@@ -19,11 +22,79 @@ import (
 	"github.com/autobrr/qui/internal/fsops"
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/pkg/hardlink"
 )
 
-// slashBackend is a remote as orphan scan sees it on any host: the slash dialect
-// over an in-memory tree. On a Windows host a host filepath call shows up as a
-// backslashed path or as a file the tree does not hold.
+type winRootTestDialect struct{ fsops.PathDialect }
+
+func (w winRootTestDialect) Separator() string { return `\` }
+
+func (w winRootTestDialect) Clean(p string) string {
+	p = strings.ReplaceAll(p, "/", `\`)
+	switch {
+	case p == `C:`:
+		return `C:\`
+	case strings.HasPrefix(p, `\\`):
+		trimmed := strings.TrimSuffix(p, `\`)
+		rest := strings.TrimPrefix(trimmed, `\\`)
+		server, share, found := strings.Cut(rest, `\`)
+		if strings.HasSuffix(p, `\`) && found && server != "" && share != "" && !strings.Contains(share, `\`) {
+			return trimmed + `\`
+		}
+		return trimmed
+	default:
+		return p
+	}
+}
+
+func (w winRootTestDialect) IsAbs(p string) bool {
+	p = strings.ReplaceAll(p, "/", `\`)
+	if len(p) >= 2 && p[1] == ':' {
+		return true
+	}
+	return strings.HasPrefix(p, `\\`)
+}
+
+type uncHostRootTestDialect struct{ fsops.PathDialect }
+
+func (uncHostRootTestDialect) Separator() string { return `\` }
+
+func (d uncHostRootTestDialect) Clean(p string) string {
+	p = strings.ReplaceAll(p, "/", `\`)
+	switch p {
+	case `\\host`, `\\host\`:
+		return `\\host\`
+	default:
+		return strings.TrimRight(p, `\`)
+	}
+}
+
+func (d uncHostRootTestDialect) Dir(p string) string {
+	p = d.Clean(p)
+	if p == `\\host\` {
+		return p
+	}
+	i := strings.LastIndex(p, `\`)
+	if i < 0 {
+		return p
+	}
+	if p[:i] == `\\host` {
+		return p
+	}
+	return p[:i]
+}
+
+type dialectLstatBackend struct {
+	fsops.Backend
+	d fsops.PathDialect
+}
+
+func (b *dialectLstatBackend) Paths() fsops.PathDialect { return b.d }
+
+func (b *dialectLstatBackend) Lstat(context.Context, string) (*fsops.LstatInfo, error) {
+	return &fsops.LstatInfo{IsDir: true}, nil
+}
+
 type slashBackend struct {
 	fsops.Backend
 	files map[string]int64
@@ -65,11 +136,13 @@ func (b *slashBackend) children(dir string) []fsops.DirEntry {
 }
 
 func (b *slashBackend) Lstat(_ context.Context, p string) (*fsops.LstatInfo, error) {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(p))
 	if _, ok := b.dirs[p]; ok {
-		return &fsops.LstatInfo{Path: p, IsDir: true, Nlinks: 1}, nil
+		return &fsops.LstatInfo{Path: p, IsDir: true, FileID: hardlink.UnixFileID(1, h.Sum64()), Nlinks: 1}, nil
 	}
 	if size, ok := b.files[p]; ok {
-		return &fsops.LstatInfo{Path: p, Size: size, Nlinks: 1}, nil
+		return &fsops.LstatInfo{Path: p, Size: size, FileID: hardlink.UnixFileID(1, h.Sum64()), Nlinks: 1}, nil
 	}
 	return nil, &fs.PathError{Op: "lstat", Path: p, Err: fs.ErrNotExist}
 }
@@ -137,35 +210,15 @@ func (b *slashBackend) Remove(_ context.Context, p string, opts fsops.RemoveOpti
 	return nil
 }
 
-// On a Windows host a remote save path is not host-absolute, and host Clean
-// backslashes it or reads a leading // as a UNC volume.
 func TestPathDialect_RootBuilders(t *testing.T) {
 	t.Parallel()
-
-	saved, err := validDefaultSavePath(fsops.SlashPaths, "/data/torrents/")
-	require.NoError(t, err)
-	require.Equal(t, "/data/torrents", saved)
-
-	categories := map[string]qbt.Category{
-		"tv":     {},
-		"tv/hd":  {},
-		"movies": {SavePath: "//media/movies/"},
-		"music":  {SavePath: "music"},
-	}
-	for name, want := range map[string]string{
-		"tv/hd":  "/data/tv/hd",
-		"movies": "/media/movies",
-		"music":  "/data/music",
-	} {
-		require.Equal(t, want, qbittorrent.CategorySavePath(fsops.SlashPaths, name, categories, "/data", true), name)
-	}
 
 	files := qbt.TorrentFiles{{Name: "Show/e1.mkv"}, {Name: "Show/e2.mkv"}}
 	require.Equal(t, "/data/real", actualSavePathFromContentPath(fsops.SlashPaths, "/data/tv", "/data/real/Show", files))
 	single := qbt.TorrentFiles{{Name: "a\\b.mkv"}}
 	require.Equal(t, "/data/real", actualSavePathFromContentPath(fsops.SlashPaths, "/data/tv", "/data/real/a\\b.mkv", single))
 
-	roots := scanRootsFromTorrents(fsops.SlashPaths, []qbt.Torrent{{SavePath: "//srv/data/", ContentPath: "/srv/data/x\\y"}})
+	roots := scanRootsFromTorrents(fsops.SlashPaths, []*qbt.Torrent{{SavePath: "//srv/data/", ContentPath: "/srv/data/x\\y"}})
 	slices.Sort(roots)
 	require.Equal(t, []string{"/srv/data", "/srv/data/x\\y"}, roots)
 
@@ -176,23 +229,23 @@ func TestPathDialect_RootBuilders(t *testing.T) {
 	require.Error(t, err)
 }
 
-// A backslash in a remote name is a byte of that name, never a separator.
 func TestPathDialect_FileMapKeys(t *testing.T) {
 	t.Parallel()
 
-	torrents := []qbt.Torrent{{Hash: "h", SavePath: "//srv/data/", State: qbt.TorrentStatePausedUp}}
-	files := map[string]qbt.TorrentFiles{"h": {{Name: "Show/E01.mkv"}, {Name: "a\\b.mkv"}}}
-	result, err := buildFileMapFromTorrents(fsops.SlashPaths, torrents, files)
+	torrents := []*qbt.Torrent{{Hash: hh, SavePath: "//srv/data/", State: qbt.TorrentStatePausedUp}}
+	files := map[string]qbt.TorrentFiles{hh: {{Name: "Show/E01.mkv"}, {Name: "a\\b.mkv"}}}
+	result, err := buildFileMapFromTorrents(fsops.SlashPaths, torrents, files, false)
 	require.NoError(t, err)
 
 	require.Equal(t, []string{"/srv/data"}, result.scanRoots)
-	require.True(t, result.fileMap.Has("/srv/data/show/e01.mkv"))
-	require.True(t, result.fileMap.Has("/srv/data/a\\b.mkv"))
-	require.False(t, result.fileMap.Has("/srv/data/a/b.mkv"))
-	require.True(t, result.fileMap.HasAnyInDir("/srv/data/show"))
-	require.True(t, result.fileMap.HasAnyInDir("/srv"))
-	require.False(t, result.fileMap.HasAnyInDir("/"))
-	require.False(t, result.fileMap.HasAnyInDir("/srv/data/a"))
+	protected := newTestProtected(t, fsops.SlashPaths, nil, result.fileMap)
+	require.True(t, protected.torrentFile("/srv/data/show/e01.mkv"))
+	require.True(t, protected.torrentFile("/srv/data/a\\b.mkv"))
+	require.False(t, protected.torrentFile("/srv/data/a/b.mkv"))
+	require.True(t, protected.torrentFileIn("/srv/data/show"))
+	require.True(t, protected.torrentFileIn("/srv"))
+	require.False(t, protected.torrentFileIn("/"))
+	require.False(t, protected.torrentFileIn("/srv/data/a"))
 }
 
 func TestPathDialect_DiscAndPlainUnits(t *testing.T) {
@@ -208,18 +261,18 @@ func TestPathDialect_DiscAndPlainUnits(t *testing.T) {
 	tfm := NewTorrentFileMap(fsops.SlashPaths)
 	tfm.Add("/data/Owned/extra.mkv")
 	tfm.Add("/data/Owned/sub/x.mkv")
+	protected := newTestProtected(t, fsops.SlashPaths, nil, tfm)
 	cache := map[string]discUnitDecision{}
 
-	unit, isDisc := discOrphanUnitWithContext(t.Context(), "/data", "/data/Movie/BDMV/STREAM/00000.m2ts", tfm, cache, nil, b)
+	unit, isDisc := discOrphanUnitWithContext(t.Context(), "/data", "/data/Movie/BDMV/STREAM/00000.m2ts", protected, cache, nil, b)
 	require.True(t, isDisc)
 	require.Equal(t, "/data/Movie", unit)
 
-	unit, isDisc = discOrphanUnitWithContext(t.Context(), "/data", "/data/d/f.mkv", tfm, cache, nil, b)
+	unit, isDisc = discOrphanUnitWithContext(t.Context(), "/data", "/data/d/f.mkv", protected, cache, nil, b)
 	require.False(t, isDisc)
 	require.Equal(t, "/data/d/f.mkv", unit)
 
-	// A disc parent holding owned files is not a disc root, so the unit stays at BDMV.
-	unit, isDisc = discOrphanUnitWithContext(t.Context(), "/data", "/data/Owned/BDMV/STREAM/00000.m2ts", tfm, cache, nil, b)
+	unit, isDisc = discOrphanUnitWithContext(t.Context(), "/data", "/data/Owned/BDMV/STREAM/00000.m2ts", protected, cache, nil, b)
 	require.True(t, isDisc)
 	require.Equal(t, "/data/Owned/BDMV", unit)
 
@@ -236,7 +289,7 @@ func TestPathDialect_AbandonedDirs(t *testing.T) {
 	dirs := []AbandonedDir{{Path: "/data/old/sub"}, {Path: "/data/old"}, {Path: "/data/empty"}}
 	deleted := []OrphanFile{{Path: "/data/old/sub/x.mkv"}}
 
-	got := abandonedDirCandidates(t.Context(), dirs, deleted, []string{"/data"}, nil, nil, 0, b)
+	got := abandonedDirCandidates(t.Context(), dirs, deleted, []string{"/data"}, nil, newTestProtected(t, fsops.SlashPaths, nil, nil), 0, b)
 	paths := make([]string, 0, len(got))
 	for _, o := range got {
 		paths = append(paths, o.Path)
@@ -251,26 +304,133 @@ func TestPathDialect_ScanRootLookup(t *testing.T) {
 
 	roots := []string{"/data", "/data/a"}
 	require.Equal(t, "/data/a", findScanRoot(fsops.SlashPaths, "/data/a/x.mkv", roots))
-	// "a\b" is a sibling of "a", not a directory inside it.
 	require.Equal(t, "/data", findScanRoot(fsops.SlashPaths, "/data/a\\b/x.mkv", roots))
 
 	require.NoError(t, withinScanRoot(fsops.SlashPaths, "/data/a", "/data/a/x.mkv"))
 	require.Error(t, withinScanRoot(fsops.SlashPaths, "/data/a", "/data/a\\x.mkv"))
 }
 
-func TestPathDialect_IgnorePathMatching(t *testing.T) {
+func TestPathDialect_RootIgnorePathMatching(t *testing.T) {
 	t.Parallel()
 
-	ignore := []string{"/data/skip"}
-	require.True(t, isIgnoredPath(fsops.SlashPaths, "/data/skip/x.mkv", ignore))
-	require.False(t, isIgnoredPath(fsops.SlashPaths, "/data/skip\\x.mkv", ignore))
-	require.True(t, isPathProtectedByIgnorePaths(fsops.SlashPaths, "/data", ignore))
-	require.False(t, isPathProtectedByIgnorePaths(fsops.SlashPaths, "/data/skip\\x", ignore))
+	ignore := []string{"/"}
+	require.True(t, isPathUnderNormalized(fsops.SlashPaths, "/data/x.mkv", "/"))
+	require.False(t, isPathUnderNormalized(fsops.SlashPaths, "/", "/"))
 	require.False(t, isPathUnderNormalized(fsops.SlashPaths, "/data/a\\b", "/data/a"))
+
+	require.False(t, isPathUnderNormalized(fsops.SlashPaths, "/data/foobar", "/data/foo"))
+	require.True(t, isPathUnderNormalized(fsops.SlashPaths, "/data/foo/bar", "/data/foo"))
+
+	win := winRootTestDialect{fsops.HostPaths}
+	driveRoot := win.Clean(`C:\`)
+	require.True(t, isPathUnderNormalized(win, `C:\data\x.mkv`, driveRoot))
+	require.True(t, isPathUnderNormalized(win, win.Clean(`C:\data\x.mkv`), win.Clean(`C:/`)))
+	require.False(t, isPathUnderNormalized(win, driveRoot, driveRoot))
+
+	uncRoot := win.Clean(`\\server\share`)
+	require.True(t, isPathUnderNormalized(win, `\\server\share\orphan.mkv`, uncRoot))
+
+	b := newSlashBackend(map[string]int64{"/data/orphan.mkv": 1})
+	orphans, _, err := walkScanRoot(t.Context(), "/data", newTestProtected(t, fsops.SlashPaths, ignore, NewTorrentFileMap(fsops.SlashPaths)), 0, 100, b, nil)
+	require.NoError(t, err)
+	require.Empty(t, orphans)
 }
 
-// A remote scan stores the paths the remote walk produced, byte for byte, on
-// any host.
+func TestPathDialect_FilesystemRootDeletesRefused(t *testing.T) {
+	t.Parallel()
+
+	require.Empty(t, findScanRoot(fsops.SlashPaths, "/data/x.mkv", []string{"/"}))
+	require.ErrorContains(t, withinScanRoot(fsops.SlashPaths, "/", "/data/x.mkv"), "escapes scan root")
+
+	win := winRootTestDialect{fsops.HostPaths}
+	driveRoot := win.Clean(`C:\`)
+	require.Empty(t, findScanRoot(win, `C:\data\x.mkv`, []string{driveRoot}))
+	require.ErrorContains(t, withinScanRoot(win, driveRoot, `C:\data\x.mkv`), "escapes scan root")
+
+	require.Equal(t, `\\server\share`, win.Clean(`\\server\share`))
+	require.Equal(t, `\\server\share\`, win.Clean(`\\server\share\`))
+	for _, root := range []string{`\\server\share`, `\\server\share\`} {
+		require.Empty(t, findScanRoot(win, `\\server\share\orphan.mkv`, []string{root}))
+		require.ErrorContains(t, withinScanRoot(win, root, `\\server\share\orphan.mkv`), "escapes scan root")
+	}
+	require.Equal(t, `\\server\share\library`, findScanRoot(win, `\\server\share\library\orphan.mkv`, []string{`\\server\share`, `\\server\share\library`}))
+	require.NoError(t, withinScanRoot(win, `\\server\share\library`, `\\server\share\library\orphan.mkv`))
+}
+
+type winShareTestDialect struct{ winRootTestDialect }
+
+func (w winShareTestDialect) Dir(p string) string {
+	p = w.Clean(p)
+	rest := strings.TrimPrefix(p, `\\`)
+	server, after, _ := strings.Cut(rest, `\`)
+	share, below, found := strings.Cut(after, `\`)
+	vol := `\\` + server + `\` + share
+	if !found {
+		return vol
+	}
+	i := strings.LastIndex(below, `\`)
+	if i <= 0 {
+		return vol + `\`
+	}
+	return vol + `\` + below[:i]
+}
+
+func TestPruneNestedScanRoots_ShareRoot(t *testing.T) {
+	t.Parallel()
+
+	d := winShareTestDialect{winRootTestDialect{fsops.HostPaths}}
+	require.Equal(t, `\\host\share\`, d.Dir(`\\host\share\movies`))
+	require.Equal(t, `\\host\share\movies`, d.Dir(`\\host\share\movies\hd`))
+	b := &dialectLstatBackend{Backend: newTestBackend(), d: d}
+	for _, tc := range []struct {
+		roots, want []string
+	}{
+		{[]string{`\\host\share`, `\\host\share\movies`}, []string{`\\host\share`}},
+		{[]string{`\\host\share\movies`, `\\host\share`}, []string{`\\host\share`}},
+		{[]string{`\\host\share`, `\\host\share\movies\hd`}, []string{`\\host\share`}},
+		{[]string{`\\host\share\`, `\\host\share\movies`}, []string{`\\host\share\`}},
+		{[]string{`\\host\share`, `\\host\share\`}, []string{`\\host\share`}},
+		{[]string{`\\host\share`, `\\host\shared\movies`}, []string{`\\host\share`, `\\host\shared\movies`}},
+	} {
+		require.Equal(t, tc.want, pruneNestedScanRoots(t.Context(), tc.roots, b), "%v", tc.roots)
+	}
+
+	gone := &missingLstatBackend{dialectLstatBackend: b, missing: `\\host\share\`}
+	roots := []string{`\\host\share`, `\\host\share\movies`}
+	require.Equal(t, roots, pruneNestedScanRoots(t.Context(), roots, gone))
+}
+
+type missingLstatBackend struct {
+	*dialectLstatBackend
+	missing string
+}
+
+func (b *missingLstatBackend) Lstat(ctx context.Context, p string) (*fsops.LstatInfo, error) {
+	if p == b.missing {
+		return nil, fs.ErrNotExist
+	}
+	return b.dialectLstatBackend.Lstat(ctx, p)
+}
+
+func TestPruneNestedScanRoots_SharelessHostRootDoesNotLoop(t *testing.T) {
+	t.Parallel()
+
+	d := uncHostRootTestDialect{fsops.HostPaths}
+	b := &dialectLstatBackend{Backend: newTestBackend(), d: d}
+	roots := []string{`\\host\`, `\\host\share\x`}
+
+	done := make(chan []string, 1)
+	go func() {
+		done <- pruneNestedScanRoots(t.Context(), roots, b)
+	}()
+	select {
+	case got := <-done:
+		require.Equal(t, roots, got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("pruneNestedScanRoots did not return for a share-less \\\\host\\ root")
+	}
+}
+
 func TestExecuteScan_RemoteStoresSlashPaths(t *testing.T) {
 	t.Parallel()
 
@@ -286,18 +446,12 @@ func TestExecuteScan_RemoteStoresSlashPaths(t *testing.T) {
 	}, "/srv/data/empty", "/srv/data/x/y")
 	f := newModeFixture(t, "orphanscan-slash-paths", models.FilesystemModeRemote, func(*models.Instance) fsops.Backend { return b })
 	stubSync(f.svc).getAllTorrents = func(context.Context, int) ([]qbt.Torrent, error) {
-		return []qbt.Torrent{{Hash: "owned", SavePath: "//srv/data/", State: qbt.TorrentStatePausedUp}}, nil
+		return []qbt.Torrent{{Hash: hOwned, SavePath: "//srv/data/", State: qbt.TorrentStatePausedUp}}, nil
 	}
 	stubSync(f.svc).getTorrentFilesBatch = func(context.Context, int, []string) (map[string]qbt.TorrentFiles, error) {
-		return map[string]qbt.TorrentFiles{"owned": {{Name: "owned.mkv"}, {Name: "a\\b.mkv"}}}, nil
+		return map[string]qbt.TorrentFiles{hOwned: {{Name: "owned.mkv"}, {Name: "a\\b.mkv"}}}, nil
 	}
-	stubSync(f.svc).getAppPreferences = func(context.Context, int) (qbt.AppPreferences, error) {
-		return qbt.AppPreferences{SavePath: "//srv/data"}, nil
-	}
-	// Without subcategories "x/y" is one name, and qBittorrent still saves it to x/y.
-	stubSync(f.svc).getCategories = func(context.Context, int) (map[string]qbt.Category, error) {
-		return map[string]qbt.Category{"x/y": {Name: "x/y"}}, nil
-	}
+	stubSync(f.svc).folders(qbittorrent.InstanceFolders{DefaultSavePath: "/srv/data", CategorySaveFolders: []string{"/srv/data/x/y"}})
 	_, err := f.store.UpsertSettings(t.Context(), &models.OrphanScanSettings{
 		InstanceID:          1,
 		IgnorePaths:         []string{"/srv/data/keep/"},
@@ -330,8 +484,6 @@ func TestExecuteScan_RemoteStoresSlashPaths(t *testing.T) {
 	}, got)
 }
 
-// Deletion rechecks a slash preview at confirm time. A backslash is a byte of a name:
-// a\b is a sibling of root a, skip\y is outside ignore path skip, and c is not the parent of category c\x.
 func TestPathDialect_DeletionRechecks(t *testing.T) {
 	t.Parallel()
 
@@ -345,27 +497,24 @@ func TestPathDialect_DeletionRechecks(t *testing.T) {
 		"/srv/data/a/n.mkv":                      7,
 		"/srv/data/a\\b.mkv":                     8,
 	}, "/srv/data/empty", "/srv/data/cat", "/srv/data/c", "/srv/data/skip\\d", "/srv/data/a\\d")
-	// Only a local instance may delete; the dialect comes from the backend all the same.
 	f := newModeFixture(t, "orphanscan-slash-delete", models.FilesystemModeLocal, nil)
 	f.svc.backendPool = fsops.NewPool(f.instance, b)
-	// late and disc are added between the preview and the confirm.
 	torrents := []qbt.Torrent{
-		{Hash: "owned", SavePath: "/srv/data", State: qbt.TorrentStatePausedUp},
-		{Hash: "nested", SavePath: "/srv/data/a", State: qbt.TorrentStatePausedUp},
-		{Hash: "late", SavePath: "/srv/data", State: qbt.TorrentStatePausedUp},
-		{Hash: "disc", SavePath: "/srv/data", State: qbt.TorrentStatePausedUp},
+		{Hash: hOwned, SavePath: "/srv/data", State: qbt.TorrentStatePausedUp},
+		{Hash: hNested, SavePath: "/srv/data/a", State: qbt.TorrentStatePausedUp},
+		{Hash: hLate, SavePath: "/srv/data", State: qbt.TorrentStatePausedUp},
+		{Hash: hDisc, SavePath: "/srv/data", State: qbt.TorrentStatePausedUp},
 	}
 	live := 2
-	files := map[string]qbt.TorrentFiles{"owned": {{Name: "owned.mkv"}}, "nested": {{Name: "n.mkv"}}}
-	categories := map[string]qbt.Category{}
+	files := map[string]qbt.TorrentFiles{hOwned: {{Name: "owned.mkv"}}, hNested: {{Name: "n.mkv"}}}
+	var categories []string
 	stubSync(f.svc).getAllTorrents = func(context.Context, int) ([]qbt.Torrent, error) { return torrents[:live], nil }
 	stubSync(f.svc).getTorrentFilesBatch = func(context.Context, int, []string) (map[string]qbt.TorrentFiles, error) {
 		return files, nil
 	}
-	stubSync(f.svc).getAppPreferences = func(context.Context, int) (qbt.AppPreferences, error) {
-		return qbt.AppPreferences{SavePath: "/srv/data"}, nil
+	stubSync(f.svc).instanceFolders = func(context.Context, int) (qbittorrent.InstanceFolders, error) {
+		return qbittorrent.InstanceFolders{DefaultSavePath: "/srv/data", CategorySaveFolders: categories}, nil
 	}
-	stubSync(f.svc).getCategories = func(context.Context, int) (map[string]qbt.Category, error) { return categories, nil }
 	settings := &models.OrphanScanSettings{
 		InstanceID:          1,
 		IgnorePaths:         []string{},
@@ -382,10 +531,9 @@ func TestPathDialect_DeletionRechecks(t *testing.T) {
 	require.Equal(t, "preview_ready", run.Status, "run error: %s", run.ErrorMessage)
 
 	live = len(torrents)
-	files["late"] = qbt.TorrentFiles{{Name: "late.mkv"}}
-	files["disc"] = qbt.TorrentFiles{{Name: "Movie/BDMV/STREAM/00000.m2ts"}}
-	categories["cat"] = qbt.Category{Name: "cat"}
-	categories["c\\x"] = qbt.Category{Name: "c\\x"}
+	files[hLate] = qbt.TorrentFiles{{Name: "late.mkv"}}
+	files[hDisc] = qbt.TorrentFiles{{Name: "Movie/BDMV/STREAM/00000.m2ts"}}
+	categories = []string{"/srv/data/c\\x", "/srv/data/cat"}
 	settings.IgnorePaths = []string{"/srv/data/skip"}
 	_, err = f.store.UpsertSettings(t.Context(), settings)
 	require.NoError(t, err)
@@ -410,7 +558,7 @@ func TestPathDialect_DeletionRechecks(t *testing.T) {
 		"/srv/data/Movie":       "skipped: file is now in use by a torrent",
 		"/srv/data/skip/x.mkv":  "skipped: path is protected by ignore paths",
 		"/srv/data/skip":        "skipped: path is protected by ignore paths",
-		"/srv/data/cat":         "skipped: directory is now a category destination",
+		"/srv/data/cat":         "skipped: directory is now a category, download or monitored folder",
 	}, got)
 	require.Equal(t, map[string]int64{
 		"/srv/data/owned.mkv":                    1,
@@ -429,4 +577,89 @@ func TestService_PathDialectWithoutABackendPool(t *testing.T) {
 	svc := NewService(DefaultConfig(), nil, nil, nil, nil, nil)
 	_, err := svc.PathDialect(t.Context(), 1)
 	require.Error(t, err)
+}
+
+func TestScanRootsOverlap(t *testing.T) {
+	t.Parallel()
+
+	win := winRootTestDialect{fsops.HostPaths}
+	tests := []struct {
+		name string
+		d    fsops.PathDialect
+		a, b []string
+		want bool
+	}{
+		{"equal", fsops.SlashPaths, []string{"/data/tv"}, []string{"/data/tv"}, true},
+		{"b inside a", fsops.SlashPaths, []string{"/data"}, []string{"/data/tv/Show"}, true},
+		{"a inside b", fsops.SlashPaths, []string{"/data/tv/Show"}, []string{"/data"}, true},
+		{"sibling prefix", fsops.SlashPaths, []string{"/data/tv"}, []string{"/data/tv2"}, false},
+		{"letter case", fsops.SlashPaths, []string{"/Data/TV"}, []string{"/data/tv"}, true},
+		{"match after misses", fsops.SlashPaths, []string{"/srv/a", "/data/tv"}, []string{"/srv/b", "/data/tv/x"}, true},
+		{"empty entries", fsops.SlashPaths, []string{"", "/data/tv"}, []string{"/srv"}, false},
+		{"empty a", fsops.SlashPaths, nil, []string{"/data"}, false},
+		{"empty b", fsops.SlashPaths, []string{"/data"}, nil, false},
+		{"windows drive root", win, []string{`D:\`}, []string{`D:\TV\Show`}, true},
+		{"windows other drive", win, []string{`D:\`}, []string{`E:\TV`}, false},
+		{"windows letter case", win, []string{`D:\TV`}, []string{`d:\tv\show`}, true},
+		{"windows unc share root", win, []string{`\\server\share`}, []string{`\\server\share\tv`}, true},
+		{"windows unc sibling share", win, []string{`\\server\share`}, []string{`\\server\share2\tv`}, false},
+		{"windows empty entries", win, []string{""}, []string{`D:\TV`, ""}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, scanRootsOverlap(tt.d, tt.a, tt.b))
+		})
+	}
+}
+
+func scanRootsOverlapPairwise(d fsops.PathDialect, a, b []string) bool {
+	isEmpty := func(p string) bool { return p == "" }
+	normA := slices.DeleteFunc(normalizePaths(d, a), isEmpty)
+	normB := slices.DeleteFunc(normalizePaths(d, b), isEmpty)
+	for _, na := range normA {
+		for _, nb := range normB {
+			if na == nb || isPathUnderNormalized(d, na, nb) || isPathUnderNormalized(d, nb, na) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func FuzzScanRootsOverlapMatchesPairwise(f *testing.F) {
+	f.Add("/data/tv\n/srv", "/data/tv/x\n/mnt")
+	f.Add("/data/tv", "/data/tv2")
+	f.Add("/", "/data")
+	f.Add(`D:\`, `d:\TV\Show`)
+	f.Add(`\\server\share`, `\\server\share2\tv`)
+	f.Add("", "/x\n")
+	f.Add("/A/b/", "/a//B/c/../d")
+	dialects := []fsops.PathDialect{fsops.SlashPaths, fsops.WindowsPaths, winRootTestDialect{fsops.HostPaths}}
+	f.Fuzz(func(t *testing.T, a, b string) {
+		rootsA, rootsB := strings.Split(a, "\n"), strings.Split(b, "\n")
+		for _, d := range dialects {
+			want := scanRootsOverlapPairwise(d, rootsA, rootsB)
+			if got := scanRootsOverlap(d, rootsA, rootsB); got != want {
+				t.Fatalf("%T: scanRootsOverlap(%q, %q) = %v, pairwise check says %v", d, rootsA, rootsB, got, want)
+			}
+		}
+	})
+}
+
+func BenchmarkScanRootsOverlap(b *testing.B) {
+	a := make([]string, 2122)
+	for i := range a {
+		a[i] = fmt.Sprintf("/data/Media/TV/Show %04d", i)
+	}
+	other := make([]string, 1500)
+	for i := range other {
+		other[i] = fmt.Sprintf("/mnt/Other/Movies/Film %04d", i)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if scanRootsOverlap(fsops.SlashPaths, a, other) {
+			b.Fatal("built roots must not overlap")
+		}
+	}
 }

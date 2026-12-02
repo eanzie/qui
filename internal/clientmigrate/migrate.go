@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/klauspost/compress/gzip"
@@ -20,14 +21,38 @@ var (
 	ClientTypeDeluge       ClientType = "deluge"
 	ClientTypeRTorrent     ClientType = "rtorrent"
 	ClientTypeTransmission ClientType = "transmission"
+	ClientTypeUTorrent     ClientType = "utorrent"
 )
 
 type Options struct {
-	Source     ClientType
-	SourceDir  string
-	QbitDir    string
-	DryRun     bool
-	SkipBackup bool
+	Source       ClientType
+	SourceDir    string
+	QbitDir      string
+	DryRun       bool
+	SkipBackup   bool
+	PathReplaces []PathReplace
+}
+
+type PathReplace struct {
+	From string
+	To   string
+}
+
+func ParsePathReplace(rule string) (PathReplace, error) {
+	from, to, ok := strings.Cut(rule, "=")
+	if !ok || from == "" || to == "" {
+		return PathReplace{}, errors.Errorf("invalid replace path %q, expected from=to", rule)
+	}
+
+	if !filepath.IsAbs(to) {
+		return PathReplace{}, errors.Errorf("invalid replace path %q, %s is not an absolute path on this OS", rule, to)
+	}
+
+	if from != "/" && strings.Trim(from, `/\`) == "" {
+		return PathReplace{}, errors.Errorf("invalid replace path %q, %s is not a usable source path", rule, from)
+	}
+
+	return PathReplace{From: from, To: to}, nil
 }
 
 type ClientMigrater interface {
@@ -49,6 +74,8 @@ func New(opts Options) Migrater {
 		m.imp = NewRTorrentImporter(m.opts)
 	case ClientTypeTransmission:
 		m.imp = NewTransmissionImporter(m.opts)
+	case ClientTypeUTorrent:
+		m.imp = NewUTorrentImporter(m.opts)
 	default:
 		log.Fatal().Str("source", string(m.opts.Source)).Msg("unsupported source client")
 	}
@@ -63,7 +90,6 @@ func (m Migrater) Migrate(ctx context.Context) error {
 		sourceDir = m.opts.SourceDir
 	)
 
-	// Backup data before running
 	if !m.opts.SkipBackup {
 		if err := m.Backup(); err != nil {
 			log.Error().Err(err).Msgf("Could not backup files")
@@ -121,7 +147,6 @@ func (m Migrater) Backup() error {
 			return errors.Wrapf(err, "could not create %s backup of directory: %s to %s", source, sourceDir, sourceBackupArchive)
 		}
 
-		// a fresh qBittorrent install may not have a BT_backup dir yet
 		if _, err := os.Stat(qbitDir); os.IsNotExist(err) {
 			log.Info().Msgf("qBittorrent directory does not exist yet, skipping backup: %s", qbitDir)
 		} else {
@@ -138,8 +163,6 @@ func (m Migrater) Backup() error {
 	return nil
 }
 
-// archiveDir writes every regular file under dir into a tar.gz archive with
-// paths relative to dir
 func archiveDir(dir, archiveName string) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -147,8 +170,6 @@ func archiveDir(dir, archiveName string) error {
 	}
 	defer root.Close()
 
-	// with --source-dir . the archive lands inside the walked tree; it must
-	// not be written into itself
 	archiveAbs, err := filepath.Abs(archiveName)
 	if err != nil {
 		return err
@@ -218,7 +239,51 @@ func archiveDir(dir, archiveName string) error {
 	return out.Close()
 }
 
-// logImportSummary logs the per-importer end result with accurate counts
+func replacePath(p string, rules []PathReplace) string {
+	for _, r := range rules {
+		posix := strings.HasPrefix(r.From, "/") && !strings.HasPrefix(r.From, "//")
+		src, from := p, r.From
+		if !posix {
+			src, from = strings.ReplaceAll(p, `\`, "/"), strings.ReplaceAll(r.From, `\`, "/")
+		}
+		from = strings.TrimRight(from, "/")
+		if len(src) < len(from) {
+			continue
+		}
+
+		prefix, rest := src[:len(from)], src[len(from):]
+		if rest != "" && rest[0] != '/' {
+			continue
+		}
+		if prefix != from && (posix || !strings.EqualFold(prefix, from)) {
+			continue
+		}
+
+		return filepath.Join(r.To, filepath.FromSlash(rest))
+	}
+
+	return p
+}
+
+func foreignAbs(p string) bool {
+	if filepath.IsAbs(p) {
+		return false
+	}
+
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\\`) {
+		return true
+	}
+
+	return len(p) >= 3 && p[1] == ':' && (p[2] == '/' || p[2] == '\\') && ('a' <= p[0]|0x20 && p[0]|0x20 <= 'z')
+}
+
+func sourceSlash(p string) string {
+	if strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") {
+		return p
+	}
+	return strings.ReplaceAll(p, `\`, "/")
+}
+
 func logImportSummary(dryRun bool, imported, failed, skipped, total int) {
 	switch {
 	case dryRun:
@@ -230,8 +295,6 @@ func logImportSummary(dryRun bool, imported, failed, skipped, total int) {
 	}
 }
 
-// wantedPieces reports, for each piece, whether any wanted file overlaps it,
-// given the file lengths in torrent order and per-file wanted flags
 func wantedPieces(fileLengths []int64, wanted []bool, pieceLen int64, numPieces int) []bool {
 	wp := make([]bool, numPieces)
 
@@ -250,7 +313,6 @@ func wantedPieces(fileLengths []int64, wanted []bool, pieceLen int64, numPieces 
 	return wp
 }
 
-// firstNonZero returns the first non-zero value
 func firstNonZero(values ...int64) int64 {
 	for _, v := range values {
 		if v != 0 {
@@ -261,46 +323,44 @@ func firstNonZero(values ...int64) int64 {
 	return 0
 }
 
-// CopyFile copies the contents of the file named src to the file named
-// by dst. The file will be created if it does not already exist. If the
-// destination file exists, all it's contents will be replaced by the contents
-// of the source file. The file mode will be copied from the source and
-// the copied data is synced/flushed to stable storage.
 func CopyFile(src, dst string) (err error) {
 	in, err := os.Open(src)
 	if err != nil {
-		return
+		return err
 	}
 	defer in.Close()
 
-	out, err := os.Create(dst)
+	si, err := in.Stat()
 	if err != nil {
-		return
+		return err
+	}
+
+	out, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp-*")
+	if err != nil {
+		return err
 	}
 	defer func() {
-		if e := out.Close(); e != nil {
-			err = e
+		if err != nil {
+			out.Close()
+			os.Remove(out.Name())
 		}
 	}()
 
-	_, err = io.Copy(out, in)
-	if err != nil {
-		return
+	if _, err = io.Copy(out, in); err != nil {
+		return err
 	}
 
-	err = out.Sync()
-	if err != nil {
-		return
+	if err = out.Sync(); err != nil {
+		return err
 	}
 
-	si, err := os.Stat(src)
-	if err != nil {
-		return
-	}
-	err = os.Chmod(dst, si.Mode())
-	if err != nil {
-		return
+	if err = out.Chmod(si.Mode()); err != nil {
+		return err
 	}
 
-	return
+	if err = out.Close(); err != nil {
+		return err
+	}
+
+	return os.Rename(out.Name(), dst)
 }

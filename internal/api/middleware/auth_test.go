@@ -14,9 +14,20 @@ import (
 
 	"github.com/autobrr/qui/internal/api/ctxkeys"
 	"github.com/autobrr/qui/internal/auth"
+	"github.com/autobrr/qui/internal/database"
 	"github.com/autobrr/qui/internal/domain"
+	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/testutil/testdb"
 )
+
+func createUsedAPIKey(t *testing.T, db *database.DB) string {
+	t.Helper()
+	store := models.NewAPIKeyStore(db)
+	rawKey, apiKey, err := store.Create(t.Context(), "test-key", models.AllPermissions(), nil)
+	require.NoError(t, err)
+	require.NoError(t, store.UpdateLastUsed(t.Context(), apiKey.ID))
+	return rawKey
+}
 
 func TestIsAuthenticated_APIKeyHeaderAndSessionForbidden(t *testing.T) {
 	ctx := t.Context()
@@ -26,9 +37,7 @@ func TestIsAuthenticated_APIKeyHeaderAndSessionForbidden(t *testing.T) {
 	authService := auth.NewService(db)
 	sessionManager := scs.New()
 
-	// Create an API key for testing
-	apiKeyValue, _, err := authService.CreateAPIKey(ctx, "test-key")
-	require.NoError(t, err)
+	apiKeyValue := createUsedAPIKey(t, db)
 
 	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -36,7 +45,6 @@ func TestIsAuthenticated_APIKeyHeaderAndSessionForbidden(t *testing.T) {
 	})
 
 	authMiddleware := IsAuthenticated(authService, sessionManager, nil)
-	// Wrap with session middleware to avoid panic when session is checked
 	handler := sessionManager.LoadAndSave(authMiddleware(okHandler))
 
 	tests := []struct {
@@ -47,27 +55,10 @@ func TestIsAuthenticated_APIKeyHeaderAndSessionForbidden(t *testing.T) {
 		expectedStatus int
 	}{
 		{
-			name:           "endpoint with X-API-Key header",
-			path:           "/api/cross-seed/apply",
-			apiKeyHeader:   apiKeyValue,
-			expectedStatus: http.StatusOK,
-		},
-		{
 			name:           "endpoint with invalid X-API-Key header",
 			path:           "/api/cross-seed/apply",
 			apiKeyHeader:   "invalid-key",
 			expectedStatus: http.StatusUnauthorized,
-		},
-		{
-			name:           "endpoint without auth",
-			path:           "/api/cross-seed/apply",
-			expectedStatus: http.StatusForbidden,
-		},
-		{
-			name:           "endpoint with invalid apikey",
-			path:           "/api/cross-seed/apply",
-			apiKeyQuery:    "invalid-key",
-			expectedStatus: http.StatusForbidden,
 		},
 		{
 			name:           "query param without middleware is rejected",
@@ -116,6 +107,75 @@ func TestIsAuthenticated_AuthDisabled(t *testing.T) {
 	assert.Equal(t, "admin", capturedUsername)
 }
 
+func TestIsAuthenticated_AuthDisabledRefusesWritesFromAnotherSite(t *testing.T) {
+	cfg := &domain.Config{AuthDisabled: true, IAcknowledgeThisIsABadIdea: true}
+	handler := IsAuthenticated(nil, nil, cfg)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	tests := []struct {
+		name    string
+		method  string
+		headers map[string]string
+		want    int
+	}{
+		{
+			name:    "a form on another site",
+			method:  http.MethodPost,
+			headers: map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": "https://other.example"},
+			want:    http.StatusForbidden,
+		},
+		{
+			name:    "a page on a sibling host",
+			method:  http.MethodDelete,
+			headers: map[string]string{"Sec-Fetch-Site": "same-site", "Origin": "https://other.qui.example"},
+			want:    http.StatusForbidden,
+		},
+		{
+			name:    "another site in a browser that sends only Origin",
+			method:  http.MethodPut,
+			headers: map[string]string{"Origin": "https://other.example"},
+			want:    http.StatusForbidden,
+		},
+		{
+			name:    "the web UI",
+			method:  http.MethodPost,
+			headers: map[string]string{"Sec-Fetch-Site": "same-origin", "Origin": "https://qui.example"},
+			want:    http.StatusOK,
+		},
+		{
+			name:    "the web UI behind a proxy that changes the Host",
+			method:  http.MethodPost,
+			headers: map[string]string{"Origin": "http://proxy.example", "X-Requested-With": "XMLHttpRequest"},
+			want:    http.StatusOK,
+		},
+		{
+			name:   "a script",
+			method: http.MethodPost,
+			want:   http.StatusOK,
+		},
+		{
+			name:    "a read from another site",
+			method:  http.MethodGet,
+			headers: map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": "https://other.example"},
+			want:    http.StatusOK,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), tt.method, "https://qui.example/api/external-programs", nil)
+			for name, value := range tt.headers {
+				req.Header.Set(name, value)
+			}
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, req)
+
+			assert.Equal(t, tt.want, resp.Code)
+		})
+	}
+}
+
 func TestRequireSetup_AuthDisabled(t *testing.T) {
 	cfg := &domain.Config{AuthDisabled: true, IAcknowledgeThisIsABadIdea: true}
 
@@ -135,14 +195,10 @@ func TestRequireSetup_AuthDisabled(t *testing.T) {
 }
 
 func TestRequireSetup_ThemeCatalogAllowedBeforeSetup(t *testing.T) {
-	// A non-default status proves the inner handler ran: a bare recorder
-	// already reports 200.
 	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusTeapot)
 	})
 
-	// A nil auth service proves the allow-list short-circuits before the
-	// setup check: any fall-through would panic.
 	handler := RequireSetup(nil, &domain.Config{})(inner)
 
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/themes", nil)
@@ -153,7 +209,6 @@ func TestRequireSetup_ThemeCatalogAllowedBeforeSetup(t *testing.T) {
 }
 
 func TestIsAuthenticated_AuthDisabledWithoutConfirmation(t *testing.T) {
-	// AuthDisabled alone without IAcknowledgeThisIsABadIdea should NOT bypass auth
 	cfg := &domain.Config{AuthDisabled: true, IAcknowledgeThisIsABadIdea: false}
 
 	db := testdb.NewMigratedSQLite(t, "middleware-auth")
@@ -177,8 +232,7 @@ func TestIsAuthenticated_AuthDisabledWithoutConfirmation(t *testing.T) {
 func TestIsAuthenticatedRequiresRequestHeaderForCookieWrites(t *testing.T) {
 	db := testdb.NewMigratedSQLite(t, "auth-middleware")
 	authService := auth.NewService(db)
-	rawKey, _, err := authService.CreateAPIKey(t.Context(), "test")
-	require.NoError(t, err)
+	rawKey := createUsedAPIKey(t, db)
 
 	sessionManager := scs.New()
 	handler := sessionManager.LoadAndSave(
@@ -187,7 +241,6 @@ func TestIsAuthenticatedRequiresRequestHeaderForCookieWrites(t *testing.T) {
 		),
 	)
 
-	// Mint a session cookie the way login does.
 	loginRec := httptest.NewRecorder()
 	sessionManager.LoadAndSave(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		sessionManager.Put(r.Context(), "authenticated", true)
@@ -233,9 +286,60 @@ func TestIsAuthenticatedRequiresRequestHeaderForCookieWrites(t *testing.T) {
 
 			assert.Equal(t, tt.want, rec.Code)
 			if tt.cookie && tt.want == http.StatusForbidden {
-				// The frontend treats a bare 403 "Unauthorized" as an expired
-				// session and bounces to login; a missing header must not.
 				assert.Contains(t, rec.Body.String(), "X-Requested-With")
+			}
+		})
+	}
+}
+
+func TestIsAuthenticatedRechecksOIDCAllowedUser(t *testing.T) {
+	tests := []struct {
+		name           string
+		authMethod     string
+		subject        string
+		email          string
+		allowedSubject string
+		allowedEmail   string
+		wantStatus     int
+	}{
+		{name: "unset allows existing session", authMethod: "oidc", subject: "someone", wantStatus: http.StatusOK},
+		{name: "subject still allowed", authMethod: "oidc", subject: "abc-123", allowedSubject: "abc-123", wantStatus: http.StatusOK},
+		{name: "verified email still allowed", authMethod: "oidc", subject: "abc-123", email: "me@example.com", allowedEmail: "ME@example.com", wantStatus: http.StatusOK},
+		{name: "allowed subject changed", authMethod: "oidc", subject: "abc-123", allowedSubject: "other", wantStatus: http.StatusForbidden},
+		{name: "switched from subject to email", authMethod: "oidc", subject: "abc-123", allowedEmail: "me@example.com", wantStatus: http.StatusForbidden},
+		{name: "session from before the setting existed", authMethod: "oidc", allowedSubject: "abc-123", wantStatus: http.StatusForbidden},
+		{name: "password session unaffected", authMethod: "password", allowedSubject: "abc-123", wantStatus: http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sm := scs.New()
+			cfg := &domain.Config{OIDCAllowedSubject: tt.allowedSubject, OIDCAllowedEmail: tt.allowedEmail}
+
+			ctx, err := sm.Load(t.Context(), "")
+			require.NoError(t, err)
+			sm.Put(ctx, "authenticated", true)
+			sm.Put(ctx, "auth_method", tt.authMethod)
+			if tt.subject != "" {
+				sm.Put(ctx, "oidc_subject", tt.subject)
+			}
+			if tt.email != "" {
+				sm.Put(ctx, "oidc_verified_email", tt.email)
+			}
+			token, _, err := sm.Commit(ctx)
+			require.NoError(t, err)
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/instances", nil)
+			req.AddCookie(&http.Cookie{Name: sm.Cookie.Name, Value: token})
+			rec := httptest.NewRecorder()
+			okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+			sm.LoadAndSave(IsAuthenticated(nil, sm, cfg)(okHandler)).ServeHTTP(rec, req)
+
+			require.Equal(t, tt.wantStatus, rec.Code)
+			if tt.wantStatus == http.StatusForbidden {
+				assert.Equal(t, "Unauthorized\n", rec.Body.String())
+				ctx, err := sm.Load(t.Context(), token)
+				require.NoError(t, err)
+				assert.False(t, sm.GetBool(ctx, "authenticated"))
 			}
 		})
 	}

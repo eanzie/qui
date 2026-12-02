@@ -5,6 +5,9 @@
 
 import { buildCategoryTree, type CategoryNode } from "@/components/torrents/CategoryTree"
 import { ReannounceEnableWarningAlert, ReannounceEnableWarningDialog } from "@/components/instances/preferences/ReannounceEnableWarning"
+import { ReannounceOutcomeFilter } from "@/components/instances/preferences/ReannounceOutcomeFilter"
+import { useReannounceOutcomeFilter } from "@/components/instances/preferences/use-reannounce-outcome-filter"
+import { CopyButton } from "@/components/ui/copy-button"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader } from "@/components/ui/card"
@@ -27,11 +30,11 @@ import { useTrackerIcons } from "@/hooks/useTrackerIcons"
 import { api } from "@/lib/api"
 import { DEFAULT_REANNOUNCE_SETTINGS } from "@/lib/instance-validation"
 import { pickTrackerIconDomain } from "@/lib/tracker-icons"
-import { cn, copyTextToClipboard, formatErrorReason, normalizeTrackerDomains } from "@/lib/utils"
+import { cn, formatErrorReason, normalizeTrackerDomains } from "@/lib/utils"
 import { REANNOUNCE_CONSTRAINTS, type InstanceFormData, type InstanceReannounceActivity, type InstanceReannounceSettings } from "@/types"
 import { useQuery } from "@tanstack/react-query"
-import { Copy, HardDrive, Info, RefreshCcw } from "lucide-react"
-import { useEffect, useMemo, useState } from "react"
+import { HardDrive, Info, RefreshCcw } from "lucide-react"
+import { useEffect, useMemo, useState, type ComponentProps } from "react"
 import { Trans, useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
@@ -39,9 +42,7 @@ interface TrackerReannounceFormProps {
   instanceId: number
   onInstanceChange?: (instanceId: number) => void
   onSuccess?: () => void
-  /** Render variant: "card" wraps in Card component, "embedded" renders without card wrapper */
   variant?: "card" | "embedded"
-  /** Form ID for external submit button. When provided, the internal submit button is hidden. */
   formId?: string
 }
 
@@ -80,17 +81,14 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
     [instances]
   )
   const [settings, setSettings] = useState<InstanceReannounceSettings>(() => cloneSettings(instance?.reannounceSettings))
-  const [hideSkipped, setHideSkipped] = useState(true)
   const [activeTab, setActiveTab] = useState("settings")
   const [pendingEnableSettings, setPendingEnableSettings] = useState<InstanceReannounceSettings | null>(null)
   const [showEnableDialog, setShowEnableDialog] = useState(false)
 
-  // Sync form values with persisted settings for the active instance.
   useEffect(() => {
     setSettings(cloneSettings(instance?.reannounceSettings))
   }, [instance?.reannounceSettings])
 
-  // Reset ephemeral dialog state only when switching instances.
   useEffect(() => {
     setPendingEnableSettings(null)
     setShowEnableDialog(false)
@@ -119,7 +117,6 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
     [trackerCustomizations]
   )
 
-  // Process trackers to apply customizations (nicknames and merged domains)
   const trackerOptions: Option[] = useMemo(() => {
     if (!trackersQuery.data) return []
 
@@ -175,7 +172,6 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
   const categoryOptions: Option[] = useMemo(() => {
     if (!categoriesQuery.data) return []
 
-    // Build tree and flatten with level info for indentation
     const tree = buildCategoryTree(categoriesQuery.data, {})
     const flattened: Option[] = []
 
@@ -309,11 +305,10 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
     }
   }
 
-  // Reannounce activity is pushed via SSE (reannounce.activity events invalidate
-  // this key), so there is no polling interval.
   useActivityStream(variant !== "embedded" && Boolean(instance && settings.enabled))
 
-  // Only fetch activity in card mode (embedded mode shows activity in overview)
+  const outcome = useReannounceOutcomeFilter(instanceId)
+
   const activityQuery = useQuery({
     queryKey: ["instance-reannounce-activity", instanceId],
     queryFn: () => api.getInstanceReannounceActivity(instanceId, 100),
@@ -324,16 +319,15 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
     return <p className="text-sm text-muted-foreground">{t("preferences.dialog.instanceNotAvailable")}</p>
   }
 
-  // Filter and limit to 50 events for display
-  const allActivityEvents: InstanceReannounceActivity[] = (activityQuery.data ?? []).slice(-50).reverse()
-  const activityEvents = hideSkipped? (activityQuery.data ?? []).filter((event) => event.outcome !== "skipped").slice(-50).reverse(): allActivityEvents
+  const allActivityEvents: InstanceReannounceActivity[] = activityQuery.data ?? []
+  const activityEvents = allActivityEvents.filter((event) => outcome.matches(event.outcome)).reverse()
   const activityEnabled = Boolean(instance && settings.enabled)
 
-  const outcomeClasses: Record<InstanceReannounceActivity["outcome"], string> = {
-    succeeded: "bg-emerald-500/10 text-emerald-500 border-emerald-500/20",
-    failed: "bg-destructive/10 text-destructive border-destructive/30",
-    skipped: "bg-muted text-muted-foreground border-border/60",
-    started: "bg-blue-500/10 text-blue-500 border-blue-500/20",
+  const outcomeBadges: Record<InstanceReannounceActivity["outcome"], Pick<ComponentProps<typeof Badge>, "variant" | "className">> = {
+    succeeded: { variant: "success" },
+    failed: { variant: "outline", className: "bg-destructive/10 text-destructive border-destructive/30" },
+    skipped: { variant: "outline", className: "bg-muted text-muted-foreground border-border/60" },
+    started: { variant: "info" },
   }
 
   const headerContent = (
@@ -504,7 +498,6 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
               onCheckedChange={(v) => {
                 setSettings((prev) => {
                   const next = { ...prev, monitorAll: v }
-                  // Automatically switch to exclude mode if monitoring all
                   if (v) {
                     next.excludeCategories = true
                     next.excludeTags = true
@@ -518,7 +511,6 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
 
 
           <div className="grid gap-6 pt-2 animate-in fade-in slide-in-from-top-2 duration-200">
-            {/* Categories */}
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <Label htmlFor="scope-categories">{t("preferences.reannounceOverview.form.categories")}</Label>
@@ -549,7 +541,6 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
               />
             </div>
 
-            {/* Tags */}
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <Label htmlFor="scope-tags">{t("preferences.reannounceOverview.form.tags")}</Label>
@@ -580,7 +571,6 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
               />
             </div>
 
-            {/* Trackers */}
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <Label htmlFor="scope-trackers">{t("preferences.reannounceOverview.form.trackerDomains")}</Label>
@@ -636,31 +626,26 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
               : t("preferences.reannounceOverview.form.activityDisabled")}
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <div className="flex items-center gap-2 mr-2">
-            <Switch
-              id="hide-skipped"
-              checked={hideSkipped}
-              onCheckedChange={setHideSkipped}
-              className="scale-75"
-            />
-            <Label htmlFor="hide-skipped" className="text-sm font-normal cursor-pointer">
-              {t("preferences.reannounceOverview.hideSkipped")}
-            </Label>
-          </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={activityQuery.isFetching}
-            onClick={() => activityQuery.refetch()}
-            className="h-8 px-2 lg:px-3"
-          >
-            <RefreshCcw className={cn("h-3.5 w-3.5 mr-2", activityQuery.isFetching && "animate-spin")} />
-            {t("preferences.reannounceOverview.form.refresh")}
-          </Button>
-        </div>
       </div>
+
+      <ReannounceOutcomeFilter filter={outcome} events={allActivityEvents}>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={activityQuery.isFetching}
+              onClick={() => activityQuery.refetch()}
+              aria-label={t("preferences.reannounceOverview.form.refresh")}
+              className="ml-auto shrink-0"
+            >
+              <RefreshCcw className={cn("h-3.5 w-3.5", activityQuery.isFetching && "animate-spin")} />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{t("preferences.reannounceOverview.form.refresh")}</TooltipContent>
+        </Tooltip>
+      </ReannounceOutcomeFilter>
 
       {activityQuery.isError ? (
         <div className="h-[150px] flex flex-col items-center justify-center border border-destructive/30 rounded-lg bg-destructive/10 text-center p-4">
@@ -675,8 +660,8 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
         </div>
       ) : activityEvents.length === 0 ? (
         <div className="h-[300px] flex flex-col items-center justify-center border border-dashed rounded-lg bg-muted/40 text-center p-6">
-          <p className="text-sm text-muted-foreground">{t("preferences.reannounceOverview.noActivityRecordedYet")}</p>
-          {activityEnabled && (
+          <p className="text-sm text-muted-foreground">{allActivityEvents.length > 0 ? t("preferences.reannounceOverview.noMatchingEventsFound") : t("preferences.reannounceOverview.noActivityRecordedYet")}</p>
+          {activityEnabled && allActivityEvents.length === 0 && (
             <p className="text-xs text-muted-foreground/60 mt-1">
               {t("preferences.reannounceOverview.eventsWillAppear")}
             </p>
@@ -702,7 +687,7 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
                             <p className="font-semibold">{event.torrentName || "N/A"}</p>
                           </TooltipContent>
                         </Tooltip>
-                        <Badge variant="outline" className={cn("capitalize text-[10px] px-1.5 py-0 h-5", outcomeClasses[event.outcome])}>
+                        <Badge variant={outcomeBadges[event.outcome].variant} className={cn("capitalize text-10 px-1.5 py-0 h-5", outcomeBadges[event.outcome].className)}>
                           {t(`preferences.reannounceOverview.outcomes.${event.outcome}`)}
                         </Badge>
                       </div>
@@ -710,17 +695,7 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
                       <div className="flex items-center gap-3 text-xs text-muted-foreground">
                         <div className="flex items-center gap-1 bg-muted/60 px-1.5 py-0.5 rounded">
                           <span className="font-mono">{event.hash.substring(0, 7)}</span>
-                          <button
-                            type="button"
-                            className="hover:text-foreground transition-colors"
-                            onClick={() => {
-                              copyTextToClipboard(event.hash)
-                              toast.success(t("preferences.reannounceOverview.hashCopied"))
-                            }}
-                            title={t("preferences.reannounceOverview.copyHash")}
-                          >
-                            <Copy className="h-3 w-3" />
-                          </button>
+                          <CopyButton value={event.hash} label={t("preferences.activityRunDialog.hash")} className="size-5 text-muted-foreground hover:text-foreground" iconClassName="h-3 w-3" />
                         </div>
                         <span className="text-muted-foreground/40">•</span>
                         <span>{formatISOTimestamp(event.timestamp)}</span>
@@ -774,7 +749,6 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
   )
 
   if (variant === "embedded") {
-    // Embedded mode: only show settings, no tabs (activity is shown in overview)
     return (
       <>
         <form id={formId} onSubmit={handleSubmit} className="space-y-6">
@@ -786,7 +760,6 @@ export function TrackerReannounceForm({ instanceId, onInstanceChange, onSuccess,
     )
   }
 
-  // Card mode: show tabs with settings and activity
   return (
     <>
       <form id={formId} onSubmit={handleSubmit}>

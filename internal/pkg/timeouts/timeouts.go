@@ -9,32 +9,34 @@ import (
 )
 
 const (
-	// DefaultSearchTimeout matches both Jackett and cross-seed automation base timeout.
-	DefaultSearchTimeout = 9 * time.Second
-	// MaxSearchTimeout caps how far we extend the adaptive timeout budget.
-	MaxSearchTimeout = 45 * time.Second
-	// PerIndexerSearchTimeout is the additional budget granted per indexer; keep in sync with automation scheduler assumptions.
+	DefaultSearchTimeout    = 9 * time.Second
+	MaxSearchTimeout        = 45 * time.Second
 	PerIndexerSearchTimeout = 1 * time.Second
 )
 
-// AdaptiveSearchTimeout scales the timeout linearly per indexer (starting from DefaultSearchTimeout)
-// and caps the total budget at MaxSearchTimeout.
+var defaultSearchTimeout = DefaultSearchTimeout
+
+func SetDefaultSearchTimeoutForTest(timeout time.Duration) (restore func()) {
+	previous := defaultSearchTimeout
+	defaultSearchTimeout = timeout
+	return func() { defaultSearchTimeout = previous }
+}
+
 func AdaptiveSearchTimeout(indexerCount int) time.Duration {
 	if indexerCount <= 1 {
-		return DefaultSearchTimeout
+		return defaultSearchTimeout
 	}
 	extra := max(time.Duration(indexerCount-1)*PerIndexerSearchTimeout, 0)
-	timeout := DefaultSearchTimeout + extra
+	timeout := defaultSearchTimeout + extra
 	if timeout > MaxSearchTimeout {
 		return MaxSearchTimeout
 	}
 	return timeout
 }
 
-// WithSearchTimeout enforces a timeout only when the parent context lacks a deadline.
 func WithSearchTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if timeout <= 0 {
-		timeout = DefaultSearchTimeout
+		timeout = defaultSearchTimeout
 	}
 	if ctx == nil {
 		return context.WithTimeout(context.Background(), timeout)

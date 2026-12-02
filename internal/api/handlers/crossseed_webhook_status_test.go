@@ -60,3 +60,7 @@ func TestWebhookResponseStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestMapCrossSeedErrorStatus_SourceErroredIsBadRequest(t *testing.T) {
+	require.Equal(t, http.StatusBadRequest, mapCrossSeedErrorStatus(crossseed.ErrSourceErrored))
+}

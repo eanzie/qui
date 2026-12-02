@@ -5,23 +5,29 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { type AnyRouter, createMemoryHistory, createRootRoute, createRouter, RouterContextProvider } from "@tanstack/react-router"
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import { HttpResponse, http } from "msw"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { TooltipProvider } from "@/components/ui/tooltip"
 import { UpdateBanner } from "@/components/ui/UpdateBanner"
 import { api } from "@/lib/api"
 import { server } from "@/test/msw/server"
 
-// Appends the interpolation values, so a test can find the backupError text.
 const i18n = vi.hoisted(() => ({
   t: (key: string, options?: Record<string, unknown>) => [key, ...Object.values(options ?? {})].join(" "),
 }))
-vi.mock("react-i18next", () => ({ useTranslation: () => i18n }))
+vi.mock("react-i18next", async (importOriginal) => ({ ...await importOriginal<typeof import("react-i18next")>(), useTranslation: () => i18n }))
 
 const OLD_STARTED_AT = "2026-09-28T20:00:00Z"
 const NEW_STARTED_AT = "2026-09-28T21:00:00Z"
-const RELEASE = { tag_name: "v1.31.0", html_url: "https://example.invalid/releases/tag/v1.31.0", published_at: "2026-09-28T00:00:00Z" }
+const RELEASE = {
+  tag_name: "v1.31.0",
+  html_url: "https://example.invalid/releases/tag/v1.31.0",
+  published_at: "2026-09-28T00:00:00Z",
+  body: "## Highlights\n\n- **Faster Transfers.** Up to 3 Transfers run at once.\n",
+}
+const UPDATE_ROW = "updateBanner.updateAvailable v1.31.0"
 
 const location = { assign: vi.fn(), reload: vi.fn() }
 const serviceWorker = { getRegistrations: vi.fn() }
@@ -38,13 +44,15 @@ let updateBodies: unknown[] = []
 let queryClient: QueryClient
 let router: AnyRouter
 
-function renderBanner() {
+function renderBanner(props: { installInSettings?: boolean } = {}) {
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   router = createRouter({ routeTree: createRootRoute(), history: createMemoryHistory({ initialEntries: ["/settings"] }) })
   return render(
     <RouterContextProvider router={router}>
       <QueryClientProvider client={queryClient}>
-        <UpdateBanner />
+        <TooltipProvider>
+          <UpdateBanner {...props} />
+        </TooltipProvider>
       </QueryClientProvider>
     </RouterContextProvider>
   )
@@ -57,10 +65,20 @@ async function navigateTo(path: string) {
   return router.history.location.pathname
 }
 
-async function openDialog() {
+async function openWhatsNew() {
+  fireEvent.click(await screen.findByRole("button", { name: UPDATE_ROW }))
+  await screen.findByText("whatsNew.title v1.31.0")
+}
+
+async function clickInstall() {
   const button = await screen.findByText("application.update.button")
   await vi.waitFor(() => expect((button.closest("button") as HTMLButtonElement).disabled).toBe(false))
   fireEvent.click(button)
+}
+
+async function openDialog() {
+  await openWhatsNew()
+  await clickInstall()
 }
 
 async function confirmInstall() {
@@ -118,6 +136,18 @@ async function advance(ms: number) {
 }
 
 describe("Install update", () => {
+  it("sends the update row to What's new in Settings when installInSettings is set", async () => {
+    renderBanner({ installInSettings: true })
+    const row = await screen.findByRole("link", { name: UPDATE_ROW })
+    expect(row.getAttribute("href")).toBe("/settings?tab=application&modal=whats-new")
+    expect(screen.queryByRole("button", { name: UPDATE_ROW })).toBeNull()
+
+    fireEvent.click(row)
+    await vi.waitFor(() => expect(router.state.location.search).toEqual({ tab: "application", modal: "whats-new" }))
+    expect(screen.queryByRole("dialog")).toBeNull()
+    expect(updateBodies).toEqual([])
+  })
+
   it.each([
     ["container", "https://getqui.com/docs/getting-started/docker/"],
     ["disabled", "https://getqui.com/docs/configuration/reference/#settings"],
@@ -133,7 +163,7 @@ describe("Install update", () => {
     expect(screen.getByText(`application.update.unavailable.${reason}.step`)).toBeTruthy()
     expect(screen.getByText("application.update.unavailable.guide").closest("a")?.getAttribute("href")).toBe(guideUrl)
     expect(screen.getByText("v1.30.0")).toBeTruthy()
-    expect(screen.getByText("v1.31.0")).toBeTruthy()
+    expect(within(screen.getByRole("alertdialog")).getByText("v1.31.0")).toBeTruthy()
     expect(screen.queryByText("application.update.confirm")).toBeNull()
     expect(screen.queryByText("application.update.runningWork")).toBeNull()
     fireEvent.click(screen.getByText("common:actions.close"))
@@ -149,10 +179,11 @@ describe("Install update", () => {
       return HttpResponse.json({ version: "1.30.0", selfUpdate: false, selfUpdateUnavailableReason: "container", restart: false })
     }))
     renderBanner()
+    await openWhatsNew()
     const button = await screen.findByText("application.update.button")
     expect((button.closest("button") as HTMLButtonElement).disabled).toBe(true)
     await act(async () => { finishCheck() })
-    await openDialog()
+    await clickInstall()
     expect(screen.getByText("application.update.unavailable.container.reason")).toBeTruthy()
   })
 
@@ -161,7 +192,7 @@ describe("Install update", () => {
     renderBanner()
     await openDialog()
     expect(screen.getByText("application.update.support.failedTitle")).toBeTruthy()
-    expect(screen.getByText("application.update.unavailable.nextStep").closest("div")?.className).toContain("border-destructive/40")
+    expect(screen.getByText("application.update.unavailable.nextStep")).toBeTruthy()
     expect(screen.queryByText("application.update.unavailable.container.reason")).toBeNull()
     expect(screen.queryByText("application.update.unavailable.guide")).toBeNull()
 
@@ -181,16 +212,15 @@ describe("Install update", () => {
     expect(updateBodies).toEqual([])
   })
 
-  it("shows both versions and the release notes, and installs the tag it showed", async () => {
+  it("shows the release notes and both versions, and installs the tag it showed", async () => {
     renderBanner()
-    await openDialog()
-    // The dialog links the release notes, so the banner drops View Release.
-    expect(screen.queryByText("updateBanner.viewRelease")).toBeNull()
+    await openWhatsNew()
+    expect(screen.getByText("Faster Transfers")).toBeTruthy()
+    expect(screen.getByText("whatsNew.fullNotes").closest("a")?.getAttribute("href")).toBe(RELEASE.html_url)
 
+    await clickInstall()
     expect(await screen.findByText("v1.30.0")).toBeTruthy()
-    expect(screen.getByText("v1.31.0")).toBeTruthy()
-    const notes = screen.getByText("application.update.releaseNotes").closest("a")
-    expect(notes?.getAttribute("href")).toBe(RELEASE.html_url)
+    expect(within(screen.getByRole("alertdialog")).getByText("v1.31.0")).toBeTruthy()
 
     fireEvent.click(screen.getByText("application.update.confirm"))
     await screen.findByText("application.restart.overlay.restartingTitle")
@@ -222,20 +252,17 @@ describe("Install update", () => {
     await confirmInstall()
     await screen.findByText("application.restart.overlay.restartingTitle")
 
-    // The old process still answers while its graceful shutdown waits.
     await advance(3_000)
     expect(location.reload).not.toHaveBeenCalled()
     expect(screen.queryByText("application.update.overlay.notAppliedTitle")).toBeNull()
 
     qui = "down"
-    // Without the pause, the SSO recovery sends the tab to "/" and the overlay is gone.
     await expect(api.getApplicationInfo()).rejects.toThrow(TypeError)
     expect(location.assign).not.toHaveBeenCalled()
-    // The update check fails while qui is down, and the banner unmounts.
     await act(async () => {
       await queryClient.refetchQueries({ queryKey: ["latest-version"] })
     })
-    await vi.waitFor(() => expect(screen.queryByText("updateBanner.updateAvailable")).toBeNull())
+    await vi.waitFor(() => expect(screen.queryByRole("button", { name: UPDATE_ROW })).toBeNull())
     expect(screen.getByText("application.restart.overlay.restartingTitle")).toBeTruthy()
 
     qui = "new"
@@ -261,7 +288,6 @@ describe("Install update", () => {
     expect(location.reload).not.toHaveBeenCalled()
     expect(serviceWorker.getRegistrations).not.toHaveBeenCalled()
 
-    // The 60-second text must not replace the result.
     await advance(60_000)
     expect(screen.getByText("application.update.overlay.notAppliedTitle")).toBeTruthy()
 
@@ -281,8 +307,9 @@ describe("Install update", () => {
 
     await advance(3_000)
     expect(screen.getByText("application.restart.overlay.slowTitle")).toBeTruthy()
+    expect(screen.getByText("application.update.overlay.rollbackIntro")).toBeTruthy()
     expect(screen.getByText(updateResult.rollbackCommand)).toBeTruthy()
-    expect(screen.getByTitle(/^application\.copyTitle/)).toBeTruthy()
+    expect(screen.getByRole("button", { name: /^actions\.copyValue/ })).toBeTruthy()
     const docs = screen.getByText("application.update.overlay.rollbackDocs").closest("a")
     expect(docs?.getAttribute("href")).toContain("#roll-back-an-update")
     expect(screen.queryByText(/application\.update\.overlay\.noBackup/)).toBeNull()

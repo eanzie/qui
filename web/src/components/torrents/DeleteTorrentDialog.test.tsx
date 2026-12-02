@@ -1,0 +1,248 @@
+/*
+ * Copyright (c) 2026, s0up and the autobrr contributors.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+import { cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react"
+import type { ComponentProps } from "react"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { TooltipProvider } from "@/components/ui/tooltip"
+import type { CrossSeedWarningResult } from "@/hooks/useCrossSeedWarning"
+import { useIncognito } from "@/lib/incognito"
+import { makeTorrent } from "@/test/mockTorrent"
+import { DeleteTorrentDialog } from "./DeleteTorrentDialog"
+import "@/i18n"
+
+const incognito = vi.hoisted(() => ({ on: false }))
+vi.mock("@/lib/incognito/mode", () => ({ useIncognitoMode: () => [incognito.on, () => {}] }))
+
+let mobile = false
+vi.mock("@/hooks/useMediaQuery", async importOriginal => ({
+  ...await importOriginal<typeof import("@/hooks/useMediaQuery")>(),
+  useIsMobile: () => mobile,
+}))
+
+afterEach(() => {
+  cleanup()
+  incognito.on = false
+  mobile = false
+})
+
+const torrents = ["Alpha", "Bravo", "Charlie", "Delta"].map(name => makeTorrent({ hash: `hash-${name}`, name }))
+
+function renderDialog(props: Partial<ComponentProps<typeof DeleteTorrentDialog>>) {
+  return render(
+    <DeleteTorrentDialog
+      open
+      onOpenChange={vi.fn()}
+      count={1}
+      totalSize={0}
+      formattedSize=""
+      deleteFiles={false}
+      onDeleteFilesChange={vi.fn()}
+      isDeleteFilesLocked={false}
+      onToggleDeleteFilesLock={vi.fn()}
+      deleteCrossSeeds={false}
+      showBlockCrossSeeds={false}
+      blockCrossSeeds={false}
+      onDeleteCrossSeedsChange={vi.fn()}
+      onBlockCrossSeedsChange={vi.fn()}
+      onConfirm={vi.fn()}
+      {...props}
+    />,
+    { wrapper: TooltipProvider }
+  )
+}
+
+describe("DeleteTorrentDialog", () => {
+  it("keeps the short dialog for a small delete", () => {
+    renderDialog({ count: 2, previewTorrents: torrents.slice(0, 2) })
+
+    expect(screen.getByRole("heading").textContent).toBe("Delete 2 torrent(s)?")
+    expect(screen.queryByText("Alpha")).toBeNull()
+    expect(screen.getByRole("button", { name: "Delete" })).not.toBeNull()
+  })
+
+  it("names three torrents and the rest of the count in a large delete", () => {
+    renderDialog({ count: 12, previewTorrents: torrents })
+
+    expect(screen.getByText("Charlie")).not.toBeNull()
+    expect(screen.queryByText("Delta")).toBeNull()
+    expect(screen.getByText("and 9 more")).not.toBeNull()
+    expect(screen.queryByText(/Select all is on/)).toBeNull()
+    expect(screen.getByRole("button", { name: "Delete 12 torrents" })).not.toBeNull()
+  })
+
+  it("says that select all reaches torrents that are not loaded", () => {
+    renderDialog({ count: 7500, isAllSelected: true, previewTorrents: torrents })
+
+    expect(screen.getByRole("heading").textContent).toBe("Delete 7500 torrents that match the filter?")
+    expect(screen.getByText(/Select all is on\. .* 7496 of them are not loaded in the table\./)).not.toBeNull()
+    expect(screen.getByText("and 7497 more")).not.toBeNull()
+    expect(screen.getByRole("button", { name: "Delete 7500 torrents" })).not.toBeNull()
+  })
+
+  it("shows the select all scope also below the large delete limit", () => {
+    renderDialog({ count: 2, isAllSelected: true, previewTorrents: torrents.slice(0, 2) })
+
+    expect(screen.getByText(/^Select all is on\.[^.]*\.$/)).not.toBeNull()
+    expect(screen.getByRole("button", { name: "Delete 2 torrents" })).not.toBeNull()
+  })
+
+  it("masks the names in incognito mode", () => {
+    incognito.on = true
+    renderDialog({ count: 12, previewTorrents: torrents })
+
+    const fake = renderHook(() => useIncognito()).result.current.torrentName(torrents[0])
+    expect(screen.queryByText("Alpha")).toBeNull()
+    expect(screen.getByText(fake)).not.toBeNull()
+  })
+
+  it("keeps cross-seeds out of the select all filter count", () => {
+    renderDialog({
+      count: 10,
+      isAllSelected: true,
+      previewTorrents: torrents,
+      deleteCrossSeeds: true,
+      crossSeedWarning: {
+        affectedTorrents: torrents.slice(0, 2).map(torrent => ({ ...torrent, matchType: "content_path" })),
+        uncheckedInstances: [],
+        searchState: "complete",
+        hasWarning: true,
+      } as unknown as CrossSeedWarningResult,
+    })
+
+    expect(screen.getByRole("heading").textContent).toBe("Delete 10 torrents that match the filter?")
+    expect(screen.getByRole("button", { name: "Delete 12 torrents" })).not.toBeNull()
+  })
+
+  it("names each instance that the cross-seed check did not read", () => {
+    const uncheckedInstances = [
+      { instanceId: 3, instanceName: "Basement", reason: "offline" },
+      { instanceId: 4, instanceName: "Spare", reason: "disabled" },
+    ] as const
+    for (const hasWarning of [false, true]) {
+      renderDialog({
+        deleteFiles: true,
+        crossSeedWarning: {
+          affectedTorrents: hasWarning ? [{ ...torrents[0], instanceId: 2, instanceName: "Second", matchType: "content_path" }] : [],
+          uncheckedInstances,
+          searchState: "complete",
+          hasWarning,
+        } as unknown as CrossSeedWarningResult,
+      })
+
+      expect(screen.getByText("Could not check Basement: qui cannot reach it.")).not.toBeNull()
+      expect(screen.getByText("Did not check Spare: it is turned off in qui.")).not.toBeNull()
+      cleanup()
+    }
+  })
+
+  it("moves focus to Cancel when it opens, on a desktop and on a phone", () => {
+    for (const isMobile of [false, true]) {
+      mobile = isMobile
+      const trigger = document.createElement("button")
+      document.body.append(trigger)
+      trigger.focus()
+
+      renderDialog({})
+
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }))
+      cleanup()
+      trigger.remove()
+    }
+  })
+
+  it("names the instance of a match on another instance", () => {
+    renderDialog({
+      deleteFiles: true,
+      crossSeedWarning: {
+        affectedTorrents: [{ ...torrents[0], instanceId: 2, instanceName: "Second", matchType: "content_path" }],
+        uncheckedInstances: [],
+        searchState: "complete",
+        hasWarning: true,
+      } as unknown as CrossSeedWarningResult,
+    })
+
+    fireEvent.click(screen.getByText("Show affected torrents"))
+    expect(screen.getByText("Second")).not.toBeNull()
+  })
+  it("warns about torrents that qui first saw as unregistered less than 2 days ago, and keeps Delete enabled", () => {
+    renderDialog({
+      count: 340,
+      isAllSelected: true,
+      previewTorrents: torrents,
+      unregisteredWarning: {
+        count: 312,
+        since: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
+        trackers: [
+          { host: "tracker.example.invalid", count: 300 },
+          { host: "other.example.invalid", count: 9 },
+          { host: "third.example.invalid", count: 1 },
+          { host: "fourth.example.invalid", count: 1 },
+          { host: "fifth.example.invalid", count: 1 },
+        ],
+      },
+    })
+
+    expect(screen.getByText("Recently unregistered")).not.toBeNull()
+    expect(screen.getByText("312 of 340 torrents were first seen unregistered within the last 2 days (oldest: 3 hours ago).")).not.toBeNull()
+    expect(screen.queryByText(/^Earliest:/)).toBeNull()
+    expect(screen.getByText("tracker.example.invalid: 300 torrents")).not.toBeNull()
+    expect(screen.getByText("other.example.invalid: 9 torrents")).not.toBeNull()
+    expect(screen.getByText("third.example.invalid: 1 torrent")).not.toBeNull()
+    expect(screen.queryByText(/fourth\.example\.invalid/)).toBeNull()
+    expect(screen.getByText("and 2 more trackers")).not.toBeNull()
+    expect(screen.getByRole("button", { name: "Delete 340 torrents" }).hasAttribute("disabled")).toBe(false)
+  })
+
+  it("names the exact time without an oldest label for a single torrent", () => {
+    renderDialog({
+      count: 1,
+      unregisteredWarning: {
+        count: 1,
+        since: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+        trackers: [{ host: "tracker.example.invalid", count: 1 }],
+      },
+    })
+
+    expect(screen.getByText("First seen unregistered 1 day ago.")).not.toBeNull()
+    expect(screen.queryByText(/oldest/i)).toBeNull()
+    expect(screen.getByRole("button", { name: "Delete" }).hasAttribute("disabled")).toBe(false)
+  })
+
+  it("names the exact time when one of several selected torrents is recent", () => {
+    renderDialog({
+      count: 3,
+      previewTorrents: torrents,
+      unregisteredWarning: {
+        count: 1,
+        since: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
+        trackers: [{ host: "tracker.example.invalid", count: 1 }],
+      },
+    })
+
+    expect(screen.getByText("1 of 3 torrents was first seen unregistered 3 hours ago.")).not.toBeNull()
+    expect(screen.queryByText(/oldest/i)).toBeNull()
+  })
+
+  it("says all when every torrent of a multi-torrent selection is recent", () => {
+    renderDialog({
+      count: 2,
+      previewTorrents: torrents.slice(0, 2),
+      unregisteredWarning: {
+        count: 2,
+        since: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
+        trackers: [{ host: "tracker.example.invalid", count: 2 }],
+      },
+    })
+
+    expect(screen.getByText("All 2 torrents were first seen unregistered within the last 2 days (oldest: 3 hours ago).")).not.toBeNull()
+  })
+
+  it("shows no warning without an answer", () => {
+    renderDialog({ count: 2, previewTorrents: torrents.slice(0, 2) })
+
+    expect(screen.queryByText("Recently unregistered")).toBeNull()
+  })
+})

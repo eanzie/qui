@@ -11,28 +11,22 @@ import {
   TooltipContent,
   TooltipTrigger
 } from "@/components/ui/tooltip"
-import {
-  getLinuxCategory,
-  getLinuxHash,
-  getLinuxIsoName,
-  getLinuxRatio,
-  getLinuxSavePath,
-  getLinuxTags,
-  getLinuxTracker
-} from "@/lib/incognito"
+import type { IncognitoView } from "@/lib/incognito"
 import { formatTimestamp as formatStoredTimestamp, isNeverCompletedTimestamp } from "@/lib/dateTimeUtils"
 import { formatSpeedWithUnit, type SpeedUnit } from "@/lib/speedUnits"
-import { getStateLabel } from "@/lib/torrent-state-utils"
+import { formatReannounceIn, getStateLabel } from "@/lib/torrent-state-utils"
 import {
   extractTrackerHost,
-  resolveTrackerDisplay,
+  resolveShownTracker,
   type TrackerCustomizationLookup
 } from "@/lib/tracker-customizations"
+import { getStatusBadgeProps, SELECT_COLUMN_WIDTH, TRACKER_HEALTH_DISPLAY, type TrackerHealth } from "@/lib/torrent-table/row-display"
 import { resolveTrackerIconSrc } from "@/lib/tracker-icons"
 import { cn, formatBytes, formatDuration, getRatioColor } from "@/lib/utils"
 import type { CrossInstanceTorrent, Torrent } from "@/types"
-import type { CellContext, HeaderContext, RowSelectionState } from "@tanstack/react-table"
+import type { CellContext } from "@tanstack/react-table"
 import type { TorrentTableColumnDef, TorrentTableFeatures } from "./tanstackTableFeatures"
+import { CellText } from "./table/CellText"
 import {
   AlertCircle,
   ArrowDownAZ,
@@ -75,33 +69,6 @@ function formatEta(seconds: number): string {
   return `${secs}s`
 }
 
-function formatReannounce(seconds: number, t: TFunction): string {
-  // Negative values mean "never" or "not applicable"
-  if (seconds < 0) return "-"
-
-  // Zero means "now" (just announced or about to announce)
-  if (seconds === 0) return t("tableColumns.now")
-
-  const minutes = Math.floor(seconds / 60)
-  const hours = Math.floor(minutes / 60)
-
-  if (minutes < 1) {
-    return "< 1m"
-  }
-
-  if (hours < 1) {
-    return `${minutes}m`
-  }
-
-  const remainingMinutes = minutes % 60
-  if (remainingMinutes === 0) {
-    return `${hours}h`
-  }
-
-  return `${hours}h ${remainingMinutes}m`
-}
-
-// Calculate minimum column width based on header text
 function calculateMinWidth(text: string, padding: number = 48): number {
   const charWidth = 7.5
   const extraPadding = 20
@@ -123,8 +90,8 @@ const TrackerIconCell = memo(({ title, fallback, src }: TrackerIconCellProps) =>
   }, [src])
 
   return (
-    <div className="flex h-full w-full items-center justify-center" title={title}>
-      <div className="flex h-4 w-4 items-center justify-center rounded-sm border border-border/40 bg-muted text-[10px] font-medium uppercase leading-none">
+    <div className="flex h-full w-full items-center justify-center" role={title ? "img" : undefined} aria-label={title || undefined}>
+      <div className="flex h-4 w-4 items-center justify-center rounded-sm border border-border/40 bg-muted text-10 font-medium uppercase leading-none">
         {src && !hasError ? (
           <img
             src={src}
@@ -141,25 +108,6 @@ const TrackerIconCell = memo(({ title, fallback, src }: TrackerIconCellProps) =>
     </div>
   )
 })
-
-const getTrackerDisplayMeta = (tracker?: string) => {
-  const host = extractTrackerHost(tracker)
-  if (!host) {
-    return {
-      host: "",
-      fallback: "#",
-      title: "",
-    }
-  }
-
-  const fallbackLetter = host.charAt(0).toUpperCase()
-
-  return {
-    host,
-    fallback: fallbackLetter,
-    title: host,
-  }
-}
 
 TrackerIconCell.displayName = "TrackerIconCell"
 
@@ -184,22 +132,6 @@ const STATUS_SORT_ORDER: Record<string, number> = {
   moving: 70,
   error: 80,
   missingFiles: 81,
-}
-
-const getTrackerAwareStatusLabel = (torrent: Torrent, supportsTrackerHealth: boolean, t: TFunction): string => {
-  if (supportsTrackerHealth) {
-    if (torrent.tracker_health === "unregistered") {
-      return t("tableColumns.unregistered")
-    }
-    if (torrent.tracker_health === "tracker_down") {
-      return t("tableColumns.trackerDown")
-    }
-    if (torrent.tracker_health === "tracker_error") {
-      return t("tableColumns.trackerError")
-    }
-  }
-
-  return getStateLabel(torrent.state, t)
 }
 
 const getTrackerAwareStatusSortMeta = (torrent: Torrent, supportsTrackerHealth: boolean, t: TFunction) => {
@@ -236,21 +168,11 @@ const getTrackerAwareStatusSortMeta = (torrent: Torrent, supportsTrackerHealth: 
   }
 }
 
-const getStatusIcon = (state: string, trackerHealth?: string | null, supportsTrackerHealth: boolean = true) => {
-  // Check tracker health first if supported
+const getStatusIcon = (state: string, trackerHealth?: TrackerHealth | null, supportsTrackerHealth: boolean = true) => {
   if (supportsTrackerHealth && trackerHealth) {
-    if (trackerHealth === "unregistered") {
-      return XCircle
-    }
-    if (trackerHealth === "tracker_down") {
-      return AlertCircle
-    }
-    if (trackerHealth === "tracker_error") {
-      return XCircle
-    }
+    return TRACKER_HEALTH_DISPLAY[trackerHealth].icon
   }
 
-  // Map states to icons matching FilterSidebar.tsx
   switch (state) {
     case "downloading":
     case "metaDL":
@@ -290,15 +212,12 @@ const getStatusIcon = (state: string, trackerHealth?: string | null, supportsTra
     case "stalled":
       return AlertCircle
     default:
-      // For completed state or any other state
       if (state.includes("complet")) {
         return CheckCircle2
       }
       return CheckCircle2
   }
 }
-
-type StatusBadgeVariant = "default" | "secondary" | "destructive" | "outline"
 
 const compareTrackerAwareStatus = (torrentA: Torrent, torrentB: Torrent, supportsTrackerHealth: boolean, t: TFunction): number => {
   const metaA = getTrackerAwareStatusSortMeta(torrentA, supportsTrackerHealth, t)
@@ -331,97 +250,17 @@ const compareTrackerAwareStatus = (torrentA: Torrent, torrentB: Torrent, support
   return nameA.localeCompare(nameB, undefined, { sensitivity: "accent", numeric: false })
 }
 
-const getStatusBadgeMeta = (
-  torrent: Torrent,
-  supportsTrackerHealth: boolean,
-  t: TFunction
-): {
-  label: string
-  variant: StatusBadgeVariant
-  className: string
-  iconClass: string
-} => {
-  const state = torrent.state
-  const baseLabel = getTrackerAwareStatusLabel(torrent, supportsTrackerHealth, t)
-  const trackerHealth = torrent.tracker_health ?? null
-
-  let badgeVariant: StatusBadgeVariant = "outline"
-  if (state === "downloading" || state === "uploading") {
-    badgeVariant = "default"
-  } else if (
-    state === "stalledDL" ||
-    state === "stalledUP" ||
-    state === "pausedDL" ||
-    state === "pausedUP" ||
-    state === "queuedDL" ||
-    state === "queuedUP"
-  ) {
-    badgeVariant = "secondary"
-  } else if (state === "error" || state === "missingFiles") {
-    badgeVariant = "destructive"
-  }
-
-  let badgeClass = ""
-  let label = baseLabel
-  let iconClass = "text-muted-foreground"
-
-  if (supportsTrackerHealth) {
-    if (trackerHealth === "tracker_down") {
-      label = t("tableColumns.trackerDown")
-      badgeVariant = "outline"
-      badgeClass = "text-yellow-500 border-yellow-500/40 bg-yellow-500/10"
-      iconClass = "text-yellow-500"
-    } else if (trackerHealth === "unregistered") {
-      label = t("tableColumns.unregistered")
-      badgeVariant = "outline"
-      badgeClass = "text-destructive border-destructive/40 bg-destructive/10"
-      iconClass = "text-destructive"
-    }
-  }
-
-  if (badgeClass === "") {
-    switch (badgeVariant) {
-      case "default":
-        iconClass = "text-primary"
-        break
-      case "secondary":
-        iconClass = "text-secondary-foreground"
-        break
-      case "destructive":
-        iconClass = "text-destructive"
-        break
-      default:
-        iconClass = "text-muted-foreground"
-        break
-    }
-  } else if (!iconClass) {
-    iconClass = "text-muted-foreground"
-  }
-
-  return {
-    label,
-    variant: badgeVariant,
-    className: badgeClass,
-    iconClass,
-  }
-}
-
 export type TableViewMode = "normal" | "dense" | "compact"
 
 interface CreateColumnsParams {
-  incognitoMode: boolean
-  selectionEnhancers?: {
-    shiftPressedRef: { current: boolean }
-    lastSelectedIndexRef: { current: number | null }
-    customSelectAll?: {
-      onSelectAll: (checked: boolean) => void
-      isAllSelected: boolean
-      isIndeterminate: boolean
-    }
-    onRowSelection?: (selectionIdentity: string, checked: boolean, rowId?: string) => void
-    getSelectionIdentity?: (torrent: Torrent) => string
-    isAllSelected?: boolean
-    excludedFromSelectAll?: Set<string>
+  incognito: IncognitoView
+  selection?: {
+    onSelectAll: () => void
+    isAllChecked: boolean
+    isIndeterminate: boolean
+    isSelected: (torrent: Torrent) => boolean
+    onCheckboxPointerDown: (event: React.PointerEvent<HTMLElement>) => void
+    onCheckboxChange: (torrent: Torrent, rowId: string, checked: boolean) => void
   }
   speedUnit?: SpeedUnit
   trackerIcons?: Record<string, string>
@@ -431,12 +270,11 @@ interface CreateColumnsParams {
   showInstanceColumn?: boolean
   viewMode?: TableViewMode
   trackerCustomizationLookup?: TrackerCustomizationLookup
-  includeSelectionColumn?: boolean
 }
 
 export const createColumns = ({
-  incognitoMode,
-  selectionEnhancers,
+  incognito,
+  selection,
   speedUnit = "bytes",
   trackerIcons,
   formatTimestamp = formatStoredTimestamp,
@@ -445,11 +283,8 @@ export const createColumns = ({
   showInstanceColumn = false,
   viewMode = "normal",
   trackerCustomizationLookup,
-  includeSelectionColumn = true,
 }: CreateColumnsParams, t: TFunction): TorrentTableColumnDef[] => {
-  // Badge padding classes based on view mode
   const badgePadding = viewMode === "dense" ? "px-1.5 py-0" : ""
-  // 16px icon plus the row padding of the view mode: px-2 (dense) or px-3 (normal).
   const iconColumnWidth = 16 + 2 * (viewMode === "dense" ? 8 : 12)
   const instanceLabel = t("tableColumns.instance")
   const selectionLabel = t("tableColumns.selection")
@@ -458,6 +293,9 @@ export const createColumns = ({
   const priorityLabel = t("tableColumns.priority")
   const statusIconLabel = t("tableColumns.statusIcon")
   const trackerIconLabel = t("tableColumns.trackerIcon")
+  const helperTransferLabel = t("tableColumns.helperTransfer")
+  const helperShareLabel = t("tableColumns.helperShare")
+  const helperHint = t("tableColumns.helperHint")
 
   const instanceColumn: TorrentTableColumnDef = {
     id: "instance",
@@ -466,8 +304,8 @@ export const createColumns = ({
     cell: ({ row }) => {
       const instanceName = (row.original as CrossInstanceTorrent).instanceName ?? ""
       return (
-        <div className="overflow-hidden whitespace-nowrap text-sm font-medium" title={instanceName}>
-          <Badge variant="outline" className="text-xs">
+        <div className="overflow-hidden whitespace-nowrap text-sm font-medium">
+          <Badge variant="outline">
             {instanceName}
           </Badge>
         </div>
@@ -477,106 +315,30 @@ export const createColumns = ({
   }
 
   return [
-    ...(includeSelectionColumn ? [{
+    ...(selection ? [{
       id: "select",
-      header: ({ table }: HeaderContext<TorrentTableFeatures, Torrent, unknown>) => (
+      header: () => (
         <div className="flex items-center justify-center p-1 -m-1">
           <Checkbox
-            checked={selectionEnhancers?.customSelectAll?.isIndeterminate ? "indeterminate" : selectionEnhancers?.customSelectAll?.isAllSelected || false}
-            onCheckedChange={(checked) => {
-              if (selectionEnhancers?.customSelectAll?.onSelectAll) {
-                selectionEnhancers.customSelectAll.onSelectAll(!!checked)
-              } else {
-              // Fallback to default behavior
-                table.toggleAllPageRowsSelected(!!checked)
-              }
-            }}
+            checked={selection.isIndeterminate ? "indeterminate" : selection.isAllChecked}
+            onCheckedChange={() => selection.onSelectAll()}
             aria-label={selectAllRowsLabel}
             className="hover:border-ring cursor-pointer transition-colors"
           />
         </div>
       ),
-      cell: ({ row, table }: CellContext<TorrentTableFeatures, Torrent, unknown>) => {
-        const torrent = row.original
-        const hash = torrent.hash
-        const selectionIdentity = selectionEnhancers?.getSelectionIdentity?.(torrent) ?? hash
-
-        // Determine if row is selected based on custom logic
-        const isRowSelected = (() => {
-          if (selectionEnhancers?.isAllSelected) {
-          // In "select all" mode, row is selected unless excluded
-            return !selectionEnhancers.excludedFromSelectAll?.has(selectionIdentity)
-          } else {
-          // Regular mode, use table's selection state
-            return row.getIsSelected()
-          }
-        })()
-
-        return (
-          <div className="flex items-center justify-center p-1 -m-1">
-            <Checkbox
-              checked={isRowSelected}
-              onPointerDown={(e) => {
-                if (selectionEnhancers) {
-                  selectionEnhancers.shiftPressedRef.current = e.shiftKey
-                }
-              }}
-              onCheckedChange={(checked: boolean | "indeterminate") => {
-                const isShift = selectionEnhancers?.shiftPressedRef.current === true
-                const allRows = table.getRowModel().rows
-                const currentIndex = allRows.findIndex((r: { id: string }) => r.id === row.id)
-
-                if (isShift && selectionEnhancers?.lastSelectedIndexRef.current !== null) {
-                  const start = Math.min(selectionEnhancers.lastSelectedIndexRef.current!, currentIndex)
-                  const end = Math.max(selectionEnhancers.lastSelectedIndexRef.current!, currentIndex)
-
-                  // For shift selection, use custom handler if available, otherwise fallback
-                  if (selectionEnhancers?.onRowSelection) {
-                    for (let i = start; i <= end; i++) {
-                      const r = allRows[i]
-                      if (r) {
-                        const rTorrent = r.original as Torrent
-                        const rSelectionIdentity = selectionEnhancers.getSelectionIdentity?.(rTorrent) ?? rTorrent.hash
-                        selectionEnhancers.onRowSelection(rSelectionIdentity, !!checked, r.id)
-                      }
-                    }
-                  } else {
-                    table.setRowSelection((prev: RowSelectionState) => {
-                      const next: RowSelectionState = { ...prev }
-                      for (let i = start; i <= end; i++) {
-                        const r = allRows[i]
-                        if (r) {
-                          if (checked) {
-                            next[r.id] = true
-                          } else {
-                            delete next[r.id]
-                          }
-                        }
-                      }
-                      return next
-                    })
-                  }
-                } else {
-                // Single row selection
-                  if (selectionEnhancers?.onRowSelection) {
-                    selectionEnhancers.onRowSelection(selectionIdentity, !!checked, row.id)
-                  } else {
-                    row.toggleSelected(!!checked)
-                  }
-                }
-
-                if (selectionEnhancers) {
-                  selectionEnhancers.lastSelectedIndexRef.current = currentIndex
-                  selectionEnhancers.shiftPressedRef.current = false
-                }
-              }}
-              aria-label={selectRowLabel}
-              className="hover:border-ring cursor-pointer transition-colors"
-            />
-          </div>
-        )
-      },
-      size: 40,
+      cell: ({ row }: CellContext<TorrentTableFeatures, Torrent, unknown>) => (
+        <div className="flex items-center justify-center p-1 -m-1">
+          <Checkbox
+            checked={selection.isSelected(row.original)}
+            onPointerDown={selection.onCheckboxPointerDown}
+            onCheckedChange={(checked) => selection.onCheckboxChange(row.original, row.id, !!checked)}
+            aria-label={selectRowLabel}
+            className="hover:border-ring cursor-pointer transition-colors"
+          />
+        </div>
+      ),
+      size: SELECT_COLUMN_WIDTH,
       enableResizing: false,
       meta: {
         headerString: selectionLabel,
@@ -586,7 +348,7 @@ export const createColumns = ({
       accessorKey: "priority",
       header: () => (
         <Tooltip>
-          <TooltipTrigger asChild>
+          <TooltipTrigger asChild openOnTap>
             <div className="flex items-center justify-center">
               <ListOrdered className="h-4 w-4" />
             </div>
@@ -611,7 +373,7 @@ export const createColumns = ({
           const badgeVariant = state === "queuedDL" ? "secondary" : "outline"
           return (
             <div className="flex items-center justify-center gap-1">
-              <Badge variant={badgeVariant} className="text-xs px-1 py-0">
+              <Badge variant={badgeVariant} className="px-1 py-0">
                 Q{priority || "?"}
               </Badge>
               <span className="text-xs text-muted-foreground">{queueType}</span>
@@ -627,10 +389,21 @@ export const createColumns = ({
       accessorKey: "name",
       header: t("tableColumns.name"),
       cell: ({ row }) => {
-        const displayName = incognitoMode ? getLinuxIsoName(row.original.hash) : row.original.name
+        const displayName = incognito.torrentName(row.original)
+        const helper = row.original.qui_helper
         return (
-          <div className="overflow-hidden whitespace-nowrap text-sm" title={displayName}>
-            {displayName}
+          <div className="flex min-w-0 items-center text-sm">
+            {helper && (
+              <Tooltip>
+                <TooltipTrigger asChild openOnTap="only">
+                  <Badge variant="outline" className={cn("mr-1.5 shrink-0", badgePadding)}>
+                    {helper === "share" ? helperShareLabel : helperTransferLabel}
+                  </Badge>
+                </TooltipTrigger>
+                <TooltipContent>{helperHint}</TooltipContent>
+              </Tooltip>
+            )}
+            <CellText>{displayName}</CellText>
           </div>
         )
       },
@@ -671,7 +444,7 @@ export const createColumns = ({
       accessorFn: (torrent) => torrent.state,
       header: () => (
         <Tooltip>
-          <TooltipTrigger asChild>
+          <TooltipTrigger asChild openOnTap>
             <div className="flex h-full w-full items-center justify-center text-muted-foreground" aria-label={statusIconLabel}>
               <PlayCircle className="h-4 w-4" aria-hidden="true" />
             </div>
@@ -686,12 +459,12 @@ export const createColumns = ({
       cell: ({ row }) => {
         const torrent = row.original
         const StatusIcon = getStatusIcon(torrent.state, torrent.tracker_health ?? null, supportsTrackerHealth)
-        const { label: statusLabel, iconClass } = getStatusBadgeMeta(torrent, supportsTrackerHealth, t)
+        const { label: statusLabel, iconClass } = getStatusBadgeProps(torrent, supportsTrackerHealth, t)
 
         return (
           <div
             className="flex h-full w-full items-center justify-center"
-            title={statusLabel}
+            role="img"
             aria-label={statusLabel}
           >
             <StatusIcon className={cn("h-4 w-4", iconClass)} aria-hidden="true" />
@@ -713,12 +486,12 @@ export const createColumns = ({
         const state = torrent.state
         const priority = torrent.priority
         const isQueued = state === "queuedDL" || state === "queuedUP"
-        const { label: displayLabel, variant: badgeVariant, className: badgeClass } = getStatusBadgeMeta(torrent, supportsTrackerHealth, t)
+        const { label: displayLabel, variant: badgeVariant, className: badgeClass } = getStatusBadgeProps(torrent, supportsTrackerHealth, t)
 
         if (isQueued && priority > 0) {
           return (
             <div className="flex items-center gap-1">
-              <Badge variant={badgeVariant} className={cn("text-xs", badgePadding, badgeClass)}>
+              <Badge variant={badgeVariant} className={cn(badgePadding, badgeClass)}>
                 {displayLabel}
               </Badge>
               <span className="text-xs text-muted-foreground">#{priority}</span>
@@ -727,7 +500,7 @@ export const createColumns = ({
         }
 
         return (
-          <Badge variant={badgeVariant} className={cn("text-xs", badgePadding, badgeClass)}>
+          <Badge variant={badgeVariant} className={cn(badgePadding, badgeClass)}>
             {displayLabel}
           </Badge>
         )
@@ -792,7 +565,7 @@ export const createColumns = ({
       accessorKey: "ratio",
       header: t("tableColumns.ratio"),
       cell: ({ row }) => {
-        const ratio = incognitoMode ? getLinuxRatio(row.original.hash) : row.original.ratio
+        const ratio = incognito.ratio(row.original)
         const displayRatio = ratio === -1 ? "∞" : ratio.toFixed(2)
         const colorVar = getRatioColor(ratio)
 
@@ -806,15 +579,13 @@ export const createColumns = ({
         )
       },
       sortFn: (rowA, rowB) => {
-        const ratioA = incognitoMode ? getLinuxRatio(rowA.original.hash) : rowA.original.ratio
-        const ratioB = incognitoMode ? getLinuxRatio(rowB.original.hash) : rowB.original.ratio
+        const ratioA = incognito.ratio(rowA.original)
+        const ratioB = incognito.ratio(rowB.original)
 
-        // Handle infinity values: -1 should be treated as the highest value
         if (ratioA === -1 && ratioB === -1) return 0
-        if (ratioA === -1) return 1  // ratioA is infinity, so it's greater
-        if (ratioB === -1) return -1 // ratioB is infinity, so it's greater
+        if (ratioA === -1) return 1
+        if (ratioB === -1) return -1
 
-        // Normal numeric comparison
         return ratioA - ratioB
       },
       size: 90,
@@ -825,7 +596,7 @@ export const createColumns = ({
       cell: ({ row }) => {
         return (
           <div className="overflow-hidden whitespace-nowrap text-sm">
-            {row.original.popularity.toFixed(2)}
+            {row.original.popularity?.toFixed(2) ?? "—"}
           </div>
         )
       },
@@ -835,12 +606,8 @@ export const createColumns = ({
       accessorKey: "category",
       header: t("tableColumns.category"),
       cell: ({ row }) => {
-        const displayCategory = incognitoMode ? getLinuxCategory(row.original.hash) : row.original.category
-        return (
-          <div className="overflow-hidden whitespace-nowrap text-sm" title={displayCategory || ""}>
-            {displayCategory || ""}
-          </div>
-        )
+        const displayCategory = incognito.category(row.original.category)
+        return <CellText className="text-sm">{displayCategory}</CellText>
       },
       size: 150,
     },
@@ -848,13 +615,8 @@ export const createColumns = ({
       accessorKey: "tags",
       header: t("tableColumns.tags"),
       cell: ({ row }) => {
-        const tags = incognitoMode ? getLinuxTags(row.original.hash) : row.original.tags
-        const displayTags = Array.isArray(tags) ? tags.join(", ") : tags || ""
-        return (
-          <div className="overflow-hidden whitespace-nowrap text-sm" title={displayTags}>
-            {displayTags}
-          </div>
-        )
+        const displayTags = incognito.tags(row.original.tags)
+        return <CellText className="text-sm">{displayTags}</CellText>
       },
       size: 200,
     },
@@ -897,7 +659,7 @@ export const createColumns = ({
 
         return (
           <Tooltip>
-            <TooltipTrigger asChild>
+            <TooltipTrigger asChild openOnTap>
               <div className="flex h-full w-full items-center justify-center text-muted-foreground" aria-label={trackerIconLabel}>
                 <Icon className="h-4 w-4" aria-hidden="true" />
               </div>
@@ -910,17 +672,13 @@ export const createColumns = ({
         headerString: trackerIconLabel,
       },
       cell: ({ row }) => {
-        const tracker = incognitoMode ? getLinuxTracker(row.original.hash) : row.original.tracker
-        const { host, fallback, title } = getTrackerDisplayMeta(tracker)
-        // Use primary domain from customization for icon lookup (if customized)
-        const trackerDisplayInfo = trackerCustomizationLookup ? resolveTrackerDisplay(host, trackerCustomizationLookup) : null
-        const iconDomain = trackerDisplayInfo?.primaryDomain || host
-        const iconSrc = resolveTrackerIconSrc(trackerIcons, iconDomain, host)
+        const shown = resolveShownTracker(row.original.tracker, trackerCustomizationLookup, incognito)
+        const iconSrc = resolveTrackerIconSrc(trackerIcons, shown.primaryDomain || shown.host, shown.host)
 
         return (
           <TrackerIconCell
-            title={title}
-            fallback={fallback}
+            title={shown.host}
+            fallback={shown.host ? shown.host.charAt(0).toUpperCase() : "#"}
             src={iconSrc}
           />
         )
@@ -934,26 +692,19 @@ export const createColumns = ({
     {
       accessorKey: "tracker",
       header: t("tableColumns.trackerUrl"),
-      // For client-side sorting in cross-seed mode, use the resolved display name.
-      // Return undefined for empty/unknown so sortUndefined: "last" keeps them at the end.
       accessorFn: trackerCustomizationLookup ? (torrent) => {
-        const tracker = incognitoMode ? getLinuxTracker(torrent.hash) : torrent.tracker
-        const host = extractTrackerHost(tracker)
+        const host = extractTrackerHost(torrent.tracker)
         if (!host || host === "unknown") {
           return undefined
         }
-        const displayInfo = resolveTrackerDisplay(host, trackerCustomizationLookup)
-        return displayInfo.displayName || undefined
+        return resolveShownTracker(torrent.tracker, trackerCustomizationLookup, incognito).displayName || undefined
       } : undefined,
-      // Keep empty/unknown trackers at the end regardless of sort direction
       sortUndefined: "last",
       cell: ({ row }) => {
-        const tracker = incognitoMode ? getLinuxTracker(row.original.hash) : row.original.tracker
-        const host = extractTrackerHost(tracker)
-        // Resolve display name from customizations
-        const displayInfo = trackerCustomizationLookup ? resolveTrackerDisplay(host, trackerCustomizationLookup) : { displayName: host, primaryDomain: host, isCustomized: false }
+        const displayInfo = resolveShownTracker(row.original.tracker, trackerCustomizationLookup, incognito)
+        const { host } = displayInfo
+        const tracker = incognito.tracker(row.original.tracker)
 
-        // Build tooltip content: custom name (if any), hostname, and full URL
         const tooltipParts: string[] = []
         if (displayInfo.isCustomized) {
           tooltipParts.push(`Name: ${displayInfo.displayName}`)
@@ -1086,9 +837,9 @@ export const createColumns = ({
       accessorKey: "save_path",
       header: t("tableColumns.savePath"),
       cell: ({ row }) => {
-        const displayPath = incognitoMode ? getLinuxSavePath(row.original.hash) : row.original.save_path
+        const displayPath = incognito.savePath(row.original.save_path)
         return (
-          <div className="overflow-hidden whitespace-nowrap text-sm" title={displayPath}>
+          <div className="overflow-hidden whitespace-nowrap text-sm">
             {displayPath}
           </div>
         )
@@ -1160,16 +911,13 @@ export const createColumns = ({
       },
       size: calculateMinWidth("Availability"),
     },
-    // incomplete save path is not exposed by the API?
     {
       accessorKey: "infohash_v1",
       header: t("tableColumns.infohashV1"),
       cell: ({ row }) => {
-        const original = row.original.infohash_v1
-        const maskBase = row.original.hash || row.original.infohash_v1 || row.original.infohash_v2 || row.id
-        const infoHash = incognitoMode && original ? getLinuxHash(maskBase || "") : original
+        const infoHash = incognito.hash(row.original.infohash_v1)
         return (
-          <div className="overflow-hidden whitespace-nowrap text-sm" title={infoHash}>
+          <div className="overflow-hidden whitespace-nowrap text-sm">
             {infoHash || "-"}
           </div>
         )
@@ -1180,11 +928,9 @@ export const createColumns = ({
       accessorKey: "infohash_v2",
       header: t("tableColumns.infohashV2"),
       cell: ({ row }) => {
-        const original = row.original.infohash_v2
-        const maskBase = row.original.hash || row.original.infohash_v1 || row.original.infohash_v2 || row.id
-        const infoHash = incognitoMode && original ? getLinuxHash(maskBase || "") : original
+        const infoHash = incognito.hash(row.original.infohash_v2)
         return (
-          <div className="overflow-hidden whitespace-nowrap text-sm" title={infoHash}>
+          <div className="overflow-hidden whitespace-nowrap text-sm">
             {infoHash || "-"}
           </div>
         )
@@ -1197,7 +943,7 @@ export const createColumns = ({
       cell: ({ row }) => {
         return (
           <div className="overflow-hidden whitespace-nowrap text-sm">
-            {formatReannounce(row.original.reannounce, t)}
+            {formatReannounceIn(row.original.state, row.original.reannounce, t)}
           </div>
         )
       },
@@ -1209,7 +955,7 @@ export const createColumns = ({
       cell: ({ row }) => {
         return (
           <div className="overflow-hidden whitespace-nowrap text-sm">
-            {row.original.private ? t("tableColumns.yes") : t("tableColumns.no")}
+            {row.original.private === undefined ? "—" : row.original.private ? t("tableColumns.yes") : t("tableColumns.no")}
           </div>
         )
       },

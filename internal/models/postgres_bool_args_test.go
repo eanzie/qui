@@ -49,10 +49,18 @@ func (t *capturingTx) Rollback() error {
 	return t.tx.Rollback()
 }
 
+func (t *capturingTx) Dialect() string {
+	return "sqlite"
+}
+
 type capturingQuerier struct {
 	db        *sql.DB
 	onExec    func(query string, args []any)
 	onBeginTx func(tx *capturingTx)
+}
+
+func (q *capturingQuerier) Dialect() string {
+	return "sqlite"
 }
 
 func (q *capturingQuerier) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
@@ -273,6 +281,7 @@ func TestArrIDCacheSetUsesIntegerNegativeArg(t *testing.T) {
 			tvdb_id INTEGER,
 			tvmaze_id INTEGER,
 			titles_json TEXT,
+			title_seasons_json TEXT,
 			episode_map_season INTEGER,
 			episode_map_episode INTEGER,
 			episode_map_absolute INTEGER,
@@ -297,15 +306,14 @@ func TestArrIDCacheSetUsesIntegerNegativeArg(t *testing.T) {
 	store := NewArrIDCacheStore(q)
 	err := store.Set(context.Background(), "title-hash", "movie", nil, nil, false, time.Hour)
 	require.NoError(t, err)
-	// 14 insert columns plus the now bound in the upsert's expired-row check (#2300).
-	require.Len(t, insertArgs, 15)
+	require.Len(t, insertArgs, 17)
 
-	mapKnownArg, ok := insertArgs[11].(int)
-	require.Truef(t, ok, "expected int arg for episode_map_known, got %T", insertArgs[11])
+	mapKnownArg, ok := insertArgs[12].(int)
+	require.Truef(t, ok, "expected int arg for episode_map_known, got %T", insertArgs[12])
 	require.Equal(t, 0, mapKnownArg)
 
-	isNegativeArg, ok := insertArgs[12].(int)
-	require.Truef(t, ok, "expected int arg for is_negative, got %T", insertArgs[12])
+	isNegativeArg, ok := insertArgs[13].(int)
+	require.Truef(t, ok, "expected int arg for is_negative, got %T", insertArgs[13])
 	require.Equal(t, 0, isNegativeArg)
 }
 
@@ -552,6 +560,8 @@ func TestOrphanScanReadsIntegerBooleanColumns(t *testing.T) {
 			truncated INTEGER NOT NULL DEFAULT 0,
 			partial INTEGER NOT NULL DEFAULT 0,
 			filesystem_mode TEXT NOT NULL DEFAULT 'local',
+			identity_complete INTEGER NOT NULL DEFAULT 0,
+			filesystem_endpoint TEXT NOT NULL DEFAULT '',
 			error_message TEXT,
 			started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			completed_at TIMESTAMP
@@ -565,9 +575,9 @@ func TestOrphanScanReadsIntegerBooleanColumns(t *testing.T) {
 	`)
 	mustExec(t, db, `
 		INSERT INTO orphan_scan_runs
-			(instance_id, status, triggered_by, scan_paths, files_found, files_deleted, folders_deleted, bytes_reclaimed, truncated, partial)
+			(instance_id, status, triggered_by, scan_paths, files_found, files_deleted, folders_deleted, bytes_reclaimed, truncated, partial, identity_complete)
 		VALUES
-			(1, 'completed', 'manual', '[]', 10, 5, 1, 1024, 1, 1)
+			(1, 'completed', 'manual', '[]', 10, 5, 1, 1024, 1, 1, 1)
 	`)
 
 	store := NewOrphanScanStore(&capturingQuerier{db: db})
@@ -583,6 +593,7 @@ func TestOrphanScanReadsIntegerBooleanColumns(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, run.Truncated)
 	require.True(t, run.Partial)
+	require.True(t, run.IdentityComplete)
 }
 
 func TestDirScanReadsIntegerBooleanColumns(t *testing.T) {

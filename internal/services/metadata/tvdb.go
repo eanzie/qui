@@ -20,7 +20,7 @@ import (
 const (
 	tvdbBaseURL       = "https://api4.thetvdb.com/v4"
 	tvdbTokenBuffer   = 24 * time.Hour
-	tvdbTokenLifetime = 30 * 24 * time.Hour // TVDB tokens are valid ~30 days
+	tvdbTokenLifetime = 30 * 24 * time.Hour
 )
 
 type tvdbProvider struct {
@@ -34,15 +34,14 @@ type tvdbProvider struct {
 	client *http.Client
 }
 
-func newTVDBProvider(apiKey, pin string) *tvdbProvider {
+func newTVDBProvider(apiKey, pin string, transport http.RoundTripper) *tvdbProvider {
 	return &tvdbProvider{
 		apiKey: apiKey,
 		pin:    pin,
-		client: &http.Client{Timeout: 15 * time.Second},
+		client: &http.Client{Timeout: 15 * time.Second, Transport: transport},
 	}
 }
 
-// EpisodesInSeason searches for a series on TVDB and returns the episode count for a season.
 func (p *tvdbProvider) EpisodesInSeason(ctx context.Context, title string, seasonNumber int) (int, error) {
 	if err := p.ensureToken(ctx); err != nil {
 		return 0, fmt.Errorf("tvdb auth: %w", err)
@@ -209,7 +208,6 @@ func (p *tvdbProvider) doAuthGet(ctx context.Context, rawURL string) ([]byte, er
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		// Clear the cached token so ensureToken will re-authenticate on the next call.
 		p.mu.Lock()
 		p.token = ""
 		p.tokenExpiry = time.Time{}

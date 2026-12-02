@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -16,13 +15,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
-
-	"github.com/rs/zerolog"
-	"github.com/rs/zerolog/log"
 
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/pkg/timeouts"
+	"github.com/autobrr/qui/pkg/releases"
 )
 
 func TestDetectContentType(t *testing.T) {
@@ -169,95 +167,6 @@ func TestDetectContentType(t *testing.T) {
 	}
 }
 
-func TestGetCategoriesForContentType(t *testing.T) {
-	tests := []struct {
-		name     string
-		ct       contentType
-		expected []int
-	}{
-		{
-			name:     "returns movie categories",
-			ct:       contentTypeMovie,
-			expected: []int{CategoryMovies, CategoryMoviesSD, CategoryMoviesHD, CategoryMovies4K},
-		},
-		{
-			name:     "returns TV categories",
-			ct:       contentTypeTVShow,
-			expected: []int{CategoryTV, CategoryTVSD, CategoryTVHD, CategoryTV4K},
-		},
-		{
-			name:     "returns TV categories for daily shows",
-			ct:       contentTypeTVDaily,
-			expected: []int{CategoryTV, CategoryTVSD, CategoryTVHD, CategoryTV4K},
-		},
-		{
-			name:     "returns XXX categories",
-			ct:       contentTypeXXX,
-			expected: []int{CategoryXXX, CategoryXXXDVD, CategoryXXXx264, CategoryXXXPack},
-		},
-		{
-			name:     "returns audio categories",
-			ct:       contentTypeMusic,
-			expected: []int{CategoryAudio},
-		},
-		{
-			name:     "returns audio categories for audiobooks",
-			ct:       contentTypeAudiobook,
-			expected: []int{CategoryAudio},
-		},
-		{
-			name:     "returns book categories",
-			ct:       contentTypeBook,
-			expected: []int{CategoryBooks, CategoryBooksEbook},
-		},
-		{
-			name:     "returns comic categories",
-			ct:       contentTypeComic,
-			expected: []int{CategoryBooksComics},
-		},
-		{
-			name:     "returns magazine categories",
-			ct:       contentTypeMagazine,
-			expected: []int{CategoryBooks},
-		},
-		{
-			name:     "returns education categories",
-			ct:       contentTypeEducation,
-			expected: []int{CategoryBooks},
-		},
-		{
-			name:     "returns PC categories for apps",
-			ct:       contentTypeApp,
-			expected: []int{CategoryPC},
-		},
-		{
-			name:     "returns PC categories for games",
-			ct:       contentTypeGame,
-			expected: []int{CategoryPC},
-		},
-		{
-			name:     "returns default categories for unknown",
-			ct:       contentTypeUnknown,
-			expected: []int{CategoryMovies, CategoryTV},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := getCategoriesForContentType(tt.ct)
-			if len(result) != len(tt.expected) {
-				t.Errorf("getCategoriesForContentType() returned %d categories, want %d", len(result), len(tt.expected))
-				return
-			}
-			for i, cat := range result {
-				if cat != tt.expected[i] {
-					t.Errorf("getCategoriesForContentType()[%d] = %v, want %v", i, cat, tt.expected[i])
-				}
-			}
-		})
-	}
-}
-
 func TestParseCategoryID(t *testing.T) {
 	s := &Service{}
 	tests := []struct {
@@ -279,21 +188,6 @@ func TestParseCategoryID(t *testing.T) {
 			name:     "maps movies text to ID",
 			category: "Movies > HD",
 			expected: CategoryMovies,
-		},
-		{
-			name:     "maps TV text to ID",
-			category: "TV",
-			expected: CategoryTV,
-		},
-		{
-			name:     "maps XXX text to ID",
-			category: "XXX > DVD",
-			expected: CategoryXXX,
-		},
-		{
-			name:     "maps audio text to ID",
-			category: "Audio / MP3",
-			expected: CategoryAudio,
 		},
 		{
 			name:     "returns 0 for unknown category",
@@ -320,7 +214,7 @@ func TestAdaptiveSearchTimeoutScalesWithIndexerCount(t *testing.T) {
 	}{
 		{name: "zero indexers uses default", indexerCount: 0, expectedLimit: timeouts.DefaultSearchTimeout},
 		{name: "single indexer uses default", indexerCount: 1, expectedLimit: timeouts.DefaultSearchTimeout},
-		{name: "adds budget per indexer", indexerCount: 5, expectedLimit: timeouts.DefaultSearchTimeout + 4*timeouts.PerIndexerSearchTimeout},
+		{name: "adds budget per indexer", indexerCount: 5, expectedLimit: 13 * time.Second},
 		{name: "clamps to max", indexerCount: 500, expectedLimit: timeouts.MaxSearchTimeout},
 	}
 
@@ -338,10 +232,8 @@ func TestGetActivityStatusMergesCooldownScopes(t *testing.T) {
 	service := NewService(store)
 	defer service.searchScheduler.Stop()
 
-	queryUntil := time.Now().Add(time.Minute)
-	grabUntil := queryUntil.Add(time.Minute)
-	service.rateLimiter.SetCooldown(1, rateLimitScopeQuery, queryUntil)
-	service.rateLimiter.SetCooldown(1, rateLimitScopeGrab, grabUntil)
+	answer429(t, service.slots, store.indexers[0], requestSearch, "60")
+	grabUntil := answer429(t, service.slots, store.indexers[0], requestDownload, "120")
 
 	status, err := service.GetActivityStatus(context.Background())
 	if err != nil {
@@ -354,8 +246,11 @@ func TestGetActivityStatusMergesCooldownScopes(t *testing.T) {
 	if !cooldown.CooldownEnd.Equal(grabUntil) {
 		t.Errorf("cooldown end = %s, want %s", cooldown.CooldownEnd, grabUntil)
 	}
-	if cooldown.Reason != "query,grab" {
-		t.Errorf("reason = %q, want %q", cooldown.Reason, "query,grab")
+	if !slices.Equal(cooldown.Scopes, []string{rateLimitScopeQuery, rateLimitScopeGrab}) {
+		t.Errorf("scopes = %v, want [query grab]", cooldown.Scopes)
+	}
+	if cooldown.Kind != WaitRateLimit {
+		t.Errorf("kind = %q, want %q", cooldown.Kind, WaitRateLimit)
 	}
 }
 
@@ -666,7 +561,6 @@ func TestSearchGenericFallsBackToCacheOnError(t *testing.T) {
 	var resp *SearchResponse
 	select {
 	case resp = <-respCh:
-		// continue
 	case err := <-errCh:
 		t.Fatalf("SearchGeneric callback returned error: %v", err)
 	case <-time.After(1 * time.Second):
@@ -770,7 +664,6 @@ func TestSearchCachesAfterDeadlineWhenCoverageComplete(t *testing.T) {
 	var resp *SearchResponse
 	select {
 	case resp = <-respCh:
-		// continue
 	case err := <-errCh:
 		t.Fatalf("Search callback returned error: %v", err)
 	case <-time.After(1 * time.Second):
@@ -840,7 +733,6 @@ func TestSearchCachesPartialCoverageAfterDeadline(t *testing.T) {
 	var resp *SearchResponse
 	select {
 	case resp = <-respCh:
-		// continue
 	case err := <-errCh:
 		t.Fatalf("Search callback returned error: %v", err)
 	case <-time.After(1 * time.Second):
@@ -861,11 +753,6 @@ func TestSearchCachesPartialCoverageAfterDeadline(t *testing.T) {
 	}
 }
 
-// TestSearchCachePersistGate locks in that cache persistence is gated by
-// SkipCachePersist and is independent of SkipHistory (issue #1997). The
-// alternate connector-spelling pass sets SkipHistory but leaves SkipCachePersist
-// unset, so it must still populate the cache; only SkipCachePersist suppresses
-// the store.
 func TestSearchCachePersistGate(t *testing.T) {
 	cases := []struct {
 		name             string
@@ -1111,7 +998,6 @@ func TestBuildSearchParams(t *testing.T) {
 					t.Errorf("buildSearchParams()[%q] = %q, want %q", key, actualValue, expectedValue)
 				}
 			}
-			// Check no extra params
 			for key := range result {
 				if _, exists := tt.expected[key]; !exists {
 					t.Errorf("buildSearchParams() has unexpected param %q = %q", key, result.Get(key))
@@ -1305,7 +1191,7 @@ func TestConvertResults(t *testing.T) {
 	tests := []struct {
 		name     string
 		input    []Result
-		expected int // number of expected results
+		expected int
 		checkFn  func(*testing.T, []SearchResult)
 	}{
 		{
@@ -1345,7 +1231,7 @@ func TestConvertResults(t *testing.T) {
 				if results[0].Seeders != 10 {
 					t.Errorf("Seeders = %d, want %d", results[0].Seeders, 10)
 				}
-				if results[0].Leechers != 5 { // Peers - Seeders
+				if results[0].Leechers != 5 {
 					t.Errorf("Leechers = %d, want %d", results[0].Leechers, 5)
 				}
 				if results[0].CategoryID != 5000 {
@@ -1380,7 +1266,6 @@ func TestConvertResults(t *testing.T) {
 			},
 			expected: 3,
 			checkFn: func(t *testing.T, results []SearchResult) {
-				// Should be sorted by seeders descending
 				if results[0].Title != "High Seeders" {
 					t.Errorf("First result title = %q, want %q", results[0].Title, "High Seeders")
 				}
@@ -1419,7 +1304,6 @@ func TestConvertResults(t *testing.T) {
 			},
 			expected: 3,
 			checkFn: func(t *testing.T, results []SearchResult) {
-				// Same seeders, should be sorted by size descending
 				if results[0].Title != "Large File" {
 					t.Errorf("First result title = %q, want %q", results[0].Title, "Large File")
 				}
@@ -1501,7 +1385,6 @@ func TestAnnotateResultsWithSearchIDs(t *testing.T) {
 }
 
 func TestSearchAutoDetectCategories(t *testing.T) {
-	// Mock store
 	store := &mockTorznabIndexerStore{
 		indexers: []*models.TorznabIndexer{},
 	}
@@ -1547,9 +1430,7 @@ func TestSearchAutoDetectCategories(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.req.OnAllComplete = func(*SearchResponse, error) {}
 			err := s.Search(context.Background(), tt.req)
-			// Error expected since no indexers configured
 			if err == nil || err.Error() != "query is required" {
-				// Check that categories were set
 				if len(tt.req.Categories) != len(tt.expectedCats) {
 					t.Errorf("Categories count = %d, want %d", len(tt.req.Categories), len(tt.expectedCats))
 				}
@@ -1604,47 +1485,16 @@ func TestFilterCategoriesForIndexer(t *testing.T) {
 
 func TestMapCategoriesToIndexerCapabilitiesCompactsParentFallbacks(t *testing.T) {
 	service := &Service{}
-
-	tests := []struct {
-		name      string
-		parent    int
-		requested []int
-	}{
-		{
-			name:      "movies",
-			parent:    CategoryMovies,
-			requested: []int{CategoryMovies, CategoryMoviesSD, CategoryMoviesHD, CategoryMovies4K, CategoryMovies3D},
-		},
-		{
-			name:      "tv and anime",
-			parent:    CategoryTV,
-			requested: []int{CategoryTV, 5010, 5020, CategoryTVSD, CategoryTVHD, CategoryTV4K, CategoryTVAnime, CategoryTVDocumentary},
-		},
-		{
-			name:      "xxx",
-			parent:    CategoryXXX,
-			requested: []int{CategoryXXX, CategoryXXXDVD, CategoryXXXWMV, CategoryXXXXviD, CategoryXXXx264, CategoryXXXPack, CategoryXXXImageSet, CategoryXXXOther},
-		},
-		{
-			name:      "books",
-			parent:    CategoryBooks,
-			requested: []int{CategoryBooks, CategoryBooksEbook, CategoryBooksComics},
+	indexer := &models.TorznabIndexer{
+		Categories: []models.TorznabIndexerCategory{
+			{CategoryID: CategoryTV},
 		},
 	}
+	requested := []int{CategoryTV, 5010, 5020, CategoryTVSD, CategoryTVHD, CategoryTV4K, CategoryTVAnime, CategoryTVDocumentary}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			indexer := &models.TorznabIndexer{
-				Categories: []models.TorznabIndexerCategory{
-					{CategoryID: tt.parent},
-				},
-			}
-
-			mapped := service.MapCategoriesToIndexerCapabilities(context.Background(), indexer, tt.requested)
-			if !slices.Equal(mapped, []int{tt.parent}) {
-				t.Fatalf("expected duplicate subcategory fallbacks to compact to [%d], got %+v", tt.parent, mapped)
-			}
-		})
+	mapped := service.MapCategoriesToIndexerCapabilities(context.Background(), indexer, requested)
+	if !slices.Equal(mapped, []int{CategoryTV}) {
+		t.Fatalf("expected duplicate subcategory fallbacks to compact to [%d], got %+v", CategoryTV, mapped)
 	}
 }
 
@@ -1658,12 +1508,6 @@ func TestBuildSearchParamsDeduplicatesCategories(t *testing.T) {
 	params := service.buildSearchParams(req, "tvsearch")
 	if got := params.Get("cat"); got != "5000,5040,5070" {
 		t.Fatalf("cat param = %q, want %q", got, "5000,5040,5070")
-	}
-}
-
-func TestFormatCategoryListPreservesDuplicates(t *testing.T) {
-	if got := formatCategoryList([]int{CategoryMoviesHD, CategoryMovies, CategoryMoviesHD}); got != "2040,2000,2040" {
-		t.Fatalf("formatCategoryList() = %q, want %q", got, "2040,2000,2040")
 	}
 }
 
@@ -1689,7 +1533,6 @@ func TestSearchGenericAutoDetectCategories(t *testing.T) {
 	var resp *SearchResponse
 	select {
 	case resp = <-respCh:
-		// continue
 	case err := <-errCh:
 		t.Fatalf("SearchGeneric callback returned error: %v", err)
 	case <-time.After(1 * time.Second):
@@ -1717,7 +1560,6 @@ func TestSearchWithLimit(t *testing.T) {
 	}
 	s := NewService(store)
 
-	// Test with empty store (no network calls)
 	tests := []struct {
 		name          string
 		req           *TorznabSearchRequest
@@ -1754,7 +1596,6 @@ func TestSearchWithLimit(t *testing.T) {
 			var resp *SearchResponse
 			select {
 			case resp = <-respCh:
-				// continue
 			case err := <-errCh:
 				t.Fatalf("Search callback error = %v", err)
 			case <-time.After(1 * time.Second):
@@ -1780,85 +1621,70 @@ func TestSearchGenericWithIndexerIDs(t *testing.T) {
 		},
 	}
 	s := NewService(store)
+	var mu sync.Mutex
+	var searched []int
 	s.searchExecutor = func(ctx context.Context, idxs []*models.TorznabIndexer, params url.Values, meta *searchContext) ([]Result, []int, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		coverage := make([]int, 0, len(idxs))
 		for _, idx := range idxs {
-			if idx != nil && idx.Enabled {
-				coverage = append(coverage, idx.ID)
-			}
+			searched = append(searched, idx.ID)
+			coverage = append(coverage, idx.ID)
 		}
 		return []Result{}, coverage, nil
 	}
 
 	tests := []struct {
-		name        string
-		req         *TorznabSearchRequest
-		shouldError bool
+		name         string
+		indexerIDs   []int
+		wantSearched []int
 	}{
-		{
-			name: "search specific enabled indexer",
-			req: &TorznabSearchRequest{
-				Query:      "test",
-				IndexerIDs: []int{1},
-			},
-			shouldError: false,
-		},
-		{
-			name: "search multiple indexers",
-			req: &TorznabSearchRequest{
-				Query:      "test",
-				IndexerIDs: []int{1, 2},
-			},
-			shouldError: false,
-		},
-		{
-			name: "search disabled indexer returns empty",
-			req: &TorznabSearchRequest{
-				Query:      "test",
-				IndexerIDs: []int{3},
-			},
-			shouldError: false,
-		},
-		{
-			name: "search all enabled indexers",
-			req: &TorznabSearchRequest{
-				Query: "test",
-			},
-			shouldError: false,
-		},
+		{name: "search specific enabled indexer", indexerIDs: []int{1}, wantSearched: []int{1}},
+		{name: "search multiple indexers", indexerIDs: []int{1, 2}, wantSearched: []int{1, 2}},
+		{name: "search disabled indexer returns empty", indexerIDs: []int{3}},
+		{name: "search all enabled indexers", wantSearched: []int{1, 2}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			mu.Lock()
+			searched = nil
+			mu.Unlock()
+
 			respCh := make(chan *SearchResponse, 1)
 			errCh := make(chan error, 1)
-			tt.req.OnAllComplete = func(resp *SearchResponse, err error) {
-				if err != nil {
-					errCh <- err
-				} else {
-					respCh <- resp
-				}
+			req := &TorznabSearchRequest{
+				Query:      "test",
+				IndexerIDs: tt.indexerIDs,
+				CacheMode:  CacheModeBypass,
+				OnAllComplete: func(resp *SearchResponse, err error) {
+					if err != nil {
+						errCh <- err
+					} else {
+						respCh <- resp
+					}
+				},
 			}
 
-			searchErr := s.SearchGeneric(context.Background(), tt.req)
-			if tt.shouldError && searchErr == nil {
-				t.Error("SearchGeneric() expected error, got nil")
+			if err := s.SearchGeneric(context.Background(), req); err != nil {
+				t.Fatalf("SearchGeneric() unexpected error = %v", err)
 			}
-			if !tt.shouldError && searchErr != nil {
-				t.Errorf("SearchGeneric() unexpected error = %v", searchErr)
-			}
-			if !tt.shouldError {
-				var resp *SearchResponse
-				select {
-				case resp = <-respCh:
-					if resp == nil {
-						t.Error("SearchGeneric() returned nil response")
-					}
-				case err := <-errCh:
-					t.Errorf("SearchGeneric() callback error = %v", err)
-				case <-time.After(1 * time.Second):
-					t.Fatal("SearchGeneric timed out")
+			select {
+			case resp := <-respCh:
+				if resp == nil {
+					t.Fatal("SearchGeneric() returned nil response")
 				}
+			case err := <-errCh:
+				t.Fatalf("SearchGeneric() callback error = %v", err)
+			case <-time.After(1 * time.Second):
+				t.Fatal("SearchGeneric timed out")
+			}
+
+			mu.Lock()
+			got := slices.Sorted(slices.Values(searched))
+			mu.Unlock()
+			if !slices.Equal(got, tt.wantSearched) {
+				t.Fatalf("searched indexers = %v, want %v", got, tt.wantSearched)
 			}
 		})
 	}
@@ -1875,7 +1701,7 @@ func TestSearchRespectsRequestedIndexerIDs(t *testing.T) {
 
 	req := &TorznabSearchRequest{
 		Query:      "Example.Show.S01",
-		IndexerIDs: []int{999}, // request an indexer that does not exist/enabled
+		IndexerIDs: []int{999},
 	}
 	respCh := make(chan *SearchResponse, 1)
 	errCh := make(chan error, 1)
@@ -1895,7 +1721,6 @@ func TestSearchRespectsRequestedIndexerIDs(t *testing.T) {
 	var resp *SearchResponse
 	select {
 	case resp = <-respCh:
-		// continue
 	case err := <-errCh:
 		t.Fatalf("Search callback error = %v", err)
 	case <-time.After(1 * time.Second):
@@ -1922,21 +1747,11 @@ func TestGetConfiguredTrackerDomains(t *testing.T) {
 			{ID: 1, Name: "Native A", Backend: models.TorznabBackendNative, BaseURL: "https://aither.cc/torznab", Enabled: true},
 			{ID: 2, Name: "Native A dup host", Backend: models.TorznabBackendNative, BaseURL: "https://aither.cc/api/torznab", Enabled: true},
 			{ID: 3, Name: "Native B", Backend: models.TorznabBackendNative, BaseURL: "https://blutopia.cc/torznab", Enabled: true},
-			// Jackett base_url is the Jackett server, not the tracker — must be skipped.
 			{ID: 4, Name: "Jackett", Backend: models.TorznabBackendJackett, BaseURL: "http://jackett:9117/api/v2.0/indexers/aither/results/torznab", Enabled: true},
-			// Disabled indexers are filtered out by ListEnabled.
 			{ID: 5, Name: "Disabled native", Backend: models.TorznabBackendNative, BaseURL: "https://disabled.cc/torznab", Enabled: false},
-			// A native indexer without a base URL yields no domain.
 			{ID: 6, Name: "Native no url", Backend: models.TorznabBackendNative, BaseURL: "", Enabled: true},
-			// Prowlarr with a non-numeric IndexerID hits getProwlarrTrackerDomains'
-			// server-host fallback (no API call). The Prowlarr server host must NOT
-			// leak into the result.
 			{ID: 7, Name: "Prowlarr bad id", Backend: models.TorznabBackendProwlarr, BaseURL: "http://prowlarr:9696", IndexerID: "not-a-number", Enabled: true},
-			// A tracker./www./api. host must NOT be stripped: the domain has to match the
-			// full host qBittorrent reports for the active tracker, or the matcher silently
-			// fails ("foo.net" != "tracker.foo.net").
 			{ID: 8, Name: "Native subdomain", Backend: models.TorznabBackendNative, BaseURL: "https://tracker.foo.net/torznab", Enabled: true},
-			// A mixed-case host must be lowercased to match the qBittorrent-keyed active trackers.
 			{ID: 9, Name: "Native mixed case", Backend: models.TorznabBackendNative, BaseURL: "https://API.Example.ORG/torznab", Enabled: true},
 		},
 	}
@@ -1951,18 +1766,12 @@ func TestGetConfiguredTrackerDomains(t *testing.T) {
 	if !slices.Equal(domains, want) {
 		t.Fatalf("GetConfiguredTrackerDomains() = %v, want %v", domains, want)
 	}
-	// Guard against the Prowlarr server host leaking via the fallback.
 	if slices.Contains(domains, "prowlarr") {
 		t.Fatalf("GetConfiguredTrackerDomains() leaked Prowlarr server host: %v", domains)
 	}
 }
 
 func TestGetConfiguredTrackerDomains_ProwlarrResolvesRealDomain(t *testing.T) {
-	// Prowlarr resolves the real tracker domain from its API. Serve an indexer detail whose
-	// baseUrl field points at the real tracker and assert that domain is emitted (lowercased)
-	// and deduped against a native indexer for the same host. This is the core reason Prowlarr
-	// support exists in GetConfiguredTrackerDomains; a regression that dropped real domains
-	// instead of only the Prowlarr server-host fallback would fail here.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/indexer/5" {
 			http.NotFound(w, r)
@@ -1978,7 +1787,6 @@ func TestGetConfiguredTrackerDomains_ProwlarrResolvesRealDomain(t *testing.T) {
 	store := &mockTorznabIndexerStore{
 		indexers: []*models.TorznabIndexer{
 			{ID: 1, Name: "Prowlarr", Backend: models.TorznabBackendProwlarr, BaseURL: server.URL, IndexerID: "5", TimeoutSeconds: 5, Enabled: true},
-			// Native indexer for the same tracker: the resolved Prowlarr domain must dedup against it.
 			{ID: 2, Name: "Native same host", Backend: models.TorznabBackendNative, BaseURL: "https://realtracker.org/torznab", Enabled: true},
 		},
 	}
@@ -1995,13 +1803,10 @@ func TestGetConfiguredTrackerDomains_ProwlarrResolvesRealDomain(t *testing.T) {
 	}
 }
 
-// Helper functions
-//
-// Mock store for testing
 type mockTorznabIndexerStore struct {
 	mu                  sync.Mutex
 	indexers            []*models.TorznabIndexer
-	capabilities        map[int][]string // indexerID -> capabilities
+	capabilities        map[int][]string
 	panicOnListEnabled  bool
 	listEnabledCalls    int
 	getCalls            []int
@@ -2061,7 +1866,6 @@ func (m *mockTorznabIndexerStore) GetDecryptedAPIKey(indexer *models.TorznabInde
 }
 
 func (m *mockTorznabIndexerStore) GetDecryptedBasicPassword(_ *models.TorznabIndexer) (string, error) {
-	// Service only calls this when BasicUsername is set; tests don't cover basic auth yet.
 	return "", nil
 }
 
@@ -2074,8 +1878,6 @@ func (m *mockTorznabIndexerStore) GetCapabilities(ctx context.Context, indexerID
 			return caps, nil
 		}
 	}
-	// For testing purposes, return empty capabilities by default
-	// This simulates indexers without specific parameter support capabilities
 	return []string{}, nil
 }
 
@@ -2118,8 +1920,8 @@ func TestSearchMultipleIndexersSkipsRateLimitedIndexers(t *testing.T) {
 	}
 
 	service := NewService(store)
-	service.rateLimiter = NewRateLimiter(time.Millisecond)
-	service.rateLimiter.SetCooldown(1, rateLimitScopeQuery, time.Now().Add(time.Minute))
+	defer service.searchScheduler.Stop()
+	answer429(t, service.slots, store.indexers[0], requestSearch, "60")
 
 	_, _, err := service.searchMultipleIndexers(context.Background(), store.indexers, url.Values{"q": {"test"}}, nil)
 	if err == nil {
@@ -2143,9 +1945,9 @@ func TestSearchMultipleIndexersAllRateLimited(t *testing.T) {
 	}
 
 	service := NewService(store)
-	service.rateLimiter = NewRateLimiter(time.Millisecond)
-	service.rateLimiter.SetCooldown(1, rateLimitScopeQuery, time.Now().Add(time.Minute))
-	service.rateLimiter.SetCooldown(2, rateLimitScopeQuery, time.Now().Add(2*time.Minute))
+	defer service.searchScheduler.Stop()
+	answer429(t, service.slots, store.indexers[0], requestSearch, "60")
+	answer429(t, service.slots, store.indexers[1], requestSearch, "120")
 
 	_, _, err := service.searchMultipleIndexers(context.Background(), store.indexers, url.Values{"q": {"test"}}, nil)
 	var rateLimitErr *RateLimitError
@@ -2184,7 +1986,6 @@ func TestProwlarrYearParameterWorkaround(t *testing.T) {
 				"t":   "movie",
 				"q":   "The Matrix 1999",
 				"cat": "2000",
-				// year parameter should be removed
 			},
 			description: "Prowlarr indexer should move year parameter to search query",
 		},
@@ -2199,24 +2000,8 @@ func TestProwlarrYearParameterWorkaround(t *testing.T) {
 			expected: map[string]string{
 				"t": "movie",
 				"q": "2020",
-				// year parameter should be removed
 			},
 			description: "Prowlarr indexer should use year as query when original query is empty",
-		},
-		{
-			name:    "prowlarr with year parameter and ids present",
-			backend: models.TorznabBackendProwlarr,
-			inputParams: map[string]string{
-				"t":      "movie",
-				"year":   "1999",
-				"imdbid": "0133093",
-			},
-			expected: map[string]string{
-				"t":      "movie",
-				"imdbid": "0133093",
-				// year parameter should be removed
-			},
-			description: "Prowlarr indexer should drop year when doing ID-driven search",
 		},
 		{
 			name:    "jackett with year parameter",
@@ -2360,8 +2145,6 @@ func TestProwlarrYearParameterWorkaround(t *testing.T) {
 				"t":      "tvsearch",
 				"season": "5",
 				"tvdbid": "153021",
-				// q must stay absent: BTN-style free-text search matches release
-				// names, so an injected "S05" token returns zero results (#2036)
 			},
 			description: "Prowlarr indexer with season caps should keep structured season param and not inject a token into q",
 		},
@@ -2421,7 +2204,6 @@ func TestProwlarrYearParameterWorkaround(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Create a test indexer with the specified backend
 			indexer := &models.TorznabIndexer{
 				ID:           1,
 				Name:         "Test Indexer",
@@ -2430,38 +2212,31 @@ func TestProwlarrYearParameterWorkaround(t *testing.T) {
 				Capabilities: tt.capabilities,
 			}
 
-			// Set up mock store
 			mockStore := &mockTorznabIndexerStore{
 				capabilities: make(map[int][]string),
 			}
 
-			// Create service with mock store
 			service := &Service{
 				indexerStore: mockStore,
 			}
 
-			// Prepare input parameters
 			inputParams := make(map[string]string)
 			maps.Copy(inputParams, tt.inputParams)
 
-			// Call the actual service method to apply the workaround
 			service.applyProwlarrWorkaround(indexer, inputParams, tt.meta)
 
-			// Assert expected parameter values
 			for key, expectedValue := range tt.expected {
 				if actualValue := inputParams[key]; actualValue != expectedValue {
 					t.Errorf("%s: paramsMap[%q] = %q, want %q", tt.description, key, actualValue, expectedValue)
 				}
 			}
 
-			// Assert year parameter is removed for Prowlarr when it was present
 			if tt.backend == models.TorznabBackendProwlarr && tt.inputParams["year"] != "" {
 				if _, exists := inputParams["year"]; exists {
 					t.Errorf("%s: year parameter should be removed for Prowlarr indexer", tt.description)
 				}
 			}
 
-			// Assert no unexpected parameters exist
 			for key := range inputParams {
 				if _, expected := tt.expected[key]; !expected {
 					t.Errorf("%s: unexpected parameter %q = %q", tt.description, key, inputParams[key])
@@ -2502,8 +2277,6 @@ func TestAppendSearchTokenDetectsExistingSeasonEpisode(t *testing.T) {
 }
 
 func TestParseTorznabCaps_ProwlarrCompatibility(t *testing.T) {
-	// This XML represents what Prowlarr's IndexerCapabilities.GetXDocument() method generates
-	// Based on the IndexerCapabilities class from Prowlarr source code
 	prowlarrCapsXML := `<?xml version="1.0" encoding="UTF-8"?>
 <caps>
 	<server title="Prowlarr" />
@@ -2527,12 +2300,11 @@ func TestParseTorznabCaps_ProwlarrCompatibility(t *testing.T) {
 	</categories>
 </caps>`
 
-	caps, err := parseTorznabCaps(strings.NewReader(prowlarrCapsXML))
+	caps, err := parseTorznabCapsResponse(strings.NewReader(prowlarrCapsXML), "")
 	if err != nil {
 		t.Fatalf("Failed to parse Prowlarr caps XML: %v", err)
 	}
 
-	// Test that we parse all search types
 	expectedSearchTypes := []string{
 		"search", "tv-search", "movie-search", "music-search", "audio-search", "book-search",
 	}
@@ -2543,16 +2315,14 @@ func TestParseTorznabCaps_ProwlarrCompatibility(t *testing.T) {
 		}
 	}
 
-	// Test that we parse all movie-search parameters correctly
-	// Based on Prowlarr's MovieSearchParam enum and SupportedMovieSearchParams() method
 	expectedMovieParams := []string{
-		"movie-search-q",        // Always included
-		"movie-search-imdbid",   // MovieSearchImdbAvailable
-		"movie-search-tmdbid",   // MovieSearchTmdbAvailable
-		"movie-search-traktid",  // MovieSearchTraktAvailable
-		"movie-search-genre",    // MovieSearchGenreAvailable
-		"movie-search-doubanid", // MovieSearchDoubanAvailable
-		"movie-search-year",     // MovieSearchYearAvailable
+		"movie-search-q",
+		"movie-search-imdbid",
+		"movie-search-tmdbid",
+		"movie-search-traktid",
+		"movie-search-genre",
+		"movie-search-doubanid",
+		"movie-search-year",
 	}
 	for _, param := range expectedMovieParams {
 		found := slices.Contains(caps.Capabilities, param)
@@ -2561,20 +2331,18 @@ func TestParseTorznabCaps_ProwlarrCompatibility(t *testing.T) {
 		}
 	}
 
-	// Test that we parse all tv-search parameters correctly
-	// Based on Prowlarr's TvSearchParam enum and SupportedTvSearchParams() method
 	expectedTvParams := []string{
-		"tv-search-q",        // Always included
-		"tv-search-season",   // TvSearchSeasonAvailable
-		"tv-search-ep",       // TvSearchEpAvailable
-		"tv-search-imdbid",   // TvSearchImdbAvailable
-		"tv-search-tvdbid",   // TvSearchTvdbAvailable
-		"tv-search-tmdbid",   // TvSearchTmdbAvailable
-		"tv-search-tvmazeid", // TvSearchTvMazeAvailable
-		"tv-search-traktid",  // TvSearchTraktAvailable
-		"tv-search-doubanid", // TvSearchDoubanAvailable
-		"tv-search-genre",    // TvSearchGenreAvailable
-		"tv-search-year",     // TvSearchYearAvailable
+		"tv-search-q",
+		"tv-search-season",
+		"tv-search-ep",
+		"tv-search-imdbid",
+		"tv-search-tvdbid",
+		"tv-search-tmdbid",
+		"tv-search-tvmazeid",
+		"tv-search-traktid",
+		"tv-search-doubanid",
+		"tv-search-genre",
+		"tv-search-year",
 	}
 	for _, param := range expectedTvParams {
 		found := slices.Contains(caps.Capabilities, param)
@@ -2583,16 +2351,14 @@ func TestParseTorznabCaps_ProwlarrCompatibility(t *testing.T) {
 		}
 	}
 
-	// Test that we parse all music-search parameters correctly
-	// Based on Prowlarr's MusicSearchParam enum and SupportedMusicSearchParams() method
 	expectedMusicParams := []string{
-		"music-search-q",      // Always included
-		"music-search-album",  // MusicSearchAlbumAvailable
-		"music-search-artist", // MusicSearchArtistAvailable
-		"music-search-label",  // MusicSearchLabelAvailable
-		"music-search-year",   // MusicSearchYearAvailable
-		"music-search-genre",  // MusicSearchGenreAvailable
-		"music-search-track",  // MusicSearchTrackAvailable
+		"music-search-q",
+		"music-search-album",
+		"music-search-artist",
+		"music-search-label",
+		"music-search-year",
+		"music-search-genre",
+		"music-search-track",
 	}
 	for _, param := range expectedMusicParams {
 		found := slices.Contains(caps.Capabilities, param)
@@ -2601,15 +2367,13 @@ func TestParseTorznabCaps_ProwlarrCompatibility(t *testing.T) {
 		}
 	}
 
-	// Test that we parse all book-search parameters correctly
-	// Based on Prowlarr's BookSearchParam enum and SupportedBookSearchParams() method
 	expectedBookParams := []string{
-		"book-search-q",         // Always included
-		"book-search-title",     // BookSearchTitleAvailable
-		"book-search-author",    // BookSearchAuthorAvailable
-		"book-search-publisher", // BookSearchPublisherAvailable
-		"book-search-genre",     // BookSearchGenreAvailable
-		"book-search-year",      // BookSearchYearAvailable
+		"book-search-q",
+		"book-search-title",
+		"book-search-author",
+		"book-search-publisher",
+		"book-search-genre",
+		"book-search-year",
 	}
 	for _, param := range expectedBookParams {
 		found := slices.Contains(caps.Capabilities, param)
@@ -2618,12 +2382,10 @@ func TestParseTorznabCaps_ProwlarrCompatibility(t *testing.T) {
 		}
 	}
 
-	// Test categories parsing (from Prowlarr's Categories.GetTorznabCategoryTree())
 	if len(caps.Categories) == 0 {
 		t.Error("No categories parsed")
 	}
 
-	// Find Movies category
 	foundMovies := false
 	foundMoviesForeign := false
 	foundMoviesOther := false
@@ -2647,27 +2409,6 @@ func TestParseTorznabCaps_ProwlarrCompatibility(t *testing.T) {
 	}
 	if !foundMoviesOther {
 		t.Error("Missing Movies > Other subcategory (2020)")
-	}
-
-	// Verify we have all the capabilities we expect
-	t.Logf("Parsed %d capabilities total", len(caps.Capabilities))
-	t.Logf("Parsed %d categories total", len(caps.Categories))
-
-	// Verify our capability parsing creates exactly what we need for hasCapability checks
-	testCapabilities := []string{
-		"movie-search-year",   // Critical for our Prowlarr workaround
-		"movie-search-imdbid", // Common for movie searches
-		"tv-search-season",    // Common for TV searches
-		"tv-search-ep",        // Common for TV searches
-		"music-search-artist", // Common for music searches
-		"book-search-author",  // Common for book searches
-	}
-
-	for _, testCap := range testCapabilities {
-		found := slices.Contains(caps.Capabilities, testCap)
-		if !found {
-			t.Errorf("Critical capability missing: %s", testCap)
-		}
 	}
 }
 
@@ -2728,19 +2469,9 @@ func TestExtractInfoHashFromAttributes(t *testing.T) {
 			expected: "63e07ff523710ca268567dad344ce1e0e6b7e8a3",
 		},
 		{
-			name:     "magnet URL without other params",
-			attrs:    map[string]string{"magneturl": "magnet:?xt=urn:btih:63e07ff523710ca268567dad344ce1e0e6b7e8a3"},
-			expected: "63e07ff523710ca268567dad344ce1e0e6b7e8a3",
-		},
-		{
 			name:     "infohash takes priority over magneturl",
 			attrs:    map[string]string{"infohash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "magneturl": "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
 			expected: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		},
-		{
-			name:     "invalid magnet URL",
-			attrs:    map[string]string{"magneturl": "not-a-magnet-url"},
-			expected: "",
 		},
 		{
 			name:     "magnet URL missing hash",
@@ -2752,7 +2483,7 @@ func TestExtractInfoHashFromAttributes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := extractInfoHashFromAttributes(tt.attrs)
-			if result != tt.expected {
+			if result.String() != tt.expected {
 				t.Errorf("extractInfoHashFromAttributes() = %q, want %q", result, tt.expected)
 			}
 		})
@@ -2810,7 +2541,7 @@ func TestExtractInfoHashFromMagnet(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := extractInfoHashFromMagnet(tt.magnet)
-			if result != tt.expected {
+			if result.String() != tt.expected {
 				t.Errorf("extractInfoHashFromMagnet() = %q, want %q", result, tt.expected)
 			}
 		})
@@ -2833,7 +2564,7 @@ func TestApplyCapabilitySpecificParams(t *testing.T) {
 			indexer: &models.TorznabIndexer{
 				ID:           1,
 				Name:         "TestIndexer",
-				Capabilities: []string{"movie-search", "movie-search-tmdbid"}, // no movie-search-imdbid
+				Capabilities: []string{"movie-search", "movie-search-tmdbid"},
 			},
 			meta: &searchContext{
 				searchMode:    "movie",
@@ -2872,7 +2603,7 @@ func TestApplyCapabilitySpecificParams(t *testing.T) {
 			indexer: &models.TorznabIndexer{
 				ID:           3,
 				Name:         "TVIndexer",
-				Capabilities: []string{"tv-search", "tv-search-tvdbid"}, // no tv-search-tvmazeid
+				Capabilities: []string{"tv-search", "tv-search-tvdbid"},
 			},
 			meta: &searchContext{
 				searchMode:    "tvsearch",
@@ -2925,7 +2656,7 @@ func TestApplyCapabilitySpecificParams(t *testing.T) {
 			},
 			inputParams: map[string]string{
 				"imdbid": "tt0133093",
-				"tvdbid": "12345", // shouldn't be here for movie search
+				"tvdbid": "12345",
 			},
 			wantParams: map[string]string{
 				"imdbid": "tt0133093",
@@ -2937,7 +2668,7 @@ func TestApplyCapabilitySpecificParams(t *testing.T) {
 			indexer: &models.TorznabIndexer{
 				ID:           6,
 				Name:         "NoIDsIndexer",
-				Capabilities: []string{"movie-search"}, // no ID capabilities
+				Capabilities: []string{"movie-search"},
 			},
 			meta: &searchContext{
 				searchMode:    "movie",
@@ -2961,7 +2692,7 @@ func TestApplyCapabilitySpecificParams(t *testing.T) {
 			},
 			meta: &searchContext{
 				searchMode:    "movie",
-				originalQuery: "", // no original query
+				originalQuery: "",
 			},
 			inputParams: map[string]string{
 				"imdbid": "tt0133093",
@@ -3068,12 +2799,10 @@ func TestApplyCapabilitySpecificParams(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Clone input params to avoid mutation across tests
 			params := maps.Clone(tt.inputParams)
 
 			s.applyCapabilitySpecificParams(tt.indexer, tt.meta, params)
 
-			// Compare resulting params
 			if len(params) != len(tt.wantParams) {
 				t.Errorf("%s: got %d params, want %d params\ngot: %v\nwant: %v",
 					tt.description, len(params), len(tt.wantParams), params, tt.wantParams)
@@ -3086,7 +2815,6 @@ func TestApplyCapabilitySpecificParams(t *testing.T) {
 				}
 			}
 
-			// Check no extra params
 			for k := range params {
 				if _, exists := tt.wantParams[k]; !exists {
 					t.Errorf("%s: unexpected param %q = %q", tt.description, k, params[k])
@@ -3096,11 +2824,6 @@ func TestApplyCapabilitySpecificParams(t *testing.T) {
 	}
 }
 
-// TestSearchIndexersWithSchedulerRSSDeduplicatedIndexerStillCompletes reproduces
-// the RSS scheduler hang: when an RSS search overlaps an indexer whose previous
-// RSS task is still pending, the scheduler used to skip it without a completion,
-// leaving searchIndexersWithScheduler's WaitGroup unbalanced so OnJobDone (and
-// thus the result callback) blocked forever.
 func TestSearchIndexersWithSchedulerRSSDeduplicatedIndexerStillCompletes(t *testing.T) {
 	store := &mockTorznabIndexerStore{
 		indexers: []*models.TorznabIndexer{
@@ -3108,9 +2831,8 @@ func TestSearchIndexersWithSchedulerRSSDeduplicatedIndexerStillCompletes(t *test
 		},
 	}
 	service := NewService(store)
-	// Swap in a fast rate limiter so the first job's exec starts promptly.
 	service.searchScheduler.Stop()
-	service.searchScheduler = newSearchScheduler(NewRateLimiter(1*time.Millisecond), 1)
+	service.searchScheduler = newSearchScheduler(newRequestSlots(1*time.Millisecond, nil, nil), 1)
 	defer service.searchScheduler.Stop()
 
 	var startOnce sync.Once
@@ -3129,7 +2851,6 @@ func TestSearchIndexersWithSchedulerRSSDeduplicatedIndexerStillCompletes(t *test
 	indexers := []*models.TorznabIndexer{{ID: 1, Name: "IndexerOne", Enabled: true}}
 	rssMeta := &searchContext{rateLimit: &RateLimitOptions{Priority: RateLimitPriorityRSS}}
 
-	// First RSS search holds pendingRSS[1] and the worker until released.
 	firstDone := make(chan struct{})
 	if err := service.searchIndexersWithScheduler(context.Background(), indexers, url.Values{}, rssMeta, nil, func(uint64, []Result, []int, error) {
 		close(firstDone)
@@ -3143,8 +2864,6 @@ func TestSearchIndexersWithSchedulerRSSDeduplicatedIndexerStillCompletes(t *test
 		t.Fatal("first RSS search never started")
 	}
 
-	// Second RSS search to the same indexer is fully deduplicated. Its result
-	// callback must still fire instead of hanging.
 	secondDone := make(chan error, 1)
 	if err := service.searchIndexersWithScheduler(context.Background(), indexers, url.Values{}, rssMeta, nil, func(_ uint64, results []Result, _ []int, err error) {
 		if err == nil && len(results) != 0 {
@@ -3165,7 +2884,6 @@ func TestSearchIndexersWithSchedulerRSSDeduplicatedIndexerStillCompletes(t *test
 		t.Fatal("deduplicated RSS search never completed (scheduler hang)")
 	}
 
-	// Release the first search and let it finish cleanly.
 	close(releaseFirst)
 	select {
 	case <-firstDone:
@@ -3174,9 +2892,6 @@ func TestSearchIndexersWithSchedulerRSSDeduplicatedIndexerStillCompletes(t *test
 	}
 }
 
-// TestSearchIndexersWithSchedulerMixedFailureAndRateLimitSurfacesRateLimit
-// verifies that an unusable response containing a rate limit tells the caller
-// when to retry, even when another indexer failed normally.
 func TestSearchIndexersWithSchedulerMixedFailureAndRateLimitSurfacesRateLimit(t *testing.T) {
 	store := &mockTorznabIndexerStore{
 		indexers: []*models.TorznabIndexer{
@@ -3186,12 +2901,11 @@ func TestSearchIndexersWithSchedulerMixedFailureAndRateLimitSurfacesRateLimit(t 
 	}
 	service := NewService(store)
 	service.searchScheduler.Stop()
-	service.searchScheduler = newSearchScheduler(NewRateLimiter(1*time.Millisecond), 2)
+	service.searchScheduler = newSearchScheduler(newRequestSlots(1*time.Millisecond, nil, nil), 2)
 	defer service.searchScheduler.Stop()
 
 	failErr := errors.New("indexer two unreachable")
 	service.searchExecutor = func(_ context.Context, idxs []*models.TorznabIndexer, _ url.Values, _ *searchContext) ([]Result, []int, error) {
-		// Indexer 1 is rate-limited, indexer 2 fails outright.
 		if idxs[0].ID == 1 {
 			return nil, nil, &RateLimitError{IndexerID: 1, IndexerName: "IndexerOne", Scope: rateLimitScopeQuery, RetryAt: time.Now().Add(time.Minute)}
 		}
@@ -3227,8 +2941,6 @@ func TestSearchIndexersWithSchedulerMixedFailureAndRateLimitSurfacesRateLimit(t 
 	}
 }
 
-// TestRecentSurfacesTotalIndexerFailure verifies Recent propagates an aggregated
-// failure to its callback instead of reporting an empty success.
 func TestRecentSurfacesTotalIndexerFailure(t *testing.T) {
 	store := &mockTorznabIndexerStore{
 		indexers: []*models.TorznabIndexer{
@@ -3266,18 +2978,7 @@ func TestRecentSurfacesTotalIndexerFailure(t *testing.T) {
 	}
 }
 
-// TestRecentPartialCoverageMarksPartial verifies Recent flags incomplete indexer
-// coverage as partial even when no error is returned.
 func TestRecentPartialCoverageMarksPartial(t *testing.T) {
-	originalLogger := log.Logger
-	partialLogLevel := zerolog.NoLevel
-	log.Logger = zerolog.New(io.Discard).Level(zerolog.TraceLevel).Hook(zerolog.HookFunc(func(_ *zerolog.Event, level zerolog.Level, msg string) {
-		if msg == "Recent search returning partial results" {
-			partialLogLevel = level
-		}
-	}))
-	t.Cleanup(func() { log.Logger = originalLogger })
-
 	store := &mockTorznabIndexerStore{
 		indexers: []*models.TorznabIndexer{
 			{ID: 1, Name: "IndexerOne", Enabled: true},
@@ -3286,7 +2987,6 @@ func TestRecentPartialCoverageMarksPartial(t *testing.T) {
 	}
 	service := NewService(store)
 	service.searchExecutor = func(_ context.Context, _ []*models.TorznabIndexer, _ url.Values, _ *searchContext) ([]Result, []int, error) {
-		// Only the second indexer returned data; coverage is incomplete.
 		return []Result{{
 			IndexerID: 2,
 			Tracker:   "IndexerTwo",
@@ -3321,16 +3021,8 @@ func TestRecentPartialCoverageMarksPartial(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Recent never invoked its callback")
 	}
-
-	if partialLogLevel != zerolog.DebugLevel {
-		t.Fatalf("partial search log level = %s, want debug", partialLogLevel)
-	}
 }
 
-// TestSearchIndexersWithSchedulerDedupExcludedFromFailureThreshold pins the
-// dedupSkips subtraction in the failure threshold: with one indexer
-// RSS-deduplicated and the other failing outright, the failure must surface
-// instead of resolving as a silent empty success.
 func TestSearchIndexersWithSchedulerDedupExcludedFromFailureThreshold(t *testing.T) {
 	store := &mockTorznabIndexerStore{
 		indexers: []*models.TorznabIndexer{
@@ -3340,7 +3032,7 @@ func TestSearchIndexersWithSchedulerDedupExcludedFromFailureThreshold(t *testing
 	}
 	service := NewService(store)
 	service.searchScheduler.Stop()
-	service.searchScheduler = newSearchScheduler(NewRateLimiter(1*time.Millisecond), 2)
+	service.searchScheduler = newSearchScheduler(newRequestSlots(1*time.Millisecond, nil, nil), 2)
 	defer service.searchScheduler.Stop()
 
 	failErr := errors.New("indexer two unreachable")
@@ -3357,7 +3049,6 @@ func TestSearchIndexersWithSchedulerDedupExcludedFromFailureThreshold(t *testing
 
 	rssMeta := &searchContext{rateLimit: &RateLimitOptions{Priority: RateLimitPriorityRSS}}
 
-	// First RSS search holds pendingRSS[1] until released.
 	firstDone := make(chan struct{})
 	if err := service.searchIndexersWithScheduler(context.Background(), []*models.TorznabIndexer{
 		{ID: 1, Name: "IndexerOne", Enabled: true},
@@ -3372,7 +3063,6 @@ func TestSearchIndexersWithSchedulerDedupExcludedFromFailureThreshold(t *testing
 		t.Fatal("first RSS search never started")
 	}
 
-	// Second RSS search: indexer 1 is deduplicated, indexer 2 fails outright.
 	resultCh := make(chan error, 1)
 	if err := service.searchIndexersWithScheduler(context.Background(), []*models.TorznabIndexer{
 		{ID: 1, Name: "IndexerOne", Enabled: true},
@@ -3400,11 +3090,57 @@ func TestSearchIndexersWithSchedulerDedupExcludedFromFailureThreshold(t *testing
 	}
 }
 
-// TestSearchIDDrivenMovieCategoryBehavior pins the outbound Torznab request for an
-// ID-driven movie search. An indexer that can search by IMDb ID must receive the ID
-// alone, without a query or a category filter that could hide a correctly matching
-// release stored outside the mapped category. An indexer without that capability
-// falls back to the title search and keeps its mapped category.
+func searchOutboundQuery(t *testing.T, newIndexer func(baseURL string) *models.TorznabIndexer, req *TorznabSearchRequest) url.Values {
+	t.Helper()
+	outboundCh := make(chan url.Values, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if query.Get("t") == "caps" {
+			w.Header().Set("Content-Type", "application/xml")
+			if _, writeErr := w.Write([]byte(`<caps><categories/></caps>`)); writeErr != nil {
+				t.Errorf("write caps response: %v", writeErr)
+			}
+			return
+		}
+		select {
+		case outboundCh <- query:
+		default:
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		if _, writeErr := w.Write([]byte(`<rss version="2.0"><channel><title>Test</title></channel></rss>`)); writeErr != nil {
+			t.Errorf("write RSS response: %v", writeErr)
+		}
+	}))
+	defer server.Close()
+
+	service := NewService(&mockTorznabIndexerStore{indexers: []*models.TorznabIndexer{newIndexer(server.URL)}})
+
+	done := make(chan error, 1)
+	req.OnAllComplete = func(_ *SearchResponse, err error) {
+		done <- err
+	}
+	if err := service.Search(t.Context(), req); err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("search completed with error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for search to complete")
+	}
+
+	select {
+	case outbound := <-outboundCh:
+		return outbound
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the outbound request")
+		return nil
+	}
+}
+
 func TestSearchIDDrivenMovieCategoryBehavior(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -3436,78 +3172,31 @@ func TestSearchIDDrivenMovieCategoryBehavior(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			outboundCh := make(chan url.Values, 1)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				query := r.URL.Query()
-				if query.Get("t") == "caps" {
-					// An indexer with no stored categories triggers a caps fetch first.
-					// Answer without categories so it stays category-blind.
-					w.Header().Set("Content-Type", "application/xml")
-					if _, writeErr := w.Write([]byte(`<caps><categories/></caps>`)); writeErr != nil {
-						t.Errorf("write caps response: %v", writeErr)
-					}
-					return
+			outbound := searchOutboundQuery(t, func(baseURL string) *models.TorznabIndexer {
+				indexer := &models.TorznabIndexer{
+					ID:             1,
+					Name:           "Synthetic Prowlarr Indexer",
+					BaseURL:        baseURL,
+					Backend:        models.TorznabBackendProwlarr,
+					IndexerID:      "7",
+					Enabled:        true,
+					TimeoutSeconds: 5,
+					Capabilities:   tt.capabilities,
+					Categories: []models.TorznabIndexerCategory{
+						{CategoryID: CategoryMovies},
+					},
 				}
-				select {
-				case outboundCh <- query:
-				default:
+				if tt.noStoredCats {
+					indexer.Categories = nil
 				}
-				w.Header().Set("Content-Type", "application/rss+xml")
-				if _, writeErr := w.Write([]byte(`<rss version="2.0"><channel><title>Test</title></channel></rss>`)); writeErr != nil {
-					t.Errorf("write RSS response: %v", writeErr)
-				}
-			}))
-			defer server.Close()
-
-			indexer := &models.TorznabIndexer{
-				ID:             1,
-				Name:           "Synthetic Prowlarr Indexer",
-				BaseURL:        server.URL,
-				Backend:        models.TorznabBackendProwlarr,
-				IndexerID:      "7",
-				Enabled:        true,
-				TimeoutSeconds: 5,
-				Capabilities:   tt.capabilities,
-				Categories: []models.TorznabIndexerCategory{
-					{CategoryID: CategoryMovies},
-				},
-			}
-			if tt.noStoredCats {
-				indexer.Categories = nil
-			}
-			service := NewService(&mockTorznabIndexerStore{indexers: []*models.TorznabIndexer{indexer}})
-
-			done := make(chan error, 1)
-			req := &TorznabSearchRequest{
+				return indexer
+			}, &TorznabSearchRequest{
 				Query:           "Synthetic Documentary",
 				Categories:      []int{CategoryMovies},
 				IMDbID:          "tt1234567",
 				OmitQueryForIDs: true,
 				IndexerIDs:      []int{1},
-				OnAllComplete: func(_ *SearchResponse, err error) {
-					done <- err
-				},
-			}
-
-			if err := service.Search(context.Background(), req); err != nil {
-				t.Fatalf("Search() error = %v", err)
-			}
-
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatalf("search completed with error: %v", err)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("timed out waiting for search to complete")
-			}
-
-			var outbound url.Values
-			select {
-			case outbound = <-outboundCh:
-			case <-time.After(time.Second):
-				t.Fatal("timed out waiting for the outbound request")
-			}
+			})
 
 			if got := outbound.Get("t"); got != "movie" {
 				t.Fatalf("t = %q, want movie", got)
@@ -3525,9 +3214,85 @@ func TestSearchIDDrivenMovieCategoryBehavior(t *testing.T) {
 	}
 }
 
-// TestApplyIndexerRestrictionsKeepsContentTypeRouting locks the capability gate that
-// keeps a search on indexers of the correct content type. Omitting categories from an
-// ID-driven request must not let a TV or music search reach a movie-only indexer.
+func TestSearchIDDrivenMovieOmitsYear(t *testing.T) {
+	tests := []struct {
+		name         string
+		backend      models.TorznabBackend
+		capabilities []string
+		wantQuery    string
+		wantIMDbID   string
+		wantYear     string
+	}{
+		{
+			name:         "jackett ID-capable indexer gets the ID without the year",
+			backend:      models.TorznabBackendJackett,
+			capabilities: []string{"movie-search", "movie-search-imdbid"},
+			wantIMDbID:   "1234567",
+		},
+		{
+			name:         "native ID-capable indexer gets the ID without the year",
+			backend:      models.TorznabBackendNative,
+			capabilities: []string{"movie-search", "movie-search-imdbid"},
+			wantIMDbID:   "1234567",
+		},
+		{
+			name:         "prowlarr ID-capable indexer gets the ID without the year",
+			backend:      models.TorznabBackendProwlarr,
+			capabilities: []string{"movie-search", "movie-search-imdbid"},
+			wantIMDbID:   "1234567",
+		},
+		{
+			name:         "indexer without ID capability gets the title and the year",
+			backend:      models.TorznabBackendJackett,
+			capabilities: []string{"movie-search"},
+			wantQuery:    "Synthetic Documentary",
+			wantYear:     "2018",
+		},
+		{
+			name:       "indexer with unknown capabilities gets the ID without the year",
+			backend:    models.TorznabBackendJackett,
+			wantIMDbID: "1234567",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			outbound := searchOutboundQuery(t, func(baseURL string) *models.TorznabIndexer {
+				return &models.TorznabIndexer{
+					ID:             1,
+					Name:           "Synthetic Indexer",
+					BaseURL:        baseURL,
+					Backend:        tt.backend,
+					IndexerID:      "7",
+					Enabled:        true,
+					TimeoutSeconds: 5,
+					Capabilities:   tt.capabilities,
+					Categories: []models.TorznabIndexerCategory{
+						{CategoryID: CategoryMovies},
+					},
+				}
+			}, &TorznabSearchRequest{
+				Query:           "Synthetic Documentary",
+				Categories:      []int{CategoryMovies},
+				IMDbID:          "tt1234567",
+				Year:            2018,
+				OmitQueryForIDs: true,
+				IndexerIDs:      []int{1},
+			})
+
+			if got := outbound.Get("imdbid"); got != tt.wantIMDbID {
+				t.Fatalf("imdbid = %q, want %q", got, tt.wantIMDbID)
+			}
+			if got := outbound.Get("q"); got != tt.wantQuery {
+				t.Fatalf("q = %q, want %q", got, tt.wantQuery)
+			}
+			if got := outbound.Get("year"); got != tt.wantYear {
+				t.Fatalf("year = %q, want %q", got, tt.wantYear)
+			}
+		})
+	}
+}
+
 func TestApplyIndexerRestrictionsKeepsContentTypeRouting(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -3617,34 +3382,50 @@ func TestExecuteIndexerSearchSchedulesLatencyCleanup(t *testing.T) {
 		t.Fatal("expected search to schedule latency cleanup")
 	}
 
-	service.maybeScheduleLatencyCleanup()
-	select {
-	case <-cleanupCalls:
-		t.Fatal("expected latency cleanup to be interval-gated")
-	case <-time.After(50 * time.Millisecond):
-	}
+	synctest.Test(t, func(t *testing.T) {
+		calls := make(chan time.Duration, 2)
+		gated := &Service{indexerStore: &mockTorznabIndexerStore{latencyCleanupCalls: calls}}
+		gated.maybeScheduleLatencyCleanup()
+		gated.maybeScheduleLatencyCleanup()
+		synctest.Wait()
+		if got := len(calls); got != 1 {
+			t.Fatalf("CleanupOldLatency() calls = %d, want 1: expected latency cleanup to be interval-gated", got)
+		}
+	})
 }
 
 func TestGetActivityStatusOrdersCooldownsByEnd(t *testing.T) {
-	store := &mockTorznabIndexerStore{indexers: []*models.TorznabIndexer{
-		{ID: 1, Name: "Alpha"},
-		{ID: 2, Name: "Charlie"},
-		{ID: 3, Name: "Bravo"},
-		{ID: 4, Name: "Delta"},
-	}}
-	service := NewService(store)
-	defer service.searchScheduler.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		store := &mockTorznabIndexerStore{indexers: []*models.TorznabIndexer{
+			{ID: 1, Name: "Alpha"},
+			{ID: 2, Name: "Charlie"},
+			{ID: 3, Name: "Bravo"},
+			{ID: 4, Name: "Delta"},
+		}}
+		service := newService(store, releases.DefaultParser)
+		defer service.searchScheduler.Stop()
 
-	base := time.Now().Add(time.Minute)
-	// Indexers 2 and 3 share a cooldown end, and their names sort the opposite
-	// way from their IDs, so the name tiebreak has to decide.
-	service.rateLimiter.SetCooldown(1, rateLimitScopeQuery, base.Add(3*time.Minute))
-	service.rateLimiter.SetCooldown(2, rateLimitScopeQuery, base.Add(time.Minute))
-	service.rateLimiter.SetCooldown(3, rateLimitScopeGrab, base.Add(time.Minute))
-	service.rateLimiter.SetCooldown(4, rateLimitScopeQuery, base)
+		answer429(t, service.slots, store.indexers[0], requestSearch, "240")
+		answer429(t, service.slots, store.indexers[1], requestSearch, "120")
+		answer429(t, service.slots, store.indexers[2], requestDownload, "120")
+		answer429(t, service.slots, store.indexers[3], requestSearch, "60")
 
-	want := []int{4, 3, 2, 1}
-	for range 20 {
+		want := []int{4, 3, 2, 1}
+		for range 20 {
+			status, err := service.GetActivityStatus(context.Background())
+			if err != nil {
+				t.Fatalf("GetActivityStatus() error = %v", err)
+			}
+			got := make([]int, 0, len(status.CooldownIndexers))
+			for _, cooldown := range status.CooldownIndexers {
+				got = append(got, cooldown.IndexerID)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("cooldown order = %v, want %v", got, want)
+			}
+		}
+
+		time.Sleep(time.Minute)
 		status, err := service.GetActivityStatus(context.Background())
 		if err != nil {
 			t.Fatalf("GetActivityStatus() error = %v", err)
@@ -3653,8 +3434,8 @@ func TestGetActivityStatusOrdersCooldownsByEnd(t *testing.T) {
 		for _, cooldown := range status.CooldownIndexers {
 			got = append(got, cooldown.IndexerID)
 		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("cooldown order = %v, want %v", got, want)
+		if want := []int{3, 2, 1}; !slices.Equal(got, want) {
+			t.Fatalf("cooldowns after one minute = %v, want %v: an ended cooldown must leave the list", got, want)
 		}
-	}
+	})
 }

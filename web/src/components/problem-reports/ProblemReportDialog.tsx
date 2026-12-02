@@ -1,0 +1,569 @@
+/*
+ * Copyright (c) 2025-2026, s0up and the autobrr contributors.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { Loader2, MessageSquareWarning } from "lucide-react"
+import { memo, useEffect, useMemo, useRef, useState, type RefObject } from "react"
+import { Trans, useTranslation } from "react-i18next"
+import { toast } from "sonner"
+
+import {
+  finishProblemReportDraftSend,
+  newSubmissionId,
+  startProblemReportDraftSend,
+  updateProblemReportDraft,
+  useProblemReportDraft,
+  type ProblemReportAttempt
+} from "@/components/problem-reports/draft"
+import { closeProblemReport, openProblemReport, useProblemReportOpenState } from "@/components/problem-reports/open"
+import { Refusal } from "@/components/problem-reports/Refusal"
+import { useReportImage } from "@/components/problem-reports/report-image"
+import { ReportImageField } from "@/components/problem-reports/ReportImage"
+import { CauseBox, Disclose, SubjectBlock, SubjectPart, SubjectToggle, type SubjectPartProps } from "@/components/problem-reports/ReportSubject"
+import { SENDER_KEY, senderKey, useSender, type SenderControls } from "@/components/problem-reports/sender"
+import { SenderMenu, SignInNote } from "@/components/problem-reports/SenderMenu"
+import { brrbinPrivacyURL, SEND_REPORT_KEY, useSentReports } from "@/components/problem-reports/sent-reports"
+import { SentReportsEntry, SentReportsView } from "@/components/problem-reports/SentReports"
+import { reportKey, searchFactRows, subjectReport, type FactRow } from "@/components/problem-reports/subject"
+import { Button } from "@/components/ui/button"
+import { CopyButton } from "@/components/ui/copy-button"
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Textarea } from "@/components/ui/textarea"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { useDateTimeFormatters } from "@/hooks/useDateTimeFormatters"
+import { useMediaQuery } from "@/hooks/useMediaQuery"
+import { useProblemReportsAvailable } from "@/hooks/useProblemReportsAvailable"
+import { api, APIError } from "@/lib/api"
+import { withV } from "@/lib/build-info"
+import { failedRequests, type FailedRequest } from "@/lib/failed-requests"
+import { cn } from "@/lib/utils"
+import type {
+  ListedProblemReport,
+  ProblemReportBrowserFacts,
+  ProblemReportFacts,
+  ProblemReportLogScope,
+  ProblemReportSender,
+  ProblemReportStartedFrom,
+  ProblemReportSubject
+} from "@/types"
+
+const WIDE_QUERY = "(min-width: 1024px)"
+const PINNED_LOGS_QUERY = "(min-height: 640px)"
+
+export function ProblemReportButton({ className }: { className?: string }) {
+  const { t } = useTranslation("common")
+  const available = useProblemReportsAvailable()
+  if (!available) return null
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button variant="ghost" size="icon" className={className} onClick={() => openProblemReport()} aria-label={t("problemReports.reportProblem")}>
+          <MessageSquareWarning className="h-3.5 w-3.5" />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent side="top" className="text-xs">
+        {t("problemReports.reportProblem")}
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
+export function ProblemReportMenuItem() {
+  const { t } = useTranslation("common")
+  const available = useProblemReportsAvailable()
+  if (!available) return null
+
+  return (
+    <DropdownMenuItem onSelect={() => openProblemReport()}>
+      <MessageSquareWarning className="h-4 w-4" />
+      {t("problemReports.reportProblem")}
+    </DropdownMenuItem>
+  )
+}
+
+export function ProblemReportDialogRoot() {
+  const { open, subject, view } = useProblemReportOpenState()
+  const wide = useMediaQuery(WIDE_QUERY)
+  const sent = view === "sent"
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => !next && closeProblemReport()}>
+      <DialogContent
+        className={cn(
+          "gap-0 p-0",
+          wide && !sent ? "flex h-[min(44rem,calc(100dvh-4rem))] flex-col overflow-hidden sm:max-w-4xl xl:max-w-5xl" : "max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-md"
+        )}
+      >
+        <div className={sent ? "hidden" : "contents"}>
+          <ProblemReportForm subject={subject} wide={wide} hidden={sent} />
+        </div>
+        {sent && <SentReportsView />}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function ProblemReportForm({ subject, wide, hidden }: { subject: ProblemReportSubject; wide: boolean; hidden: boolean }) {
+  const { t } = useTranslation("common")
+  const queryClient = useQueryClient()
+  const textRef = useRef<HTMLTextAreaElement>(null)
+  const { text, logScope, attempt } = useProblemReportDraft()
+  const [browser] = useState(browserFacts)
+  const [failed] = useState(failedRequests)
+  const [subjectKept, setSubjectKept] = useState(true)
+
+  const factsQuery = useQuery({
+    queryKey: ["problem-reports", "facts", subject.startedFrom, factsSearchKey(subject)],
+    queryFn: () => api.getProblemReportFacts(subject),
+    gcTime: 0,
+  })
+  const senderControls = useSender()
+  const shownSender: ProblemReportSender = senderControls.sender ?? { anonymous: true }
+  const sendMutation = useMutation({
+    mutationKey: SEND_REPORT_KEY,
+    mutationFn: ({ facts, sent, image }: { facts: ProblemReportFacts; sent: ProblemReportAttempt; image?: Blob }) => api.sendProblemReport({
+      submissionId: sent.submissionId,
+      text: sent.text,
+      ...subjectReport(subject, subjectKept, facts),
+      qui: facts.qui,
+      instances: facts.instances,
+      browser,
+      failedRequests: [...failed],
+      logs: { scope: sent.logScope, lines: logLines(facts, sent.logScope) },
+    }, shownSender, image),
+    onSuccess: (_report, { sent }) => {
+      finishProblemReportDraftSend(sent)
+      toast.success(t("problemReports.sent"))
+    },
+    onError: (error) => {
+      if (error instanceof APIError && error.message === "token_rejected") void queryClient.invalidateQueries({ queryKey: SENDER_KEY })
+    },
+  })
+  const sentReports = useSentReports()
+  const image = useReportImage(senderControls.sender?.anonymous === false, sendMutation.isPending)
+
+  const facts = factsQuery.data
+  const canSend = facts !== undefined && text.trim() !== "" && !sendMutation.isPending && image.state.phase !== "reading"
+  const send = () => {
+    if (canSend) sendMutation.mutate({ facts, image: image.image, sent: startProblemReportDraftSend(newSubmissionId, reportKey(subjectReport(subject, subjectKept, facts)) + image.key + senderKey(shownSender)) }, { onSuccess: closeProblemReport })
+  }
+
+  const wasHidden = useRef(hidden)
+  useEffect(() => {
+    if (wasHidden.current && !hidden) textRef.current?.focus()
+    wasHidden.current = hidden
+  }, [hidden])
+
+  const setText = (next: string) => updateProblemReportDraft({ text: next })
+  const setLogScope = (next: ProblemReportLogScope) => updateProblemReportDraft({ logScope: next })
+  const startedFrom = facts ? subjectReport(subject, subjectKept, facts).startedFrom : subject.startedFrom
+  const keep = { subject, kept: subjectKept, onKeptChange: setSubjectKept, disabled: sendMutation.isPending }
+  const report: Report = { startedFrom, keep, text, setText, logScope, setLogScope, facts, browser, failed, sending: sendMutation.isPending, send, textRef }
+  const notes = (
+    <>
+      {factsQuery.isError && (
+        <p role="alert" className="text-xs text-destructive">{t("problemReports.factsFailed", { message: factsQuery.error.message })}</p>
+      )}
+      <SignInNote signIn={senderControls.signIn} />
+      {sendMutation.isError && attempt ? <Refusal error={sendMutation.error} /> : senderControls.sender && <PrivacyLine sender={senderControls.sender} brrbinUrl={facts?.brrbinUrl ?? sentReports.data?.brrbinUrl} />}
+      {facts?.qui.newerRelease && <NewerRelease running={facts.qui.version} newer={facts.qui.newerRelease} />}
+    </>
+  )
+  const actionBar = (
+    <ActionBar
+      canSend={canSend}
+      sending={sendMutation.isPending}
+      newerRelease={facts?.qui.newerRelease !== undefined}
+      onSend={send}
+      senderControls={senderControls}
+      sentReports={sentReports.data?.reports}
+    />
+  )
+
+  if (wide) {
+    return (
+      <div tabIndex={-1} {...image.zone} className="flex min-h-0 flex-1 flex-col outline-none">
+        <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(0,25rem)] xl:grid-cols-[minmax(0,1fr)_minmax(0,32rem)]">
+          <div className="flex min-h-0 flex-col overflow-y-auto">
+            <Header asTitle={!hidden} />
+            <div className="flex flex-1 flex-col gap-3 px-4 pb-4 pl-11 pt-3">
+              <SubjectBlock subject={subject} kept={subjectKept} facts={facts} />
+              <ReportText report={report} className="min-h-32 flex-1" />
+              <ReportImageField controls={image} />
+              {notes}
+            </div>
+          </div>
+          <WhatGetsSent report={report} loading={factsQuery.isPending} />
+        </div>
+        {actionBar}
+      </div>
+    )
+  }
+
+  return (
+    <div tabIndex={-1} {...image.zone} className="outline-none">
+      <Header asTitle={!hidden} />
+      <div className="space-y-3 px-4 pb-4 pl-11 pt-3">
+        <SubjectBlock subject={subject} kept={subjectKept} facts={facts} />
+        <ReportText report={report} className="min-h-24" />
+        <ReportImageField controls={image} />
+        <SentWithIt report={report} loading={factsQuery.isPending} />
+        {notes}
+      </div>
+      {actionBar}
+    </div>
+  )
+}
+
+interface Report {
+  startedFrom: ProblemReportStartedFrom
+  keep: SubjectPartProps
+  text: string
+  setText: (text: string) => void
+  logScope: ProblemReportLogScope
+  setLogScope: (scope: ProblemReportLogScope) => void
+  facts: ProblemReportFacts | undefined
+  browser: ProblemReportBrowserFacts
+  failed: readonly FailedRequest[]
+  sending: boolean
+  send: () => void
+  textRef: RefObject<HTMLTextAreaElement | null>
+}
+
+function Header({ asTitle }: { asTitle: boolean }) {
+  const { t } = useTranslation("common")
+  const Title = asTitle ? DialogTitle : "p"
+  const Description = asTitle ? DialogDescription : "p"
+  return (
+    <div className="flex items-start gap-3 px-4 pr-10 pt-4">
+      <MessageSquareWarning className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
+      <div className="min-w-0">
+        <Title className="text-sm font-semibold leading-snug">{t("problemReports.reportProblem")}</Title>
+        <Description className="mt-0.5 text-xs text-muted-foreground">{t("problemReports.subtitle")}</Description>
+      </div>
+    </div>
+  )
+}
+
+function ReportText({ report, className }: { report: Report; className?: string }) {
+  const { t } = useTranslation("common")
+  return (
+    <Textarea
+      ref={report.textRef}
+      autoFocus
+      required
+      aria-label={t("problemReports.textLabel")}
+      value={report.text}
+      onChange={(event) => report.setText(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) report.send()
+      }}
+      placeholder={t(`problemReports.placeholders.${report.startedFrom}`)}
+      disabled={report.sending}
+      className={cn("resize-none text-13 leading-relaxed", className)}
+    />
+  )
+}
+
+function ActionBar({ canSend, sending, newerRelease, onSend, senderControls, sentReports }: {
+  canSend: boolean
+  sending: boolean
+  newerRelease: boolean
+  onSend: () => void
+  senderControls: SenderControls
+  sentReports: ListedProblemReport[] | undefined
+}) {
+  const { t } = useTranslation("common")
+  return (
+    <div className="flex shrink-0 items-center gap-2 border-t px-4 py-2.5 pl-11">
+      <Button size="sm" className="h-7 px-2.5 text-xs" disabled={!canSend} onClick={onSend}>
+        {sending && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+        {sending ? t("problemReports.sending") : newerRelease ? t("problemReports.sendAnyway") : t("problemReports.send")}
+      </Button>
+      <SenderMenu controls={senderControls} disabled={sending} />
+      <SentReportsEntry reports={sentReports} />
+    </div>
+  )
+}
+
+function PrivacyLine({ sender, brrbinUrl }: { sender: ProblemReportSender; brrbinUrl: string | undefined }) {
+  const { t } = useTranslation("common")
+  return (
+    <p className="text-xs leading-5 text-muted-foreground text-pretty">
+      {sender.anonymous
+        ? t("problemReports.privacy.anonymous")
+        : t("problemReports.privacy.signedIn", { provider: t(`problemReports.sender.providers.${sender.provider}`), name: sender.name })}
+      {brrbinUrl !== undefined && (
+        <>
+          {" "}
+          <a href={brrbinPrivacyURL(brrbinUrl)} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">
+            {t("problemReports.privacy.link")}
+          </a>
+        </>
+      )}
+    </p>
+  )
+}
+
+function NewerRelease({ running, newer }: { running: string; newer: { version: string; url: string } }) {
+  return (
+    <p className="text-xs leading-5 text-muted-foreground text-pretty">
+      <Trans
+        i18nKey="problemReports.newerRelease"
+        ns="common"
+        values={{ running: withV(running), newer: newer.version }}
+        components={{
+          release: <a href={newer.url} target="_blank" rel="noopener noreferrer" className="font-medium text-foreground underline underline-offset-2" />,
+        }}
+      />
+    </p>
+  )
+}
+
+function SentWithIt({ report, loading }: { report: Report; loading: boolean }) {
+  const { t } = useTranslation("common")
+  const [open, setOpen] = useState<null | "details" | "logs">(null)
+  const toggle = (part: "details" | "logs") => setOpen(open === part ? null : part)
+  const rows = useFactRows(report)
+  const { facts } = report
+  const logsOpen = open === "logs" && report.logScope !== "none"
+
+  return (
+    <div className="space-y-1.5 text-13">
+      <p className="text-xs text-muted-foreground">{t("problemReports.sentWithIt")}</p>
+      {loading ? (
+        <p className="text-xs text-muted-foreground">{t("problemReports.loadingFacts")}</p>
+      ) : facts && (
+        <>
+          <div className="flex items-center gap-2">
+            <span className="min-w-0 flex-1">{t("problemReports.summary", { version: withV(facts.qui.version), count: facts.instances.length })}</span>
+            <Disclose open={open === "details"} onClick={() => toggle("details")} label={t("problemReports.details")} />
+          </div>
+          {open === "details" && <CauseBox value={rowsText(rows)} copyLabel={t("problemReports.details")} />}
+          <SubjectToggle {...report.keep} />
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={cn("min-w-0 flex-1", report.logScope === "none" && "text-muted-foreground line-through")}>{t("problemReports.logs.title")}</span>
+            <LogScope report={report} />
+            <Disclose open={logsOpen} onClick={() => toggle("logs")} label={t("problemReports.view")} disabled={report.logScope === "none"} />
+          </div>
+          {logsOpen && <LogBox lines={logLines(facts, report.logScope)} />}
+          <LogNotes facts={facts} logScope={report.logScope} startedFrom={report.startedFrom} />
+        </>
+      )}
+    </div>
+  )
+}
+
+function WhatGetsSent({ report, loading }: { report: Report; loading: boolean }) {
+  const { t } = useTranslation("common")
+  const rows = useFactRows(report)
+  const pinned = useMediaQuery(PINNED_LOGS_QUERY)
+  const { facts } = report
+
+  return (
+    <aside aria-label={t("problemReports.whatGetsSent")} className={cn("min-h-0 border-l bg-muted/30", pinned ? "flex flex-col overflow-hidden" : "overflow-y-auto")}>
+      <div className="px-4 pb-3 pr-10 pt-4">
+        <p className="text-sm font-semibold leading-snug">{t("problemReports.whatGetsSent")}</p>
+        <p className="mt-0.5 text-xs text-muted-foreground">{t("problemReports.whatGetsSentNote")}</p>
+      </div>
+      {loading ? (
+        <p className="px-4 text-xs text-muted-foreground">{t("problemReports.loadingFacts")}</p>
+      ) : facts && (
+        <>
+          <div className={cn("border-y", pinned && "min-h-0 flex-1 overflow-y-auto")}>
+            <SubjectPart {...report.keep} />
+            <Rows rows={rows} className="border-y-0" />
+          </div>
+          <div className={cn("space-y-2 px-4 pb-4", pinned ? "shrink-0 pt-3" : "pt-4")}>
+            <div className="flex items-center gap-2 text-13">
+              <span className={cn("min-w-0 flex-1 font-medium", report.logScope === "none" && "text-muted-foreground line-through")}>{t("problemReports.logs.title")}</span>
+              <LogScope report={report} />
+            </div>
+            {report.logScope !== "none" && <LogBox lines={logLines(facts, report.logScope)} compact={pinned} />}
+            <LogNotes facts={facts} logScope={report.logScope} startedFrom={report.startedFrom} />
+          </div>
+        </>
+      )}
+    </aside>
+  )
+}
+
+function LogScope({ report }: { report: Report }) {
+  const { t } = useTranslation("common")
+  return (
+    <Select value={report.logScope} onValueChange={(value) => report.setLogScope(value as ProblemReportLogScope)} disabled={report.sending}>
+      <SelectTrigger size="sm" aria-label={t("problemReports.logs.scopeLabel")} className="h-7 gap-1 px-2 text-xs">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent align="end">
+        <SelectItem value="warnings" className="text-xs">{t("problemReports.logs.scopes.warnings")}</SelectItem>
+        <SelectItem value="all" className="text-xs">{t("problemReports.logs.scopes.all")}</SelectItem>
+        <SelectItem value="none" className="text-xs">{t("problemReports.logs.scopes.none")}</SelectItem>
+      </SelectContent>
+    </Select>
+  )
+}
+
+function LogNotes({ facts, logScope, startedFrom }: { facts: ProblemReportFacts; logScope: ProblemReportLogScope; startedFrom: ProblemReportStartedFrom }) {
+  const { t } = useTranslation("common")
+  const count = logLines(facts, logScope).length
+  return (
+    <>
+      <p className="text-xs text-muted-foreground">
+        {logScope === "warnings"
+          ? t("problemReports.logs.notes.warnings", { count })
+          : logScope === "all"
+            ? t("problemReports.logs.notes.all", { count, level: facts.qui.logLevel })
+            : t("problemReports.logs.notes.none")}
+      </p>
+      {!logsHoldDebug(facts.qui.logLevel) && (
+        <p className="text-xs text-muted-foreground">
+          {t(startedFrom === "search" ? "problemReports.logs.debugMissingSearch" : "problemReports.logs.debugMissing", { level: facts.qui.logLevel })}
+        </p>
+      )}
+    </>
+  )
+}
+
+const LogBox = memo(function LogBox({ lines, compact }: { lines: string[]; compact?: boolean }) {
+  const { t } = useTranslation("common")
+  if (lines.length === 0) {
+    return <p className="text-xs text-muted-foreground">{t("problemReports.logs.empty")}</p>
+  }
+  return (
+    <div className="flex items-start gap-1 rounded-md border bg-muted/40 py-1 pl-2.5 pr-1">
+      <code className={cn("min-w-0 flex-1 overflow-y-auto py-0.5 font-mono text-[11px] leading-relaxed text-muted-foreground", compact ? "max-h-36" : "max-h-52")}>
+        {lines.map((line, index) => <span key={index} className="block break-words pl-4 -indent-4">{line}</span>)}
+      </code>
+      <CopyButton value={lines.join("\n")} label={t("problemReports.logs.title")} className="size-6" iconClassName="size-3" />
+    </div>
+  )
+})
+
+function Rows({ rows, className }: { rows: FactRow[]; className?: string }) {
+  return (
+    <dl className={cn("divide-y border-y", className)}>
+      {rows.map((row) => (
+        <div key={row.label} className="flex items-baseline gap-3 px-4 py-2">
+          <dt className="w-28 shrink-0 text-xs uppercase text-muted-foreground xl:w-36">{row.label}</dt>
+          <dd className="min-w-0 flex-1">
+            <p className={cn("break-words", row.mono ? "font-mono text-xs" : "text-13 font-medium")}>{row.value}</p>
+            {row.secondary && <p className="break-words text-xs text-muted-foreground">{row.secondary}</p>}
+            {row.lines?.map((line, index) => <p key={index} className="break-words font-mono text-[11px] text-muted-foreground">{line}</p>)}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+function rowsText(rows: FactRow[]): string {
+  return rows.flatMap((row) => [
+    `${row.label}: ${row.value}${row.secondary ? `, ${row.secondary}` : ""}`,
+    ...(row.lines ?? []).map((line) => `  ${line}`),
+  ]).join("\n")
+}
+
+function useFactRows({ facts, browser, failed, keep: { subject, kept } }: Report): FactRow[] {
+  const { t } = useTranslation("common")
+  const { formatISOTimestamp } = useDateTimeFormatters()
+  return useMemo(() => {
+    if (!facts) return []
+    const { qui } = facts
+    const { notices } = subjectReport(subject, kept, facts)
+    const none = t("problemReports.facts.none")
+
+    return [
+      { label: t("problemReports.facts.version"), value: withV(qui.version), secondary: qui.commit, mono: true },
+      {
+        label: t("problemReports.facts.system"),
+        value: `${qui.os}/${qui.arch}`,
+        secondary: qui.appContainer ? t("problemReports.facts.appContainer") : undefined,
+        mono: true,
+      },
+      { label: t("problemReports.facts.database"), value: qui.database, mono: true },
+      { label: t("problemReports.facts.logLevel"), value: qui.logLevel, mono: true },
+      { label: t("problemReports.facts.started"), value: formatISOTimestamp(qui.startedAt) },
+      {
+        label: t("problemReports.facts.experimentalFeatures"),
+        value: qui.experimentalFeatures.length > 0 ? qui.experimentalFeatures.join(", ") : none,
+        mono: qui.experimentalFeatures.length > 0,
+      },
+      ...facts.instances.map((instance, index) => ({
+        label: t("problemReports.facts.instance", { number: index + 1 }),
+        value: t("problemReports.facts.versions", {
+          qbittorrent: instance.qbittorrentVersion ?? t("problemReports.facts.unknownVersion"),
+          libtorrent: instance.libtorrentVersion ?? t("problemReports.facts.unknownVersion"),
+        }),
+        secondary: [
+          t(`problemReports.facts.states.${instance.state}`),
+          instance.torrentCount !== undefined && t("problemReports.facts.torrentCount", { count: instance.torrentCount }),
+        ].filter(Boolean).join(", "),
+      })),
+      {
+        label: t("problemReports.facts.notices"),
+        value: notices.length > 0 ? t("problemReports.facts.openCount", { count: notices.length }) : none,
+        lines: notices.map((notice) => [
+          t([`systemNotice.kinds.${notice.kind}.title`, "systemNotice.unknown.title"]),
+          formatISOTimestamp(notice.openedAt),
+          notice.cause,
+        ].join(" · ")),
+      },
+      ...searchFactRows(facts, t),
+      { label: t("problemReports.facts.page"), value: browser.route, mono: true },
+      {
+        label: t("problemReports.facts.browser"),
+        value: browser.userAgent,
+        secondary: t("problemReports.facts.screen", { width: browser.viewportWidth, height: browser.viewportHeight, ratio: browser.devicePixelRatio }),
+        mono: true,
+      },
+      {
+        label: t("problemReports.facts.failedRequests"),
+        value: failed.length > 0 ? t("problemReports.facts.failedCount", { count: failed.length }) : none,
+        lines: failed.map((request) => [
+          `${request.method} ${request.path}`,
+          request.status ?? t("problemReports.facts.noAnswer"),
+          request.error,
+          formatISOTimestamp(request.time),
+        ].join(" · ")),
+      },
+    ]
+  }, [facts, subject, kept, browser, failed, t, formatISOTimestamp])
+}
+
+function factsSearchKey(subject: ProblemReportSubject) {
+  if (subject.startedFrom !== "search") return null
+  const { instanceId, hash, pick, findIndividualEpisodes } = subject.search
+  return { instanceId, hash, pick, findIndividualEpisodes }
+}
+
+function logLines(facts: ProblemReportFacts, scope: ProblemReportLogScope): string[] {
+  switch (scope) {
+    case "warnings":
+      return facts.logs.warnings
+    case "all":
+      return facts.logs.all
+    case "none":
+      return []
+  }
+}
+
+function logsHoldDebug(level: string): boolean {
+  const normalized = level.trim().toLowerCase()
+  return normalized === "debug" || normalized === "trace"
+}
+
+function browserFacts(): ProblemReportBrowserFacts {
+  return {
+    route: window.location.pathname,
+    userAgent: navigator.userAgent,
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight,
+    devicePixelRatio: window.devicePixelRatio,
+  }
+}

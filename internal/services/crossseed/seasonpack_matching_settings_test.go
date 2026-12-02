@@ -84,6 +84,17 @@ func TestSeasonPackMatchingReleaseCompatibility(t *testing.T) {
 			checkSeasonPack: true,
 		},
 		{
+			name:    "a third repack can be ignored for season packs",
+			pack:    "Show.S01.1080p.WEB-DL.DDPA5.1.H.264-RlsGrp",
+			episode: "Show.S01E01.1080p.WEB-DL.REPACK3.DDPA5.1.H.264-RlsGrp",
+			strict:  true,
+			settings: &models.CrossSeedAutomationSettings{
+				SeasonPackSkipRepackCompare: true,
+			},
+			wantSeasonPack:  true,
+			checkSeasonPack: true,
+		},
+		{
 			name:    "repack differences can be enforced for season packs",
 			pack:    "Show.S01.1080p.WEB-DL.DDPA5.1.H.264-RlsGrp",
 			episode: "Show.S01E01.1080p.WEB-DL.REPACK.DDPA5.1.H.264-RlsGrp",
@@ -106,13 +117,34 @@ func TestSeasonPackMatchingReleaseCompatibility(t *testing.T) {
 			checkSeasonPack: true,
 		},
 		{
-			name:    "WEB simplification disabled",
+			name:    "WEB against WEB-DL without WEB simplification",
 			pack:    "Show.S01E01.1080p.WEB-DL.H.264-RlsGrp",
 			episode: "Show.S01E01.1080p.WEB.H.264-RlsGrp",
 			settings: &models.CrossSeedAutomationSettings{
 				SeasonPackSkipRepackCompare:  true,
 				SeasonPackSimplifyWEBCompare: false,
 			},
+			wantSeasonPack:  true,
+			checkSeasonPack: true,
+		},
+		{
+			name:    "WEBRip against WEB-DL without WEB simplification",
+			pack:    "Show.S01.1080p.WEBRip.H.264-RlsGrp",
+			episode: "Show.S01E01.1080p.WEB-DL.H.264-RlsGrp",
+			settings: &models.CrossSeedAutomationSettings{
+				SeasonPackSkipRepackCompare: true,
+			},
+			checkSeasonPack: true,
+		},
+		{
+			name:    "WEBRip against WEB-DL with WEB simplification",
+			pack:    "Show.S01.1080p.WEBRip.H.264-RlsGrp",
+			episode: "Show.S01E01.1080p.WEB-DL.H.264-RlsGrp",
+			settings: &models.CrossSeedAutomationSettings{
+				SeasonPackSkipRepackCompare:  true,
+				SeasonPackSimplifyWEBCompare: true,
+			},
+			wantSeasonPack:  true,
 			checkSeasonPack: true,
 		},
 		{
@@ -153,6 +185,12 @@ func TestSeasonPackMatchingReleaseCompatibility(t *testing.T) {
 			checkSeasonPack: true,
 		},
 		{
+			name:         "a second repack is not the plain episode",
+			pack:         "Show.S01E01.1080p.WEB-DL.DDPA5.1.H.264-RlsGrp",
+			episode:      "Show.S01E01.1080p.WEB-DL.REPACK2.DDPA5.1.H.264-RlsGrp",
+			checkGeneric: true,
+		},
+		{
 			name:         "generic matcher remains unchanged",
 			pack:         "Show.S01E01.1080p.WEB-DL.DDPA5.1.H.264-RlsGrp",
 			episode:      "Show.S01E01.1080p.WEB-DL.REPACK.DDPA5.1.H.264-RlsGrp",
@@ -167,14 +205,19 @@ func TestSeasonPackMatchingReleaseCompatibility(t *testing.T) {
 			episode := parseSeasonPackTestRelease(t, tt.episode)
 
 			if tt.checkSeasonPack {
-				match, _ := matcher.seasonPackReleasesMatchWithReason(pack, episode, "", "", tt.strict, tt.settings, nil)
+				match, _ := seasonPackEpisodeMatches(matcher, pack, episode, tt.settings, nil)
 				require.Equal(t, tt.wantSeasonPack, match)
 			}
 			if tt.checkGeneric {
-				require.Equal(t, tt.wantGeneric, matcher.releasesMatch(pack, episode, tt.strict))
+				require.Equal(t, tt.wantGeneric, matcher.strictCompare(pack, episode, tt.strict).matched())
 			}
 		})
 	}
+}
+
+func seasonPackEpisodeMatches(m matcher, pack, episode *rls.Release, settings *models.CrossSeedAutomationSettings, aliases []string) (bool, string) {
+	verdict := m.matchVerdict(namedRelease{release: episode}, namedRelease{release: asEpisode(pack, episode.Episode)}, matchEvidence{CandidateTitles: aliases}, seasonPackPolicy(settings))
+	return verdict.Matched, verdict.RejectReason
 }
 
 func parseSeasonPackTestRelease(t *testing.T, name string) *rls.Release {
@@ -186,11 +229,6 @@ func parseSeasonPackTestRelease(t *testing.T, name string) *rls.Release {
 	return &release
 }
 
-// TestSeasonPackReleasesMatchWithReason_AliasTitles proves the matcher returns a
-// field-level reject reason (observability, #1) and that a pack and an episode using
-// different title languages/forms only match when the show's alternate titles are
-// supplied on the pack side (alias bridge, #2). The no-alias case is the current 0%
-// behaviour and keeps the fix load-bearing.
 func TestSeasonPackReleasesMatchWithReason_AliasTitles(t *testing.T) {
 	matcher := matcher{stringNormalizer: stringutils.NewDefaultNormalizer()}
 
@@ -225,39 +263,29 @@ func TestSeasonPackReleasesMatchWithReason_AliasTitles(t *testing.T) {
 			pack := parseSeasonPackTestRelease(t, tc.pack)
 			episode := parseSeasonPackTestRelease(t, tc.episode)
 
-			ok, reason := matcher.seasonPackReleasesMatchWithReason(pack, episode, "", "", true, nil, nil)
+			ok, reason := seasonPackEpisodeMatches(matcher, pack, episode, nil, nil)
 			require.False(t, ok, "expected no match without aliases")
 			require.Equal(t, "title mismatch", reason)
 
-			ok, reason = matcher.seasonPackReleasesMatchWithReason(pack, episode, "", "", true, nil, tc.aliases)
+			ok, reason = seasonPackEpisodeMatches(matcher, pack, episode, nil, tc.aliases)
 			require.True(t, ok, "expected match with aliases, got reason %q", reason)
 			require.Empty(t, reason)
 		})
 	}
 }
 
-// TestSeasonPackReleasesMatchWithReason_SceneNameDropsTitlePunctuation proves a scene-style
-// pack name that drops the title's trailing punctuation ("Overtake!" announced as
-// "Overtake.S01...") still matches local fansub episodes that keep it. Reported for
-// BTN's Overtake pack, which failed while BHD's punctuation-keeping name matched.
 func TestSeasonPackReleasesMatchWithReason_SceneNameDropsTitlePunctuation(t *testing.T) {
 	matcher := matcher{stringNormalizer: stringutils.NewDefaultNormalizer()}
 
 	pack := parseSeasonPackTestRelease(t, "Overtake.S01.1080p.CR.WEB-DL.AAC2.0.H.264-SubsPlease")
 	episode := parseSeasonPackTestRelease(t, "[SubsPlease] Overtake! - 01 (1080p) [F5A70A05]")
-	// matchEpisodeCandidatesDetailed stamps the pack season onto seasonless locals
-	// before matching; mirror that here.
 	episode.Series = pack.Series
 
-	ok, reason := matcher.seasonPackReleasesMatchWithReason(pack, episode, "", "", true, nil, nil)
+	ok, reason := seasonPackEpisodeMatches(matcher, pack, episode, nil, nil)
 	require.True(t, ok, "expected match, got reason %q", reason)
 	require.Empty(t, reason)
 }
 
-// TestSeasonPackReleasesMatchWithReason_OriginalLanguageTag proves a pack that labels the
-// original audio language still matches episodes published without a language tag. Trackers
-// like Aither tag JAPANESE on anime that every other tracker leaves untagged, which used to
-// reject the whole season as a language mismatch.
 func TestSeasonPackReleasesMatchWithReason_OriginalLanguageTag(t *testing.T) {
 	matcher := matcher{stringNormalizer: stringutils.NewDefaultNormalizer()}
 
@@ -268,7 +296,21 @@ func TestSeasonPackReleasesMatchWithReason_OriginalLanguageTag(t *testing.T) {
 		"Jidou Hanbaiki ni Umarekawatta Ore wa Meikyuu wo Samayou",
 	}
 
-	ok, reason := matcher.seasonPackReleasesMatchWithReason(pack, episode, "", "", true, nil, aliases)
+	ok, reason := seasonPackEpisodeMatches(matcher, pack, episode, nil, aliases)
 	require.True(t, ok, "expected match, got reason %q", reason)
 	require.Empty(t, reason)
+}
+
+func TestSeasonPackEpisode_TagsOnlyOnLocalName(t *testing.T) {
+	matcher := matcher{stringNormalizer: stringutils.NewDefaultNormalizer()}
+
+	for _, tc := range []struct{ pack, episode string }{
+		{"Show.S01.1080p.WEB.H.264", "Show.S01E01.1080p.WEB.H.264-RlsGrp"},
+		{"[RlsGrp] Show S01 (1080p)", "[RlsGrp] Show S01E01 (1080p) [F5A70A05]"},
+	} {
+		t.Run(tc.episode, func(t *testing.T) {
+			ok, reason := seasonPackEpisodeMatches(matcher, parseSeasonPackTestRelease(t, tc.pack), parseSeasonPackTestRelease(t, tc.episode), nil, nil)
+			require.True(t, ok, "expected match, got reason %q", reason)
+		})
+	}
 }

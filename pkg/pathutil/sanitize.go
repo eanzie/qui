@@ -1,119 +1,169 @@
 // Copyright (c) 2025-2026, s0up and the autobrr contributors.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Package pathutil provides cross-platform path sanitization utilities.
 package pathutil
 
 import (
+	"errors"
 	"regexp"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/autobrr/qui/pkg/infohash"
+	"github.com/autobrr/qui/pkg/stringutils"
 )
 
-// windowsReservedNames contains device names that are reserved on Windows.
-// These cannot be used as filenames regardless of extension.
-var windowsReservedNames = map[string]bool{
-	"CON": true, "PRN": true, "AUX": true, "NUL": true,
-	"COM1": true, "COM2": true, "COM3": true, "COM4": true,
-	"COM5": true, "COM6": true, "COM7": true, "COM8": true, "COM9": true,
-	"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true,
-	"LPT5": true, "LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true,
-}
-
-// illegalCharsRegex matches characters that are illegal in Windows filenames.
-// These are: < > : " / \ | ? *
 var illegalCharsRegex = regexp.MustCompile(`[<>:"/\\|?*]`)
 
-// controlCharsRegex matches ASCII control characters (0x00-0x1F).
 var controlCharsRegex = regexp.MustCompile(`[\x00-\x1f]`)
 
-// SanitizePathSegment sanitizes a path segment (directory or file name) to be
-// safe for use across platforms (Unix, Windows, macOS).
-//
-// It performs the following transformations:
-//   - Removes characters illegal in Windows: < > : " / \ | ? *
-//   - Removes ASCII control characters (0x00-0x1F)
-//   - Removes trailing dots and spaces (Windows restriction)
-//   - Prefixes Windows reserved names (CON, PRN, etc.) with underscore
-//   - Returns "_" if the result would be empty
 func SanitizePathSegment(name string) string {
 	if name == "" {
 		return "_"
 	}
 
-	// Remove illegal characters
 	result := illegalCharsRegex.ReplaceAllString(name, "")
 
-	// Remove control characters
 	result = controlCharsRegex.ReplaceAllString(result, "")
 
-	// Remove trailing dots and spaces (Windows restriction)
 	result = strings.TrimRight(result, ". ")
 
-	// Handle empty result
 	if result == "" {
 		return "_"
 	}
 
-	// Check for Windows reserved names (case-insensitive)
-	// Check both with and without extension (e.g., "CON.txt" is also reserved)
-	upper := strings.ToUpper(result)
-	baseName := upper
-	if idx := strings.Index(upper, "."); idx > 0 {
-		baseName = upper[:idx]
-	}
-	if windowsReservedNames[baseName] {
+	if IsWindowsDeviceName(result) {
 		result = "_" + result
 	}
 
 	return result
 }
 
-// TorrentPathComponent maps one component of a torrent's file path to the name
-// libtorrent, and therefore qBittorrent, puts on disk for it.
-//
-// libtorrent's sanitize_append_path_element replaces an empty component with "_"
-// instead of dropping it, on every release line qBittorrent ships (1.1, 1.2, 2.0).
-// Go's path.Join drops it, which would place a link tree one directory above where
-// qBittorrent looks for the data. Only this rule is mirrored: libtorrent's handling
-// of "." and ".." differs between 1.x and 2.0, so copying it would produce wrong
-// paths for whichever version we did not target.
-func TorrentPathComponent(component string) string {
-	if component == "" {
-		return "_"
+func IsWindowsDeviceName(component string) bool {
+	base, _, _ := strings.Cut(component, ".")
+	base = strings.TrimRight(base, " ")
+	for _, name := range []string{"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} {
+		if strings.EqualFold(base, name) {
+			return true
+		}
 	}
-	return component
+	if len(base) < 4 || (!strings.EqualFold(base[:3], "COM") && !strings.EqualFold(base[:3], "LPT")) {
+		return false
+	}
+	switch n := base[3:]; n {
+	case "\u00b9", "\u00b2", "\u00b3":
+		return true
+	default:
+		return len(n) == 1 && n[0] >= '1' && n[0] <= '9'
+	}
 }
 
-// IsolationFolderName generates a human-readable isolation folder name for
-// hardlink cross-seeding. Format: <sanitized-name>--<shortHash>
-//
-// This is used when torrents need isolation (e.g., rootless torrents with
-// Original layout, or NoSubfolder layout) to prevent file conflicts while
-// keeping the folder name readable and unique.
-//
-// Example: "My.Movie.2024.1080p.BluRay--abcdef12"
-func IsolationFolderName(infohash, name string) string {
-	sanitizedName := SanitizePathSegment(name)
+var errFilteredEmptyPath = errors.New("torrent path is empty after removing directional characters")
 
-	// Truncate very long names to keep folder name reasonable
-	const maxNameLen = 80
-	if len(sanitizedName) > maxNameLen {
-		sanitizedName = sanitizedName[:maxNameLen]
-		// Remove trailing dots/spaces after truncation
-		sanitizedName = strings.TrimRight(sanitizedName, ". ")
+func TorrentPathComponent(component string) (string, error) {
+	if component == "" {
+		return "_", nil
 	}
-
-	// Use first 8 chars of infohash as short hash
-	shortHash := ""
-	if len(infohash) >= 8 {
-		shortHash = strings.ToLower(infohash[:8])
-	} else if infohash != "" {
-		shortHash = strings.ToLower(infohash)
+	name := TorrentPathName(component)
+	if name == "" {
+		return "", errFilteredEmptyPath
 	}
+	return name, nil
+}
 
-	if shortHash == "" {
-		return sanitizedName
+func TorrentFilePath(root string, components []string) (string, error) {
+	n := len(root) + len(components)
+	for _, c := range components {
+		n += len(c)
 	}
+	var b strings.Builder
+	b.Grow(n)
+	b.WriteString(root)
+	for i, c := range components {
+		if i > 0 || root != "" {
+			b.WriteByte('/')
+		}
+		if c == "" {
+			b.WriteByte('_')
+			continue
+		}
+		start := b.Len()
+		writeTorrentPathName(&b, c)
+		if b.Len() == start {
+			return "", errFilteredEmptyPath
+		}
+	}
+	return b.String(), nil
+}
 
-	return sanitizedName + "--" + shortHash
+func TorrentPathName(name string) string {
+	if utf8.ValidString(name) && indexTorrentPathControl(name) < 0 {
+		return name
+	}
+	var b strings.Builder
+	b.Grow(len(name))
+	writeTorrentPathName(&b, name)
+	return b.String()
+}
+
+func writeTorrentPathName(b *strings.Builder, name string) {
+	if !utf8.ValidString(name) {
+		name = stringutils.SanitizeUTF8(name)
+	}
+	for {
+		i := indexTorrentPathControl(name)
+		if i < 0 {
+			b.WriteString(name)
+			return
+		}
+		b.WriteString(name[:i])
+		name = name[i+torrentPathControlLen:]
+	}
+}
+
+const torrentPathControlLen = 3
+
+func indexTorrentPathControl(name string) int {
+	offset := 0
+	for {
+		i := strings.IndexByte(name[offset:], '\xe2')
+		if i < 0 {
+			return -1
+		}
+		i += offset
+		r, size := utf8.DecodeRuneInString(name[i:])
+		if isTorrentPathControl(r) {
+			return i
+		}
+		offset = i + size
+	}
+}
+
+func isTorrentPathControl(r rune) bool {
+	switch r {
+	case '\u200e', '\u200f', '\u202a', '\u202b', '\u202c', '\u202d', '\u202e':
+		return true
+	default:
+		return false
+	}
+}
+
+const maxIsolationNameBytes = 255 - len("--") - 8
+
+func IsolationFolder(name string) string {
+	result := SanitizePathSegment(name)
+	if len(result) <= maxIsolationNameBytes {
+		return result
+	}
+	cut := maxIsolationNameBytes
+	for cut > 0 && !utf8.RuneStart(result[cut]) {
+		cut--
+	}
+	return SanitizePathSegment(result[:cut])
+}
+
+func HashedIsolationFolder(hash, name string) string {
+	parsed, _ := infohash.Parse(hash)
+	hex := parsed.String()
+	return IsolationFolder(name) + "--" + hex[:min(len(hex), 8)]
 }

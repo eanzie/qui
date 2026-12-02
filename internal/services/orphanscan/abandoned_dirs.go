@@ -5,7 +5,6 @@ package orphanscan
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"sort"
 	"time"
@@ -13,27 +12,8 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/autobrr/qui/internal/fsops"
-	"github.com/autobrr/qui/internal/qbittorrent"
 )
 
-// categoryPaths returns the on-disk destination of every qBittorrent category,
-// resolved the way qBittorrent resolves it.
-func (s *Service) categoryPaths(ctx context.Context, d fsops.PathDialect, instanceID int, defaultSavePath string, useSubcategories bool) ([]string, error) {
-	categories, err := s.sync.GetCategories(ctx, instanceID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read qBittorrent categories: %w", err)
-	}
-
-	seen := make(map[string]struct{}, len(categories))
-	for name := range categories {
-		addAbsoluteScanRoot(d, seen, qbittorrent.CategorySavePath(d, name, categories, defaultSavePath, useSubcategories))
-	}
-
-	return sortedRoots(seen), nil
-}
-
-// sortDeepestFirst orders directories so a child is always judged, and removed,
-// before its parent.
 func sortDeepestFirst(dirs []AbandonedDir) []AbandonedDir {
 	sorted := make([]AbandonedDir, len(dirs))
 	copy(sorted, dirs)
@@ -46,15 +26,12 @@ func sortDeepestFirst(dirs []AbandonedDir) []AbandonedDir {
 	return sorted
 }
 
-// abandonedDirCandidates narrows directories to those safe to remove. deleted
-// are the orphans this run removes, so a directory holding only those counts as
-// empty, and one inside a deleted disc unit goes with the unit. Deepest first,
-// so removing them in order never meets a non-empty directory.
 func abandonedDirCandidates(
 	ctx context.Context,
 	dirs []AbandonedDir,
 	deleted []OrphanFile,
-	scanRoots, ignorePaths, categoryPaths []string,
+	scanRoots, categoryPaths []string,
+	protected *protectedPaths,
 	gracePeriod time.Duration,
 	backend fsops.Backend,
 ) []OrphanFile {
@@ -63,12 +40,8 @@ func abandonedDirCandidates(
 	}
 
 	d := backend.Paths()
-	// The protected sets are the same for every candidate, so normalize them
-	// once rather than once per directory.
 	normRoots := normalizePaths(d, scanRoots)
 	normCategories := normalizePaths(d, categoryPaths)
-	// Keyed like kept, by the spelling the walk produced: case-folding here
-	// would let a surviving case-twin pass for the deleted orphan.
 	deletedPaths := make(map[string]struct{}, len(deleted))
 	for i := range deleted {
 		deletedPaths[deleted[i].Path] = struct{}{}
@@ -85,7 +58,7 @@ func abandonedDirCandidates(
 		if slices.Contains(normRoots, normDir) {
 			continue
 		}
-		if isIgnoredPath(d, dir.Path, ignorePaths) {
+		if protected.ignored(dir.Path) {
 			continue
 		}
 		if isCategoryDestinationNormalized(d, normDir, normCategories) {
@@ -110,9 +83,6 @@ func abandonedDirCandidates(
 	return out
 }
 
-// childrenAllKept reports whether dir can be emptied by removing directories
-// already kept and the orphans the file pass deletes, so a file the run leaves
-// behind, an ignored subtree or a symlink leaves it alone.
 func childrenAllKept(ctx context.Context, dir string, kept, deletedPaths map[string]struct{}, backend fsops.Backend) bool {
 	entries, err := backend.ReadDir(ctx, dir)
 	if err != nil {
@@ -122,7 +92,6 @@ func childrenAllKept(ctx context.Context, dir string, kept, deletedPaths map[str
 
 	d := backend.Paths()
 	for _, entry := range entries {
-		// The walk never reports a symlink, so one can never be in deletedPaths.
 		if entry.IsSymlink {
 			return false
 		}
@@ -140,9 +109,6 @@ func childrenAllKept(ctx context.Context, dir string, kept, deletedPaths map[str
 	return true
 }
 
-// underDeletedPath reports whether dir is, or sits inside, a path the file pass
-// removes. Only a disc unit is a directory-shaped orphan, and the file pass
-// removes the whole unit, so nothing below it is left for the directory pass.
 func underDeletedPath(d fsops.PathDialect, dir string, deletedPaths map[string]struct{}) bool {
 	for {
 		if _, gone := deletedPaths[dir]; gone {
@@ -156,7 +122,6 @@ func underDeletedPath(d fsops.PathDialect, dir string, deletedPaths map[string]s
 	}
 }
 
-// normalizePaths normalizes a whole list once, for repeated membership tests.
 func normalizePaths(d fsops.PathDialect, paths []string) []string {
 	normalized := make([]string, len(paths))
 	for i, p := range paths {
@@ -165,9 +130,6 @@ func normalizePaths(d fsops.PathDialect, paths []string) []string {
 	return normalized
 }
 
-// isCategoryDestinationNormalized reports whether normPath is a category
-// destination or holds one below it. Both stay: qBittorrent will save into them
-// again. Callers normalize once and test many paths against the same set.
 func isCategoryDestinationNormalized(d fsops.PathDialect, normPath string, normCategories []string) bool {
 	for _, nCategory := range normCategories {
 		if normPath == nCategory || isPathUnderNormalized(d, nCategory, normPath) {
@@ -175,4 +137,72 @@ func isCategoryDestinationNormalized(d fsops.PathDialect, normPath string, normC
 		}
 	}
 	return false
+}
+
+func torrentDirs(d fsops.PathDialect, files []string, fileDirs map[string]struct{}, saveRoots ...string) []string {
+	seen := make(map[string]struct{})
+	var dirs []string
+	for _, file := range files {
+		dir := d.Dir(file)
+		if _, onDisk := fileDirs[dir]; onDisk {
+			continue
+		}
+		dirs = addUpToRoot(d, dir, seen, dirs)
+	}
+	for _, root := range saveRoots {
+		dirs = addUpToRoot(d, root, seen, dirs)
+	}
+	return dirs
+}
+
+func reachedDirs(d fsops.PathDialect, result *buildFileMapResult, fileDirs map[string]struct{}) []string {
+	return torrentDirs(d, result.torrentPaths, fileDirs, slices.Concat(result.metadataRoots, result.skippedRoots)...)
+}
+
+func addUpToRoot(d fsops.PathDialect, dir string, seen map[string]struct{}, added []string) []string {
+	for {
+		if _, ok := seen[dir]; ok {
+			return added
+		}
+		seen[dir] = struct{}{}
+		added = append(added, dir)
+		parent := d.Dir(dir)
+		if parent == dir {
+			return added
+		}
+		dir = parent
+	}
+}
+
+func dropDirsTorrentsReach(ctx context.Context, dirs []OrphanFile, reached *inUseIDs, backend fsops.Backend) []OrphanFile {
+	paths := make([]string, len(dirs))
+	for i := range dirs {
+		paths[i] = dirs[i].Path
+	}
+	infos, errs := fsops.LstatAll(ctx, backend, paths)
+
+	d := backend.Paths()
+	kept := make(map[string]struct{})
+	for i, p := range paths {
+		err := errs[i]
+		if err == nil {
+			var ok bool
+			if ok, err = reached.reaches(infos[i]); err == nil && !ok {
+				continue
+			}
+		}
+		log.Debug().Err(err).Str("dir", p).Msg("orphanscan: a torrent may use this directory under another path, not treating it as abandoned")
+		addUpToRoot(d, p, kept, nil)
+	}
+	if len(kept) == 0 {
+		return dirs
+	}
+
+	out := make([]OrphanFile, 0, len(dirs))
+	for _, dir := range dirs {
+		if _, ok := kept[dir.Path]; !ok {
+			out = append(out, dir)
+		}
+	}
+	return out
 }

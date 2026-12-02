@@ -3,76 +3,69 @@
   "card": {
     "status": {
       "disabled": "Disabled",
-      "enabled": "Enabled",
       "connected": "Connected",
       "disconnected": "Disconnected"
     },
     "tooltips": {
-      "disableInstance": "Disable instance",
-      "enableInstance": "Enable instance",
       "moveUp": "Move up",
       "moveDown": "Move down"
     },
     "actions": {
-      "edit": "Edit",
-      "testConnection": "Test Connection",
-      "delete": "Delete"
-    },
-    "labels": {
-      "username": "Username:",
-      "basicAuth": "Basic Auth:",
-      "tlsVerification": "TLS Verification:",
-      "tlsSkipped": "Skipped",
-      "tlsStrict": "Strict",
-      "localFileAccess": "Local File Access:",
-      "testingConnection": "Testing connection..."
+      "testConnection": "Test connection",
+      "delete": "Delete",
+      "changeIcon": "Change icon"
     },
     "deleteDialog": {
-      "title": "Delete Instance",
+      "title": "Delete instance",
       "description": "Are you sure you want to delete \"{{name}}\"? This action cannot be undone.",
       "cancel": "Cancel",
       "confirm": "Delete"
     },
     "toast": {
-      "instanceDisabledTitle": "Instance Disabled",
-      "testDisabledDescription": "Enable the instance before testing the connection.",
-      "testSuccessTitle": "Test Connection Successful",
+      "instanceDisabledTitle": "Instance disabled",
+      "testSuccessTitle": "Connection test passed",
       "testSuccessDescription": "Successfully connected to qBittorrent instance",
-      "testFailedTitle": "Test Connection Failed",
+      "testFailedTitle": "Connection test failed",
       "testFailedDescription": "Could not connect to qBittorrent instance",
       "connectionFailed": "Connection failed",
-      "instanceEnabledTitle": "Instance Enabled",
+      "instanceEnabledTitle": "Instance enabled",
       "instanceEnabledDescription": "qui will resume connecting to this qBittorrent instance.",
       "instanceDisabledDescription": "qui will stop attempting to reach this qBittorrent instance.",
-      "statusUpdateFailedTitle": "Status Update Failed",
+      "statusUpdateFailedTitle": "Status update failed",
       "statusUpdateFailedDescription": "Failed to update instance status",
-      "instanceDeletedTitle": "Instance Deleted",
+      "instanceDeletedTitle": "Instance deleted",
       "instanceDeletedDescription": "Successfully deleted \"{{name}}\"",
-      "deleteFailedTitle": "Delete Failed",
+      "deleteFailedTitle": "Delete failed",
       "deleteFailedDescription": "Failed to delete instance"
     }
   },
   "errorDisplay": {
-    "passwordRequired": "Password Required",
+    "passwordRequired": "Password required",
     "decryptionDescription": "Unable to decrypt saved password. This usually happens when the session secret has changed.",
-    "reenterPassword": "Re-enter Password",
-    "recentErrors": "Recent Errors ({{count}})"
+    "reenterPassword": "Re-enter password",
+    "recentErrors": "Recent errors ({{count}})",
+    "errorTypes": {
+      "connection": "Connection",
+      "authentication": "Authentication",
+      "ban": "Ban",
+      "api": "API"
+    }
   },
   "form": {
     "labels": {
-      "instanceName": "Instance Name",
+      "instanceName": "Name",
       "url": "URL",
-      "skipTlsVerification": "Skip TLS Certificate Verification",
+      "skipTlsVerification": "Skip TLS certificate check",
       "skipTlsDescription": "Allow connections to qBittorrent instances that use self-signed or otherwise untrusted certificates.",
-      "localFilesystemAccess": "Local Filesystem Access",
+      "localFilesystemAccess": "Local file access",
       "localFilesystemDescription": "Enable if qui can access this instance's download paths (required for hardlink detection in automations).",
       "username": "Username",
       "password": "Password",
-      "httpBasicAuth": "HTTP Basic Authentication",
+      "httpBasicAuth": "HTTP basic auth",
       "httpBasicAuthDescription": "Enable if your qBittorrent is behind a reverse proxy with Basic Auth",
-      "basicAuthUsername": "Basic Auth Username",
-      "basicAuthPassword": "Basic Auth Password",
-      "authType": "Authentication Type",
+      "basicAuthUsername": "Basic auth username",
+      "basicAuthPassword": "Basic auth password",
+      "authType": "Authentication",
       "authTypeDescription": "Select how qui should authenticate to qBittorrent."
     },
     "placeholders": {
@@ -88,36 +81,38 @@
     },
     "validation": {
       "nameRequired": "Instance name is required",
-      "basicAuthPasswordRequired": "Basic auth password is required when basic auth is enabled"
+      "basicAuthPasswordRequired": "Basic auth password is required when basic auth is enabled",
+      "usernameRequired": "Username is required",
+      "passwordRequired": "Password is required",
+      "apiKeyRequired": "API key is required"
     },
     "buttons": {
-      "saving": "Saving...",
-      "updateInstance": "Update Instance",
-      "addInstance": "Add Instance",
-      "cancel": "Cancel"
+      "updateInstance": "Update instance",
+      "addInstance": "Add instance"
     },
     "toast": {
-      "missingCredentialsTitle": "Missing Credentials",
-      "instanceUpdatedTitle": "Instance Updated",
+      "instanceUpdatedTitle": "Instance updated",
       "instanceUpdatedDescription": "Instance updated successfully. Connection testing in background...",
-      "updateFailedTitle": "Update Failed",
       "updateFailedDescription": "Failed to update instance",
-      "instanceCreatedTitle": "Instance Created",
+      "instanceCreatedTitle": "Instance created",
       "instanceCreatedDescription": "Instance created successfully. Connection testing in background...",
-      "createFailedTitle": "Create Failed",
       "createFailedDescription": "Failed to create instance"
     },
     "authType": {
       "none": "None",
-      "usernamePassword": "Username and Password",
-      "apiKey": "API Key"
-    }
+      "usernamePassword": "Username and password",
+      "apiKey": "API key"
+    },
+    "sshAfterSave": "SSH access to the instance's files is set up in the instance's settings after you save.",
+    "addTitle": "Add instance",
+    "addDescription": "Configure a new qBittorrent instance",
+    "editTitle": "Edit instance"
   },
   "settingsButton": {
     "tooltip": "Instance Settings"
   },
   "passwordBanner": {
-    "title": "Password Issues Detected",
+    "title": "Password issues detected",
     "description": "Some instances cannot decrypt their saved passwords, likely due to a configuration change. Check the affected instances below to resolve this issue."
   },
   "preferences": {
@@ -150,7 +145,8 @@
         "downloads": "Downloads",
         "bittorrent": "BitTorrent",
         "rss": "RSS",
-        "webui": "WebUI"
+        "webui": "WebUI",
+        "ssh": "SSH"
       },
       "sections": {
         "instanceConfig": {
@@ -162,6 +158,10 @@
         },
         "seedingLimits": {
           "title": "Seeding Limits"
+        },
+        "ssh": {
+          "title": "SSH Access",
+          "description": "Reach this instance's files over SSH when qui and qBittorrent run on different machines"
         }
       }
     },
@@ -472,6 +472,7 @@
       "activeCount": "{{enabled}}/{{total}} active",
       "today": "{{count}} today",
       "failed": "{{count}} failed",
+      "outcomeFailed": "Failed",
       "failedToLoadRules": "Failed to load rules",
       "checkConnection": "Check connection to the instance.",
       "loadingRules": "Loading rules...",
@@ -479,11 +480,10 @@
       "addFirstRule": "Add your first rule",
       "import": "Import",
       "addRule": "Add rule",
-      "events": "{{count}} events",
-      "eventsFiltered": "{{filtered}} of {{total}}",
-      "all": "All",
+      "outcomeFilter": "Outcome filter",
       "success": "Success",
       "errors": "Errors",
+      "refresh": "Refresh",
       "clearActivityTitle": "Clear Activity History",
       "clearActivityDescription": "Delete activity history older than the selected period.\nThis action cannot be undone.",
       "keepActivityLabel": "Keep activity from the last:",
@@ -494,7 +494,7 @@
       "thirtyDays": "30 days",
       "deleteAll": "Delete all",
       "cancel": "Cancel",
-      "filterPlaceholder": "Filter by name, hash, or rule...",
+      "filterPlaceholder": "Name, hash or rule",
       "failedToLoadActivity": "Failed to load activity",
       "loadingActivity": "Loading activity...",
       "noMatchingEvents": "No matching events found.",
@@ -505,10 +505,13 @@
       "dryRun": "Dry run",
       "removed": "Removed",
       "executed": "Executed",
-      "copyHash": "Copy hash",
       "original": "Original: {{domain}}",
       "programLabel": "Program: {{name}}",
       "ruleLabel": "Rule: {{name}}",
+      "waitEndedCauses": {
+        "stopped": "Stopped: {{count}}",
+        "trackerWorks": "Tracker works again or trackers edited: {{count}}"
+      },
       "trackers": "{{count}} tracker",
       "trackers_other": "{{count}} trackers",
       "limit": "Limit",
@@ -556,7 +559,12 @@
         "move": "Move",
         "externalProgram": "External program",
         "dryRun": "Dry-run",
-        "exportToInstance": "Export to instance"
+        "exportToInstance": "Export to instance",
+        "transferToInstance": "Transfer to instance",
+        "ruleSkipped": "Rule not run",
+        "deleteWaiting": "Waiting to delete",
+        "unregisteredWaitStarted": "Wait started",
+        "unregisteredWaitEnded": "Wait ended"
       },
       "shareLimit": {
         "global": "Global",
@@ -609,7 +617,13 @@
         "exportedDryRun_one": "{{count}} torrent would be exported",
         "exportedDryRun_other": "{{count}} torrents would be exported",
         "exportFailed_one": "{{count}} torrent failed to export",
-        "exportFailed_other": "{{count}} torrents failed to export"
+        "exportFailed_other": "{{count}} torrents failed to export",
+        "transferredDryRun_one": "{{count}} torrent would be transferred",
+        "transferredDryRun_other": "{{count}} torrents would be transferred",
+        "deleteWaiting_one": "{{count}} torrent would wait to be deleted",
+        "deleteWaiting_other": "{{count}} torrents would wait to be deleted",
+        "torrents_one": "{{count}} torrent",
+        "torrents_other": "{{count}} torrents"
       },
       "deleteDialog": {
         "title": "Delete Rule",
@@ -617,6 +631,7 @@
         "cancel": "Cancel",
         "delete": "Delete"
       },
+      "enableTagRule": "Enable Tag Rule",
       "enableDeleteRule": "Enable Delete Rule",
       "enableCategoryRule": "Enable Category Rule → {{category}}",
       "enableRuleImmediately": "Confirming will enable this rule immediately.",
@@ -665,10 +680,30 @@
         "exportedTorrents": "Exported {{count}} torrents to CSV",
         "exportFailed": "Failed to export preview",
         "deletedActivityEntries": "Deleted {{count}} activity entries",
-        "deleteActivityFailed": "Failed to delete activity",
-        "hashCopied": "Hash copied"
+        "deleteActivityFailed": "Failed to delete activity"
       },
-      "exported": "Exported"
+      "exported": "Exported",
+      "transferStarted": "Started",
+      "skipped": "Skipped"
+    },
+    "runWorkflowNow": {
+      "action": "Run now",
+      "title": "Run \"{{name}}\" now?",
+      "description": "qui runs the saved workflow one time now and applies its actions to the matching torrents. It also runs when the workflow is disabled.",
+      "dryRunDescription": "This workflow is set to dry-run, so qui only records what it would do. No torrent changes.",
+      "actions": "Actions",
+      "cancel": "Cancel",
+      "confirm": "Run now",
+      "toast": {
+        "running": "Running \"{{name}}\"…",
+        "completed": "Run completed for \"{{name}}\"",
+        "noChanges": "Run completed for \"{{name}}\". No torrent needed a change.",
+        "completedWithErrors": "Run completed for \"{{name}}\" with errors. See the activity log.",
+        "dryRunCompleted": "Dry-run completed for \"{{name}}\"",
+        "inProgress": "A run is in progress. Try again in a moment.",
+        "failed": "Failed to run the workflow",
+        "skipped": "\"{{name}}\" did not run. See the activity log."
+      }
     },
     "workflowPreview": {
       "loadingPreview": "Loading preview. This might take a while...",
@@ -705,17 +740,29 @@
       "exportCSV": "Export CSV",
       "saveWithoutPreview": "Save without preview",
       "previewFailed": "Preview failed: {{error}}",
-      "skipPreviewHint": "The rule still acts on every matching torrent on its next run. You can save without waiting for the preview."
+      "skipPreviewHint": "The rule still acts on every matching torrent on its next run. You can save without waiting for the preview.",
+      "deletes": "Deletes",
+      "deletesNow": "Now",
+      "waitsUntil": "After {{time}}",
+      "waitsForTracker": "When the tracker answers unregistered"
+    },
+    "pendingDeletes": {
+      "count_one": "{{count}} waiting",
+      "count_other": "{{count}} waiting",
+      "title": "Waiting to delete: {{name}}",
+      "description": "This rule deletes each torrent when its time is up, unless a tracker works again or the torrent is stopped.",
+      "message": "Tracker message",
+      "unregisteredSince": "Unregistered since",
+      "nextRun": "On the next run",
+      "empty": "No torrents wait for this rule."
     },
     "orphanScanOverview": {
       "title": "Orphan Scan",
       "noInstancesDescription": "No instances configured. Add one in Settings to use this service.",
-      "tooltip": "Finds files on disk that are not associated with any torrent in qBittorrent.\nRequires local filesystem access to be enabled for each instance.",
+      "tooltip": "Finds files on disk that are not associated with any torrent in qBittorrent.\nNeeds access to each instance's files. Enable Local Filesystem Access, or set up SSH access, in instance settings.",
       "description": "Scans download directories and identifies orphan files for cleanup.",
-      "noLocalAccess": "No Local Access",
-      "noLocalAccessTooltip": "qui and qBittorrent must run on the same machine. Enable \"Local Filesystem Access\" in instance settings to use orphan scanning.",
-      "remoteLimits": "Deletion and auto-cleanup do not run on remote instances yet.",
-      "remoteNoIdentity": "qui also cannot tell when two paths are the same file, so a file reachable at a second path, such as through a bind mount, can be listed even when a torrent uses it.",
+      "remoteLimits": "Deletion and auto-cleanup on a remote instance need file identity, which qui reads only when the server lets it run GNU find and stat.",
+      "remoteNoIdentity": "This remote instance does not let qui run them, so qui cannot tell when two paths are the same file, and a file reachable at a second path, such as through a bind mount, can be listed even when a torrent uses it. Scans here can be previewed and exported, but not deleted.",
       "on": "On",
       "off": "Off",
       "summaryGrace": "Grace {{grace}}min",
@@ -727,7 +774,7 @@
       "cancel": "Cancel",
       "autoCleanupEnabled": "Auto-cleanup enabled (≤{{max}} files)",
       "autoCleanupDisabled": "Auto-cleanup disabled",
-      "autoCleanupRemote": "No auto-cleanup on remote instances",
+      "autoCleanupRemote": "No auto-cleanup on this remote instance",
       "pathsIgnored_one": " · {{count}} path ignored",
       "pathsIgnored_other": " · {{count}} paths ignored",
       "scanNow": "Scan Now",
@@ -739,6 +786,8 @@
       "viewPreview": "View Preview",
       "recentScans": "Recent Scans",
       "scannedPaths": "Selected scan paths ({{total}})",
+      "scanPathsLoading": "Loading scan paths...",
+      "scanPathsLoadFailed": "Failed to load scan paths",
       "zeroOrphans": "0 orphans",
       "deletedStats": "{{deleted}} deleted · {{size}}",
       "deletedFiles_one": "{{count}} file",
@@ -748,7 +797,6 @@
       "deletedSeparator": ", ",
       "partialFailure": "Partial failure - check recent scans",
       "partialFailureExpand": "Partial failure - expand for details",
-      "copiedToClipboard": "Copied to clipboard",
       "noScansYet": "No scans run yet. Click \"Scan Now\" to find orphans.",
       "statusClean": "Clean",
       "statusPartial": "Partial scan",
@@ -768,7 +816,11 @@
         "scanStartFailed": "Failed to start scan",
         "scanCanceled": "Scan canceled",
         "cancelFailed": "Failed to cancel"
-      }
+      },
+      "errorMessage": "Error message",
+      "scanPaths": "Scan paths",
+      "noFilesystemAccess": "No filesystem access",
+      "noFilesystemAccessTooltip": "Orphan scanning needs access to this instance's files. Enable Local Filesystem Access, or set up SSH access, in instance settings."
     },
     "orphanScanPreview": {
       "title": "Orphan Preview",
@@ -788,7 +840,8 @@
       "exportCSV": "Export CSV",
       "close": "Close",
       "deleteItems": "Delete",
-      "remoteDeleteUnavailable": "This scan ran on a remote instance, where deleting is not supported yet. Export the list to remove the files on the server yourself.",
+      "remoteDeleteUnavailable": "This scan cannot delete, because the remote instance does not report file identity or the scan could not read it for every file. Export the list to remove the files on the server yourself.",
+      "localDeleteUnavailable": "This scan cannot delete, because the scan could not read file identity for every file (for example, due to unreadable folders or permissions). Export the list or fix folder permissions and run a new scan.",
       "statusLabels": {
         "pending": "Pending",
         "deleted": "Deleted",
@@ -904,10 +957,14 @@
         "saveFailed": "Failed to save settings"
       }
     },
+    "unregisteredDeleteFacts": {
+      "since": "Unregistered since {{time}}",
+      "tracker": "Tracker: {{host}}",
+      "message": "Message: {{message}}"
+    },
     "activityRunDialog": {
       "run": "run",
       "dryRunNote": "Dry run: no changes were applied.",
-      "storedInMemory": "stored temporarily in memory",
       "name": "Name",
       "hash": "Hash",
       "tracker": "Tracker",
@@ -917,10 +974,8 @@
       "ratio": "Ratio",
       "added": "Added",
       "original": "Original: {{domain}}",
-      "hashCopied": "Hash copied",
-      "copyHash": "Copy hash",
       "loading": "Loading...",
-      "notAvailable": "Run details not available (in-memory only).",
+      "noActivityTorrents": "No torrent list was saved for this entry.",
       "failedToLoad": "Failed to load run details.",
       "noTorrents": "No torrents recorded for this run.",
       "torrentCount": "{{count}} torrent",
@@ -946,7 +1001,12 @@
         "external_program": "External program",
         "auto_managed": "Auto managed",
         "dry_run_no_match": "Dry-run (no match)",
-        "exported_to_instance": "Export to instance"
+        "exported_to_instance": "Export to instance",
+        "transferred_to_instance": "Transfer to instance",
+        "rule_skipped": "Rule not run",
+        "delete_waiting": "Dry-run (waiting to delete)",
+        "unregistered_wait_started": "Started waiting to delete",
+        "unregistered_wait_ended": "No longer waiting to delete"
       }
     },
     "reannounceOverview": {
@@ -963,17 +1023,15 @@
       "summaryRetry": "Retry {{seconds}}s",
       "summaryMax": "Max {{count}}x",
       "summaryQuick": "Quick",
-      "eventCount": "{{count}} events",
-      "eventCountFiltered": "{{filtered}} of {{total}}",
       "monitoringAllStalled": "Monitoring all stalled torrents",
       "filteredByCategoriesTagsTrackers": "Filtered by categories/tags/trackers",
       "noFiltersConfigured": "No filters configured",
       "configure": "Configure",
       "recentActivity": "Recent Activity",
       "retentionTooltip": "Retains last 100 succeeded, 100 failed, 50 skipped",
-      "showSkipped": "Show skipped",
-      "hideSkipped": "Hide skipped",
+      "outcomeFilter": "Outcome filter",
       "filterPlaceholder": "Filter by name or hash...",
+      "loadMore": "Load more ({{remaining}} remaining)",
       "failedToLoadActivity": "Failed to load activity",
       "checkConnectionToInstance": "Check connection to the instance.",
       "loadingActivity": "Loading activity...",
@@ -982,8 +1040,6 @@
       "tryDifferentSearch": "Try a different search term or clear the filter.",
       "eventsWillAppear": "Events will appear here when stalled torrents are detected.",
       "enableMonitoring": "Enable monitoring to start tracking stalled torrents.",
-      "hashCopied": "Hash copied",
-      "copyHash": "Copy hash",
       "outcomes": {
         "succeeded": "Succeeded",
         "failed": "Failed",
@@ -1125,6 +1181,11 @@
         "skipChecking": "Skip checking",
         "addPaused": "Add paused"
       },
+      "transfer": {
+        "title": "Transfer to instance",
+        "description": "Moves each matching torrent with its files to the target instance, and proves the copy before it removes anything. The Transfers page shows each Transfer.",
+        "remove": "Remove Transfer to instance"
+      },
       "priority": {
         "title": "Torrent Priority",
         "description": "Controls the order in which torrents are processed.",
@@ -1148,10 +1209,12 @@
         "notSupportedForScoreMultiplier": "Not supported for score multipliers"
       },
       "conditionsLabel": "Conditions (optional)",
+      "mixedActionConditions": "Each action in this workflow has its own condition. qui now uses one condition per workflow. If you save, every action gets the condition above. To keep the others, make one workflow for each condition first.",
       "actions": {
         "title": "Action",
         "addAction": "Add action",
         "selectAction": "Select an action...",
+        "runOrderHelp": "Actions run in the order shown. Each action sees the torrent as it was when the run started, so an external program that runs after a move still gets the old save path.",
         "speedLimits": "Speed limits",
         "shareLimits": "Share limits",
         "pause": "Pause",
@@ -1165,7 +1228,8 @@
         "category": "Category",
         "move": "Move",
         "externalProgram": "Run external program",
-        "exportToInstance": "Export to instance"
+        "exportToInstance": "Export to instance",
+        "transferToInstance": "Transfer to instance"
       },
       "option": {
         "noChange": "No change",
@@ -1204,6 +1268,7 @@
         "strategyReplace": "Replace in client",
         "replaceDescription": "Replace mode forces a full client-wide reset of these tags before applying this rule.",
         "managedDescription": "Managed mode keeps tags accurate with diff-based updates; Full sync adds tags to matches and removes them from non-matches.",
+        "includeAffectedCrossSeeds": "Include affected cross-seeds",
         "useTrackerName": "Use tracker name as tag",
         "useDisplayName": "Use display name",
         "aboutDisplayNames": "About display names",
@@ -1239,14 +1304,22 @@
         "includeHardlinkedCopies": "Include hardlinked copies",
         "includeHardlinkedCopiesDescription": "Also delete torrents that share the same underlying files via hardlinks. Only includes hardlinks fully inside qBittorrent; never follows hardlinks outside.",
         "localAccessRequired": "Requires \"Local Filesystem Access\" to be enabled in instance settings.",
-        "remoteNotAvailable": "Not available on remote instances"
+        "remoteNotAvailable": "Not available on remote instances",
+        "wait": "Unregistered for at least",
+        "waitHelp": "The rule deletes a torrent only once it has been unregistered this long. 0 deletes it on the first match.",
+        "rawTrackerHint": "This condition deletes on the first match. Only the Unregistered condition waits before it deletes.",
+        "waitLocked": "To set another time, change the condition to Unregistered.",
+        "waitUnit": "Unregistered time unit"
       },
       "move": {
         "newSavePath": "New save path",
         "placeholder": "e.g., /data/torrents",
         "skipIfCrossSeedsDontMatch": "Skip if cross-seeds don't match the rule's conditions",
         "aboutSkipping": "About skipping move if cross-seeds exist",
-        "skipDescription": "Skips the move if there are any other torrents in the same cross-seed group that do not match the rule's conditions. Otherwise, all cross-seeds will be moved, even if not matched by the rule's conditions."
+        "skipDescription": "Skips the move if there are any other torrents in the same cross-seed group that do not match the rule's conditions. Otherwise, all cross-seeds will be moved, even if not matched by the rule's conditions.",
+        "errors": {
+          "mustBeAbsolute": "Must be an absolute path, for example /data/archive or D:\\Archive."
+        }
       },
       "templateHelp": {
         "absolutePath": "Must be an absolute path. Values go inside it, for example",
@@ -1256,19 +1329,38 @@
       "freeSpace": {
         "title": "Free space source",
         "aria": "About free space source",
-        "description": "Choose where to read free space from. Default uses qBittorrent's reported free space. Use \"Path on server\" to check free space on a specific disk or mount point.",
+        "description": "Choose where to read free space from. Default uses qBittorrent's reported free space. Use \"Path on server\" to check free space on a specific disk or mount point. \"Path on the qBittorrent host\" asks qBittorrent itself and needs qBittorrent 5.3.",
         "selectSource": "Select source",
         "defaultSource": "Default (qBittorrent)",
         "pathSource": "Path on server",
         "pathSourceWindowsUnsupported": "Path on server (not supported on Windows)",
-        "pathSourceLocalAccessRequired": "Path on server (requires Local Access)",
+        "qbitPathSource": "Path on the qBittorrent host",
+        "qbitPathSourceUnsupported": "Path on the qBittorrent host (needs qBittorrent 5.3)",
         "pathPlaceholder": "/mnt/downloads",
         "pathHelp": "Enter the path to check free space on (e.g., a mount point)",
+        "qbitPathHelp": "Enter a path on the qBittorrent host. qBittorrent measures the free space, so qui needs no access to that disk.",
         "errors": {
           "unsupportedWindows": "Path-based free space source is not supported on Windows.",
-          "localAccessRequired": "Path-based free space source requires Local Filesystem Access.",
-          "pathRequired": "Path is required when using \"Path on server\"."
-        }
+          "qbitPathUnsupported": "This instance is older than qBittorrent 5.3 and cannot report free space at a path.",
+          "pathRequired": "Path is required when using \"Path on server\".",
+          "filesystemAccessRequired": "Path-based free space source requires local or SSH filesystem access.",
+          "allowanceRequired": "Enter an allowance above 0.",
+          "allowanceAccessRequired": "The allowance source requires local filesystem access, or SSH access with a shell."
+        },
+        "pathSourceFilesystemAccessRequired": "Path on server (requires local or SSH access)",
+        "allowanceSource": "Allowance on a path",
+        "allowanceSourceWindowsUnsupported": "Allowance on a path (not supported on Windows)",
+        "allowanceSourceAccessRequired": "Allowance on a path (requires local access, or SSH access with a shell)",
+        "allowanceLabel": "Allowance",
+        "allowancePathLabel": "Folder to measure",
+        "allowanceUnitAria": "Allowance unit",
+        "allowanceHelp": "Enter the space that your plan allows, in the unit that your provider uses. qui subtracts the size of the files under the path. Most providers count in steps of 1000 ({{decimalUnit}}), not 1024 ({{binaryUnit}}): the two differ by about 9%.",
+        "allowanceUnits": {
+          "MB": "MB",
+          "GB": "GB",
+          "TB": "TB"
+        },
+        "allowancePathHelp": "For example, your home directory"
       },
       "grouping": {
         "title": "Grouped condition groups",
@@ -1334,7 +1426,9 @@
         "state": "State",
         "addedOn": "Added On",
         "path": "Path",
-        "score": "Score"
+        "score": "Score",
+        "deletes": "Deletes",
+        "deletesNow": "Now"
       },
       "footer": {
         "enabled": "Enabled",
@@ -1345,24 +1439,27 @@
       "preview": {
         "confirmDeleteRule": "Confirm Delete Rule",
         "previewDeleteRule": "Preview Delete Rule",
+        "confirmTagChange": "Confirm Tag Changes",
         "confirmCategoryChange": "Confirm Category Change → {{category}}",
         "deleteEnabledSummary": "This rule will affect {{count}} torrent that currently match.",
         "deleteEnabledSummary_other": "This rule will affect {{count}} torrents that currently match.",
         "deleteDisabledSummary": "{{count}} torrent would match this rule if enabled.",
         "deleteDisabledSummary_other": "{{count}} torrents would match this rule if enabled.",
+        "tagPrefix": "This rule will update tags on",
         "categoryPrefix": "This rule will move",
         "torrents": "{{count}} torrent",
         "torrents_other": "{{count}} torrents",
         "and": "and",
         "crossSeeds": "{{count}} cross-seed",
         "crossSeeds_other": "{{count}} cross-seeds",
-        "toCategory": "to category"
+        "toCategory": "to category",
+        "waitingSummary_one": "{{count}} torrent has not been unregistered long enough, so this rule does not delete it yet.",
+        "waitingSummary_other": "{{count}} torrents have not been unregistered long enough, so this rule does not delete them yet."
       },
       "enableDryRunPrompt": {
         "title": "Enable dry run?",
         "description": "Dry run simulates all actions without changing anything. You can review affected torrents in the activity log.",
-        "enableWithout": "Enable without dry run",
-        "enableWith": "Enable with dry run"
+        "saveAndEnable": "Save and enable"
       },
       "customGroup": {
         "title": "Add custom group",
@@ -1411,7 +1508,10 @@
           "moved": "Move",
           "externalProgram": "External program",
           "noMatches": "No matches",
-          "exportedToInstance": "Export to instance"
+          "exportedToInstance": "Export to instance",
+          "transferredToInstance": "Transfer to instance",
+          "ruleSkipped": "Rule not run",
+          "deleteWaiting": "Waiting to delete"
         },
         "actionFallback": "Unknown action ({{action}})",
         "summary": {
@@ -1430,7 +1530,9 @@
           "noMatches": "No torrents matched this dry-run",
           "impacted": "{{count}} torrent impacted",
           "impacted_other": "{{count}} torrents impacted",
-          "completed": "Dry-run completed"
+          "completed": "Dry-run completed",
+          "deleteWaiting_one": "{{count}} torrent would wait to be deleted",
+          "deleteWaiting_other": "{{count}} torrents would wait to be deleted"
         }
       },
       "toast": {
@@ -1456,8 +1558,8 @@
         "switchedDeleteModeForFreeSpace": "Switched to \"Remove with files\" because Free Space condition requires actual disk space to be freed",
         "switchedIntervalForFreeSpace": "Switched to 5 minute interval because Free Space deletes have a ~5 minute cooldown",
         "pathSourceUnsupportedWindows": "Path-based free space source is not supported on Windows. Switched to qBittorrent default.",
+        "qbitPathSourceUnsupported": "This instance cannot report free space at a path. Switched to the default source.",
         "switchFreeSpaceSourceDefault": "Switch Free space source to Default (qBittorrent)",
-        "enableLocalAccessOrDefault": "Enable Local Filesystem Access in instance settings, or use Default (qBittorrent)",
         "enterPathOrDefault": "Enter a path or switch Free space source back to Default (qBittorrent)",
         "addScoreRule": "Add at least one score rule for Score sorting",
         "fieldMultiplierInvalid": "Field multiplier must be a valid number",
@@ -1474,7 +1576,8 @@
         "groupIdInvalid": "Group ID must contain only alphanumeric characters and underscores",
         "selectGroupKey": "Select at least one key",
         "groupExists": "A group with this ID already exists",
-        "customGroupAdded": "Custom group added"
+        "customGroupAdded": "Custom group added",
+        "setUpFilesystemAccessOrDefault": "Set up local or SSH filesystem access in instance settings, or use Default (qBittorrent)"
       },
       "trackerMatchInclude": "Include",
       "trackerMatchExclude": "Exclude"
@@ -1723,7 +1826,94 @@
       "saveFailed": "Failed to save the preferences",
       "testEmailQueued": "qBittorrent queued the test email",
       "testEmailQueuedDescription": "qBittorrent uses the saved settings. Check your inbox, and check the qBittorrent log for errors.",
-      "testEmailFailed": "Failed to send the test email"
+      "testEmailFailed": "Failed to send the test email",
+      "held": "A Transfer or a Share uses a torrent with Auto TMM on this instance, and a new default save path or download path would move it or turn off its Auto TMM. Save again after the Transfer or the Share ends."
+    },
+    "ssh": {
+      "localWins": "Local Filesystem Access is on, so qui reads this instance's files locally and does not use these SSH settings.",
+      "labels": {
+        "host": "SSH host",
+        "hostDescription": "Hostname or IP address of the machine that holds this instance's files, without a scheme or port. Changing the host or port drops the pinned host key, so the next test is a first contact again.",
+        "port": "Port",
+        "username": "Username",
+        "privateKey": "Private key",
+        "privateKeyDescription": "An OpenSSH private key without a passphrase. qui stores it encrypted and never shows it again. It is needed again when the host, port or username changes."
+      },
+      "placeholders": {
+        "host": "seedbox.example.com",
+        "privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "privateKeyStored": "A key is stored. Paste a new one to replace it."
+      },
+      "validation": {
+        "hostRequired": "SSH host is required",
+        "portRange": "Port must be between 1 and 65535",
+        "usernameRequired": "Username is required",
+        "keyRequired": "The private key is needed when the host, port or username changes"
+      },
+      "buttons": {
+        "save": "Save SSH settings",
+        "clear": "Remove SSH access",
+        "test": "Test connection",
+        "testing": "Testing...",
+        "confirm": "Confirm host key",
+        "replace": "Replace host key"
+      },
+      "test": {
+        "title": "Connection",
+        "pinnedAtRest": "Host key pinned. Test the connection to see what the host allows.",
+        "unpinnedAtRest": "No host key pinned yet. Test the connection to confirm the host's fingerprint.",
+        "saveFirst": "Save the changes first. A test runs against the stored credentials."
+      },
+      "status": {
+        "unpinned": {
+          "title": "First contact",
+          "text": "Compare this fingerprint with the host's before you confirm it. Later connections refuse any other key."
+        },
+        "pinned": {
+          "title": "Host key pinned"
+        },
+        "mismatch": {
+          "title": "Host key changed",
+          "text": "The host presented a different key than the pinned one. Replace the pin only if you expect the change, for example after the server was reinstalled."
+        },
+        "pinUnreadable": {
+          "title": "Pinned key unreadable",
+          "text": "The stored pin cannot be decrypted, usually because qui's encryption key changed. Replace it to continue.",
+          "noKey": "The host did not answer, so there is no key to replace it with."
+        },
+        "error": {
+          "title": "Connection failed"
+        }
+      },
+      "fingerprint": {
+        "label": "Fingerprint",
+        "pinned": "Pinned",
+        "presented": "Presented"
+      },
+      "probes": {
+        "tier": "Tier: {{tier}}",
+        "tierSftp": "SFTP",
+        "tierExec": "SFTP + commands",
+        "tierHint": "Commands need a POSIX shell with GNU find and stat on the host. Without them qui uses SFTP only and cannot read file identity.",
+        "sftp": "SFTP",
+        "statvfs": "Free space (statvfs)",
+        "hardlink": "Hardlinks (hardlink@openssh.com)",
+        "limits": "Limits extension",
+        "exec": "Commands",
+        "gnuUserland": "GNU find and stat",
+        "yes": "Available",
+        "no": "Not available"
+      },
+      "replaceDialog": {
+        "title": "Replace the pinned host key?",
+        "description": "qui will trust the presented key for this host from now on and refuse the pinned one.",
+        "cancel": "Cancel",
+        "confirm": "Replace"
+      },
+      "toast": {
+        "saved": "SSH settings saved",
+        "cleared": "SSH access removed"
+      }
     }
   },
   "backups": {
@@ -1770,11 +1960,9 @@
       "lastBackup": "Last backup",
       "loading": "Loading...",
       "progress": "{{current}} of {{total}} torrents ({{percentage}}%)",
-      "status": "Status: {{status}}",
       "noBackupsYet": "No backups yet",
       "nextScheduledBackup": "Next scheduled backup",
       "loadingSchedule": "Loading schedule...",
-      "instance": "Instance",
       "automaticBackupsOff": "Automatic backups are turned off for this instance.",
       "enableCadenceToSchedule": "Enable at least one automatic cadence to schedule backups.",
       "currentlyRunning": "Backup is currently running.",
@@ -1798,6 +1986,7 @@
       "schedule": {
         "title": "Automatic cadences",
         "description": "Hourly, daily, weekly, and monthly runs start after the previous backup finishes and their interval has elapsed. Leave them all off if you only trigger backups manually.",
+        "keep": "Keep",
         "hourly": "Hourly",
         "hourlyDescription": "How many hourly snapshots to keep before older ones are pruned.",
         "hourlyTooltip": "Runs roughly once per hour when backups are enabled and at least an hour has passed since the last run.",
@@ -1816,8 +2005,7 @@
         "saveChanges": "Save changes",
         "saveAll": "Save changes to all instances",
         "requiresCadence": "Select at least one cadence (hourly, daily, weekly, or monthly) before saving.",
-        "waitForCapabilities": "Wait for instance capability checks to finish before saving to all instances.",
-        "changesApplyImmediately": "Changes apply to future backups as soon as you save."
+        "waitForCapabilities": "Wait for instance capability checks to finish before saving to all instances."
       }
     },
     "restore": {
@@ -1974,6 +2162,126 @@
       "failedToDeleteBackup": "Failed to delete backup run",
       "allBackupsDeleted": "Deleted all backups",
       "failedToDeleteBackups": "Failed to delete backups"
+    }
+  },
+  "access": {
+    "local": "Local files",
+    "remote": "Files over SSH",
+    "none": "No file access",
+    "limits": {
+      "noIdentity": "No file identity: qui cannot tell when two paths are the same file. Orphan scan cannot delete here, and an existing hardlink target stops a hardlink add.",
+      "noReflinks": "No reflinks on a remote instance.",
+      "noHardlinkExtension": "No hardlinks: the server does not advertise hardlink@openssh.com. A cross-seed hardlink add fails here, or adds in regular mode when \"Fallback to regular mode on error\" is on."
+    }
+  },
+  "deleteHistory": {
+    "label": "Also delete its transfer history",
+    "description": "Without this, qui keeps the history under the name of the instance.",
+    "failed": "The instance is deleted, but qui could not delete all of its history. Look in Settings > Statistics, and delete the rest there."
+  },
+  "list": {
+    "label": "Instances",
+    "emptyTitle": "No instances yet",
+    "emptyDescription": "Add a qBittorrent client so qui can manage its torrents.",
+    "tlsSkipped": "TLS check off",
+    "reorderFailed": "Could not reorder the instances"
+  },
+  "publicPeerAddress": {
+    "label": "Public peer address",
+    "noResolvedAddress": "qui cannot work out an address yet",
+    "description": "The address and port at which other BitTorrent clients reach this qBittorrent, for Transfers and Shares. Leave it empty to use the address that qui works out from qBittorrent at each use. Set it when qBittorrent runs in Docker or behind NAT."
+  },
+  "mark": {
+    "picker": {
+      "title": "Icon for {{name}}",
+      "previewCollapsed": "Collapsed sidebar",
+      "previewElsewhere": "Everywhere else",
+      "automatic": "Automatic",
+      "letters": "Letters",
+      "color": "Color",
+      "colorCurrent": "Color · {{color}}",
+      "reset": "Reset to default",
+      "description": "Pick one: Automatic, letters (collapsed sidebar only), or an icon.",
+      "iconHeading": "Icon",
+      "arrowHint": "Use the arrow keys to move between icons."
+    },
+    "colors": {
+      "none": "No color",
+      "sky": "Sky",
+      "violet": "Violet",
+      "pink": "Pink",
+      "orange": "Orange",
+      "amber": "Amber",
+      "lime": "Lime",
+      "emerald": "Emerald",
+      "teal": "Teal"
+    },
+    "iconGroups": {
+      "servers": "Servers",
+      "hardware": "Hardware",
+      "places": "Places",
+      "media": "Media",
+      "nature": "Nature",
+      "symbols": "Symbols",
+      "objects": "Objects"
+    },
+    "icons": {
+      "server": "Server",
+      "nas": "NAS",
+      "tower": "Tower PC",
+      "homeServer": "Home server",
+      "seedbox": "Seedbox",
+      "container": "Container",
+      "cloud": "Cloud",
+      "cloudDownload": "Cloud download",
+      "hardDrive": "Hard drive",
+      "driveDownload": "Download drive",
+      "database": "Database",
+      "cpu": "Processor",
+      "memory": "Memory",
+      "router": "Router",
+      "monitor": "Monitor",
+      "laptop": "Laptop",
+      "house": "House",
+      "building": "Building",
+      "warehouse": "Warehouse",
+      "globe": "Globe",
+      "mapPin": "Map pin",
+      "flag": "Flag",
+      "mountain": "Mountain",
+      "tent": "Tent",
+      "film": "Film",
+      "tv": "TV",
+      "music": "Music",
+      "podcast": "Podcast",
+      "book": "Book",
+      "audiobook": "Audiobook",
+      "gamepad": "Gamepad",
+      "image": "Image",
+      "cat": "Cat",
+      "dog": "Dog",
+      "bird": "Bird",
+      "fish": "Fish",
+      "rabbit": "Rabbit",
+      "turtle": "Turtle",
+      "bug": "Bug",
+      "leaf": "Leaf",
+      "star": "Star",
+      "heart": "Heart",
+      "flame": "Flame",
+      "zap": "Lightning",
+      "rocket": "Rocket",
+      "crown": "Crown",
+      "shield": "Shield",
+      "ghost": "Ghost",
+      "box": "Box",
+      "archive": "Archive",
+      "software": "Software",
+      "disc": "Disc",
+      "layers": "Layers",
+      "anchor": "Anchor",
+      "magnet": "Magnet",
+      "satellite": "Satellite"
     }
   }
 }

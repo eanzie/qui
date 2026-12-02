@@ -5,52 +5,28 @@
 
 import { useCallback, useState } from "react"
 import { api } from "@/lib/api"
-import { getLinuxCategory, getLinuxIsoName } from "@/lib/incognito"
 import { isAllInstancesScope } from "@/lib/instances"
-import { getTorrentTargetInstanceId, type TorrentActionTarget } from "@/lib/torrent-action-targets"
+import { getTorrentTargetInstanceId } from "@/lib/torrent-action-targets"
+import type { ActionTarget } from "@/lib/torrent-selection"
 import type { Torrent, TorrentFilters } from "@/types"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
 interface UseTorrentExporterOptions {
   instanceId: number
-  incognitoMode: boolean
-}
-
-interface ExportSelection {
-  hashes: string[]
-  torrents: Torrent[]
-  isAllSelected: boolean
-  totalSelected: number
-  filters?: TorrentFilters
-  search?: string
-  excludeHashes?: string[]
-  excludeTargets?: TorrentActionTarget[]
-  instanceIds?: number[]
-  sortField?: string
-  sortOrder?: "asc" | "desc"
 }
 
 const TORRENT_ARCHIVE_THRESHOLD = 10
 
-export function useTorrentExporter({ instanceId, incognitoMode }: UseTorrentExporterOptions) {
+export function useTorrentExporter({ instanceId }: UseTorrentExporterOptions) {
   const { t } = useTranslation("torrents")
   const [isExporting, setIsExporting] = useState(false)
 
-  const exportTorrents = useCallback(async (selection: ExportSelection) => {
-    const {
-      hashes,
-      torrents,
-      isAllSelected,
-      totalSelected,
-      filters,
-      search,
-      excludeHashes,
-      excludeTargets,
-      instanceIds,
-      sortField,
-      sortOrder,
-    } = selection
+  const exportTorrents = useCallback(async (target: ActionTarget, sortField?: string, sortOrder?: "asc" | "desc") => {
+    const isAllSelected = target.kind === "selectAll"
+    const { filters, search, excludeHashes, excludeTargets, instanceIds } = isAllSelected ? target.selectAll : {}
+    const hashes = isAllSelected ? [] : target.targets?.map(t => t.hash) ?? target.hashes
+    const torrents = target.previewTorrents
 
     const sanitizedHashes = Array.from(new Set(hashes)).filter(Boolean)
     const excludeSet = new Set(excludeHashes ?? [])
@@ -66,17 +42,21 @@ export function useTorrentExporter({ instanceId, incognitoMode }: UseTorrentExpo
     try {
       let targets: Torrent[]
       if (isAllSelected) {
-        targets = await fetchAllMatchingTorrents({
+        const matching = await fetchAllMatchingTorrents({
           instanceId,
           instanceIds,
           filters,
           search,
           sortField,
           sortOrder,
-          totalSelected,
           excludeSet,
           excludeTargetSet,
         })
+        if (matching === null) {
+          toast.error(t("contextMenu.toast.exportFailed"))
+          return
+        }
+        targets = matching
       } else {
         targets = dedupeTorrents(torrents, sanitizedHashes, instanceId)
       }
@@ -86,24 +66,13 @@ export function useTorrentExporter({ instanceId, incognitoMode }: UseTorrentExpo
         return
       }
 
-      targets = targets.filter(torrent => {
-        const targetInstanceId = getTorrentTargetInstanceId(torrent, instanceId)
-        return !excludeSet.has(torrent.hash) && !excludeTargetSet.has(targetKey(targetInstanceId, torrent.hash))
-      })
-
-      if (targets.length === 0) {
-        toast.info(t("contextMenu.toast.noTorrentsExported"))
-        return
-      }
-
       if (targets.length > TORRENT_ARCHIVE_THRESHOLD) {
         archiveToastId = toast.loading(t("contextMenu.exportTorrents", { count: targets.length }))
         const { blob, filename } = await api.exportTorrentsArchive(targets.map(torrent => ({
           instanceId: getTorrentTargetInstanceId(torrent, instanceId),
           instanceName: (torrent as Torrent & { instanceName?: string }).instanceName ?? "",
           hash: torrent.hash,
-          category: incognitoMode ? getLinuxCategory(torrent.hash) : torrent.category,
-          ...(incognitoMode && { filename: buildDownloadName(torrent.hash, torrent.hash, true) }),
+          category: torrent.category,
         })))
         triggerBrowserDownload(blob, filename || "qui-torrents.zip")
         toast.success(t("creationTasks.toast.downloadStarted"), { id: archiveToastId })
@@ -117,7 +86,7 @@ export function useTorrentExporter({ instanceId, incognitoMode }: UseTorrentExpo
         const targetInstanceId = getTorrentTargetInstanceId(torrent, instanceId)
         const { blob, filename } = await api.exportTorrent(targetInstanceId, torrent.hash)
         const fallbackName = filename || torrent.name || torrent.hash
-        const downloadName = buildDownloadName(torrent.hash, fallbackName, incognitoMode)
+        const downloadName = buildDownloadName(torrent.hash, fallbackName)
         const uniqueName = ensureUniqueFilename(downloadName, filenameCounts)
 
         triggerBrowserDownload(blob, uniqueName)
@@ -139,7 +108,7 @@ export function useTorrentExporter({ instanceId, incognitoMode }: UseTorrentExpo
     } finally {
       setIsExporting(false)
     }
-  }, [incognitoMode, instanceId, t])
+  }, [instanceId, t])
 
   return { exportTorrents, isExporting }
 }
@@ -151,7 +120,6 @@ async function fetchAllMatchingTorrents({
   search,
   sortField,
   sortOrder,
-  totalSelected,
   excludeSet,
   excludeTargetSet,
 }: {
@@ -161,10 +129,9 @@ async function fetchAllMatchingTorrents({
   search?: string
   sortField?: string
   sortOrder?: "asc" | "desc"
-  totalSelected: number
   excludeSet: Set<string>
   excludeTargetSet: Set<string>
-}): Promise<Torrent[]> {
+}): Promise<Torrent[] | null> {
   const results: Torrent[] = []
   const seen = new Set<string>()
   let page = 0
@@ -181,6 +148,9 @@ async function fetchAllMatchingTorrents({
       order: sortOrder,
     }
     const response = allInstances? await api.getCrossInstanceTorrents({ ...params, instanceIds }): await api.getTorrents(instanceId, params)
+    if (response.partialResults) {
+      return null
+    }
 
     const pageTorrents = allInstances? response.crossInstanceTorrents ?? response.cross_instance_torrents ?? []: response.torrents ?? []
 
@@ -191,10 +161,6 @@ async function fetchAllMatchingTorrents({
       }
       seen.add(key)
       results.push(torrent)
-
-      if (totalSelected > 0 && results.length >= totalSelected) {
-        return results
-      }
     }
 
     const hasMoreFlag = response.hasMore
@@ -206,7 +172,6 @@ async function fetchAllMatchingTorrents({
 
     page += 1
 
-    // Safety guard to prevent infinite loops if backend misbehaves
     if (page > 10000) {
       break
     }
@@ -215,9 +180,6 @@ async function fetchAllMatchingTorrents({
   return results
 }
 
-// Identity is instanceId:hash, not hash alone: in the unified view the same
-// infohash can live on several instances (cross-seeds) and each copy is a
-// distinct export target.
 function targetKey(instanceId: number, hash: string): string {
   return `${instanceId}:${hash.toLowerCase()}`
 }
@@ -255,9 +217,8 @@ function triggerBrowserDownload(blob: Blob, filename: string): void {
   URL.revokeObjectURL(objectUrl)
 }
 
-function buildDownloadName(hash: string, fallback: string, incognitoMode: boolean): string {
-  const trimmedFallback = fallback.trim() || hash
-  const baseName = incognitoMode ? getLinuxIsoName(hash).replace(/\.iso$/i, "") : trimmedFallback
+function buildDownloadName(hash: string, fallback: string): string {
+  const baseName = fallback.trim() || hash
   if (baseName.toLowerCase().endsWith(".torrent")) {
     return baseName
   }

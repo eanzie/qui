@@ -5,34 +5,51 @@
 
 import type { QBittorrentAppInfo } from "./app"
 import type { InstanceError } from "./instances"
+import type { FilePath, PeerAddress, SavePath, TorrentCategory, TorrentComment, TorrentCreatedBy, TorrentHash, TorrentName, TorrentTags, TrackerAddress, TrackerMessage } from "./sensitive"
+
+export interface TorrentSelection {
+  targets?: Array<{ instanceId: number; hash: string }>
+  selectAll?: boolean
+  filters?: TorrentFilters
+  search?: string
+  excludeHashes?: string[]
+  excludeTargets?: Array<{ instanceId: number; hash: string }>
+  instanceIds?: number[]
+}
+
+export interface UnregisteredDeleteWarning {
+  count: number
+  since?: string
+  trackers: Array<{ host: TrackerAddress; count: number }>
+}
 
 export interface TorrentTracker {
-  url: string
+  url: TrackerAddress
   status: number
   num_peers: number
   num_seeds: number
   num_leeches: number
   num_downloaded: number
-  msg: string
+  msg: TrackerMessage
 }
 
 export interface TorrentProperties {
   addition_date: number
-  comment: string
+  comment: TorrentComment
   completion_date: number
-  created_by: string
+  created_by: TorrentCreatedBy
   creation_date: number
   dl_limit: number
   dl_speed: number
   dl_speed_avg: number
-  download_path: string
+  download_path: SavePath
   eta: number
-  hash: string
-  infohash_v1: string
-  infohash_v2: string
+  hash: TorrentHash
+  infohash_v1: TorrentHash
+  infohash_v2: TorrentHash
   is_private: boolean
   last_seen: number
-  name: string
+  name: TorrentName
   nb_connections: number
   nb_connections_limit: number
   peers: number
@@ -41,7 +58,7 @@ export interface TorrentProperties {
   pieces_have: number
   pieces_num: number
   reannounce: number
-  save_path: string
+  save_path: SavePath
   seeding_time: number
   seeds: number
   seeds_total: number
@@ -62,7 +79,7 @@ export interface TorrentFile {
   availability: number
   index: number
   is_seed?: boolean
-  name: string
+  name: FilePath
   piece_range: number[]
   priority: number
   progress: number
@@ -81,7 +98,7 @@ export interface TorrentFileMediaInfoStream {
 
 export interface TorrentFileMediaInfoResponse {
   fileIndex: number
-  relativePath: string
+  relativePath: FilePath
   streams: TorrentFileMediaInfoStream[]
   rawJSON: string
 }
@@ -91,38 +108,40 @@ export interface Torrent {
   amount_left: number
   auto_tmm: boolean
   availability: number
-  category: string
+  category: TorrentCategory
   completed: number
   completion_on: number
-  content_path: string
+  content_path: SavePath
   dl_limit: number
   dlspeed: number
-  download_path: string
+  download_path: SavePath
   downloaded: number
   downloaded_session: number
   eta: number
   f_l_piece_prio: boolean
   force_start: boolean
-  hash: string
-  infohash_v1: string
-  infohash_v2: string
-  popularity: number
-  private: boolean
+  hash: TorrentHash
+  infohash_v1: TorrentHash
+  infohash_v2: TorrentHash
+  popularity?: number
+  private?: boolean
   last_activity: number
   max_ratio: number
   max_seeding_time: number
   max_inactive_seeding_time?: number
-  name: string
+  name: TorrentName
   num_complete: number
   num_incomplete: number
   num_leechs: number
   num_seeds: number
+  pieces_have?: number
+  pieces_num?: number
   priority: number
   progress: number
   ratio: number
   ratio_limit: number
-  reannounce: number
-  save_path: string
+  reannounce?: number
+  save_path: SavePath
   seeding_time: number
   seeding_time_limit: number
   inactive_seeding_time_limit?: number
@@ -133,24 +152,31 @@ export interface Torrent {
   size: number
   state: string
   super_seeding: boolean
-  tags: string
+  tags: TorrentTags
   time_active: number
   total_size: number
-  tracker: string
+  tracker: TrackerAddress
   trackers_count: number
   trackers?: TorrentTracker[]
   tracker_health?: "unregistered" | "tracker_down" | "tracker_error"
+  qui_helper?: "transfer" | "share"
   up_limit: number
   uploaded: number
   uploaded_session: number
   upspeed: number
+  copy_group?: CopyGroupRow
+}
+
+export interface CopyGroupRow {
+  id: string
+  first_sorted?: { instance_id: number; hash: string }
 }
 
 export interface DuplicateTorrentMatch {
-  hash: string
-  infohash_v1?: string
-  infohash_v2?: string
-  name: string
+  hash: TorrentHash
+  infohash_v1?: TorrentHash
+  infohash_v2?: TorrentHash
+  name: TorrentName
   matched_hashes?: string[]
 }
 
@@ -167,6 +193,8 @@ export interface TorrentStats {
   totalSize?: number
   totalRemainingSize?: number
   totalSeedingSize?: number
+  uniqueSize?: number
+  uniqueSeedingSize?: number
 }
 
 export interface CacheMetadata {
@@ -176,21 +204,6 @@ export interface CacheMetadata {
   nextRefresh?: string
 }
 
-export interface TrackerTransferStats {
-  uploaded: number
-  downloaded: number
-  uploadedSession: number
-  downloadedSession: number
-  totalSize: number
-  count: number
-}
-
-/**
- * Sidebar count groups returned with a torrent list response.
- *
- * Tracker keys are normalized tracker domains. qBittorrent pseudo tracker
- * labels such as DHT, PeX, and LSD are omitted rather than folded into Unknown.
- */
 export interface TorrentCounts {
   status: Record<string, number>
   categories: Record<string, number>
@@ -198,14 +211,9 @@ export interface TorrentCounts {
   tags: Record<string, number>
   tagSizes?: Record<string, number>
   trackers: Record<string, number>
-  trackerTransfers?: Record<string, TrackerTransferStats>
   total: number
 }
 
-/**
- * Manual torrent filters accepted by list endpoints and stream subscriptions.
- * Tracker filters use the same normalized domain keys as TorrentCounts.trackers.
- */
 export interface TorrentFilters {
   hashes?: string[]
   status: string[]
@@ -221,11 +229,6 @@ export interface TorrentFilters {
   expr?: string
 }
 
-/**
- * A named snapshot of TorrentFilters, saved server-side and shared across
- * instances. The backend stores filters as an opaque blob, so treat them as
- * partial and normalize with toViewFilters before use.
- */
 export interface FilterView {
   id: number
   name: string
@@ -239,25 +242,17 @@ export interface FilterViewInput {
   filters: Partial<TorrentFilters>
 }
 
-/**
- * Real-time instance auth/decryption and connection metadata emitted on torrent
- * stream snapshots.
- */
 export interface InstanceMeta {
   connected: boolean
   hasDecryptionError: boolean
   recentErrors?: InstanceError[]
-  /** Normalized qBittorrent connection status, or "disabled" for inactive instances. */
   connectionStatus?: string
 }
 
-/**
- * Torrent list response shared by REST and stream snapshots.
- */
 export interface TorrentResponse {
   torrents: Torrent[]
   crossInstanceTorrents?: CrossInstanceTorrent[]
-  cross_instance_torrents?: CrossInstanceTorrent[]  // Backend uses snake_case
+  cross_instance_torrents?: CrossInstanceTorrent[]
   total: number
   activeTaskCount?: number
   stats?: TorrentStats
@@ -269,11 +264,13 @@ export interface TorrentResponse {
   useSubcategories?: boolean
   cacheMetadata?: CacheMetadata
   hasMore?: boolean
+  partialResults?: boolean
   trackerHealthSupported?: boolean
   isCrossInstance?: boolean
-  instanceMeta?: InstanceMeta  // Real-time instance health from SSE
-  /** Frontend-assembled only: number of pages combined into this loaded-window response. */
+  instanceMeta?: InstanceMeta
+  webAPIVersions?: Record<number, string>
   windowPageCount?: number
+  copyGroupsReady?: boolean
 }
 
 export interface AddTorrentFailedURL {
@@ -304,9 +301,6 @@ export interface TorrentStreamMeta {
   rid?: number
   fullUpdate?: boolean
   timestamp: string
-  // lastSuccessfulSync is when the instance's data last actually updated (RFC3339).
-  // Present on stream-error frames so the UI can show how stale the retained rows are
-  // without that age resetting on every failed attempt. Omitted when unknown.
   lastSuccessfulSync?: string
   retryInSeconds?: number
   streamKey?: string
@@ -317,12 +311,6 @@ export interface TorrentStreamVersion {
   minor: number
 }
 
-// TorrentStreamDelta reconciles a delta frame's page-0 window against the previous
-// frame. The added/changed rows ride in the frame's `data.torrents` (or
-// `cross_instance_torrents`); `order` is the full page key sequence, present only
-// when membership or ordering changed (otherwise changed rows apply in place). Keys
-// are the torrent hash for single-instance streams and "<instanceId>:<hash>" for
-// cross-instance streams.
 export interface TorrentStreamDelta {
   order?: string[]
   baseVersion: TorrentStreamVersion
@@ -337,7 +325,6 @@ export interface TorrentStreamPayload {
   error?: string
 }
 
-// Simplified MainData - only used for Dashboard server stats
 export interface MainData {
   rid: number
   serverState?: ServerState
@@ -345,8 +332,8 @@ export interface MainData {
 }
 
 export interface Category {
-  name: string
-  savePath: string
+  name: TorrentCategory
+  savePath: SavePath
 }
 
 export interface ServerState {
@@ -379,6 +366,11 @@ export interface ServerState {
   last_external_address_v6?: string
 }
 
+export interface InstanceDisk {
+  freeBytes: number | null
+  totalBytes: number | null
+}
+
 export interface TransferInfo {
   connection_status: string
   dht_nodes: number
@@ -391,7 +383,7 @@ export interface TransferInfo {
 }
 
 export interface TorrentPeer {
-  ip?: string
+  ip?: PeerAddress
   port?: number
   connection?: string
   flags?: string
@@ -430,12 +422,10 @@ export interface WebSeed {
 
 export type DiscScanStatus = "pending" | "scanning" | "completed" | "failed" | "canceled"
 
-// DiscScanRun mirrors models.DiscScanRun: one queued or running BDInfo job on
-// one Disc, and after completion its cached Disc report.
 export interface DiscScanRun {
   id: number
   instanceId: number
-  torrentHash: string
+  torrentHash: TorrentHash
   discPath: string
   resolvedPath: string
   status: DiscScanStatus

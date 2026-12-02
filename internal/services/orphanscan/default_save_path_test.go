@@ -16,28 +16,8 @@ import (
 
 	"github.com/autobrr/qui/internal/fsops"
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/qbittorrent"
 )
-
-// data builds an absolute path that is absolute on Windows too, where a bare
-// leading separator has no drive and fails filepath.IsAbs.
-func data(parts ...string) string {
-	return filepath.Join(append([]string{absTestRoot()}, parts...)...)
-}
-
-func absTestRoot() string {
-	if vol := filepath.VolumeName(mustCwd()); vol != "" {
-		return vol + string(filepath.Separator) + "data"
-	}
-	return string(filepath.Separator) + "data"
-}
-
-func mustCwd() string {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return ""
-	}
-	return cwd
-}
 
 func TestPruneNestedScanRoots(t *testing.T) {
 	t.Parallel()
@@ -123,7 +103,7 @@ func TestPruneNestedScanRoots_PreservesRootsThroughSymlinks(t *testing.T) {
 		}
 		var found []OrphanFile
 		for _, walkRoot := range walkRoots {
-			orphans, _, err := walkScanRoot(t.Context(), walkRoot, NewTorrentFileMap(fsops.HostPaths), nil, 0, 0, backend, nil)
+			orphans, _, err := walkScanRoot(t.Context(), walkRoot, newTestProtected(t, fsops.HostPaths, nil, NewTorrentFileMap(fsops.HostPaths)), 0, 0, backend, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -135,62 +115,19 @@ func TestPruneNestedScanRoots_PreservesRootsThroughSymlinks(t *testing.T) {
 	}
 }
 
-func TestValidDefaultSavePath(t *testing.T) {
-	t.Parallel()
-
-	absRoot := data("torrents")
-
-	tests := []struct {
-		name     string
-		savePath string
-		want     string
-		wantErr  bool
-	}{
-		{name: "absolute path is used as a scan root", savePath: absRoot, want: absRoot},
-		{name: "trailing separator is cleaned", savePath: absRoot + string(filepath.Separator), want: absRoot},
-		{name: "trailing spaces are preserved", savePath: absRoot + "  ", want: absRoot + "  "},
-		{name: "leading spaces make a path relative", savePath: "  " + absRoot, wantErr: true},
-		{name: "empty save path is rejected", savePath: "", wantErr: true},
-		{name: "relative save path is rejected", savePath: filepath.Join("relative", "path"), wantErr: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			got, err := validDefaultSavePath(fsops.HostPaths, tt.savePath)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("expected an error, got root %q", got)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("validDefaultSavePath: %v", err)
-			}
-			if got != tt.want {
-				t.Fatalf("validDefaultSavePath = %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestDeclaredScanRoots_FailsWhenPreferencesAreUnreachable(t *testing.T) {
+func TestDeclaredScanRoots_FailsWhenTheInstanceFoldersAreUnreachable(t *testing.T) {
 	t.Parallel()
 
 	svc := NewService(DefaultConfig(), nil, nil, nil, nil, nil)
-	stubSync(svc).subcategoriesEnabled = func(_ context.Context, _ int) (bool, error) { return false, nil }
-	stubSync(svc).getAppPreferences = func(_ context.Context, _ int) (qbt.AppPreferences, error) {
-		return qbt.AppPreferences{}, errors.New("boom")
+	stubSync(svc).instanceFolders = func(context.Context, int) (qbittorrent.InstanceFolders, error) {
+		return qbittorrent.InstanceFolders{}, errors.New("boom")
 	}
 
 	if _, _, err := svc.declaredScanRoots(context.Background(), fsops.HostPaths, 1, scanScope{DefaultSavePath: true}); err == nil {
-		t.Fatal("expected an error when qBittorrent preferences cannot be read")
+		t.Fatal("expected an error when the qBittorrent folders cannot be read")
 	}
 }
 
-// newDefaultSavePathService wires a single local instance whose only torrent
-// lives in a subdirectory of the qBittorrent default save path.
 func newDefaultSavePathService(defaultSavePath, torrentSavePath string) *Service {
 	svc := NewService(DefaultConfig(), nil, nil, nil, nil, nil)
 
@@ -201,15 +138,12 @@ func newDefaultSavePathService(defaultSavePath, torrentSavePath string) *Service
 		return []*models.Instance{{ID: 1, Name: "one", IsActive: true, HasLocalFilesystemAccess: true}}, nil
 	}
 	stubSync(svc).getAllTorrents = func(_ context.Context, _ int) ([]qbt.Torrent, error) {
-		return []qbt.Torrent{{Hash: "A", SavePath: torrentSavePath, State: qbt.TorrentStatePausedUp}}, nil
+		return []qbt.Torrent{{Hash: hA, SavePath: torrentSavePath, State: qbt.TorrentStatePausedUp}}, nil
 	}
 	stubSync(svc).getTorrentFilesBatch = func(_ context.Context, _ int, _ []string) (map[string]qbt.TorrentFiles, error) {
-		return map[string]qbt.TorrentFiles{"a": {{Name: "one.mkv", Size: 1}}}, nil
+		return map[string]qbt.TorrentFiles{ha: {{Name: "one.mkv", Size: 1}}}, nil
 	}
-	stubSync(svc).subcategoriesEnabled = func(_ context.Context, _ int) (bool, error) { return false, nil }
-	stubSync(svc).getAppPreferences = func(_ context.Context, _ int) (qbt.AppPreferences, error) {
-		return qbt.AppPreferences{SavePath: defaultSavePath}, nil
-	}
+	stubSync(svc).folders(qbittorrent.InstanceFolders{DefaultSavePath: defaultSavePath})
 	return svc
 }
 
@@ -240,7 +174,6 @@ func TestBuildFileMap_DefaultSavePathRootIsOptIn(t *testing.T) {
 		t.Fatalf("torrent-derived root %q must survive for deletion boundaries: %v", torrentSavePath, on.scanRoots)
 	}
 
-	// The nested torrent root is already covered, so only one tree is walked.
 	walkRoots := pruneNestedScanRoots(t.Context(), on.scanRoots, newTestBackend())
 	if !slices.Equal(walkRoots, []string{defaultSavePath}) {
 		t.Fatalf("walk roots = %v, want only %q", walkRoots, defaultSavePath)
@@ -251,9 +184,10 @@ func TestBuildFileMap_DefaultSavePathFailureFailsTheScan(t *testing.T) {
 	t.Parallel()
 
 	svc := newDefaultSavePathService("", t.TempDir())
+	stubSync(svc).instanceFolders = func(context.Context, int) (qbittorrent.InstanceFolders, error) {
+		return qbittorrent.InstanceFolders{}, errors.New("qBittorrent reported an empty default save path")
+	}
 
-	// An unresolvable default save path must not degrade into a narrower scan
-	// that reports clean; discussion #2365.
 	if _, err := svc.buildFileMap(context.Background(), localInstance(1), newTestBackend(), scanScope{DefaultSavePath: true}); err == nil {
 		t.Fatal("expected buildFileMap to fail when the default save path cannot be resolved")
 	}
@@ -263,9 +197,6 @@ func TestBuildFileMap_DefaultSavePathProtectsOverlappingInstance(t *testing.T) {
 	t.Parallel()
 
 	defaultSavePath := t.TempDir()
-	// Instance 1 has no torrents anywhere near the second instance's tree, so
-	// without the declared root the two never overlap and instance 2's files
-	// would be reported as orphans.
 	ownSavePath := t.TempDir()
 	otherSavePath := filepath.Join(defaultSavePath, "second-instance")
 
@@ -282,9 +213,9 @@ func TestBuildFileMap_DefaultSavePathProtectsOverlappingInstance(t *testing.T) {
 	stubSync(svc).getAllTorrents = func(_ context.Context, instanceID int) ([]qbt.Torrent, error) {
 		switch instanceID {
 		case 1:
-			return []qbt.Torrent{{Hash: "A", SavePath: ownSavePath, State: qbt.TorrentStatePausedUp}}, nil
+			return []qbt.Torrent{{Hash: hA, SavePath: ownSavePath, State: qbt.TorrentStatePausedUp}}, nil
 		case 2:
-			return []qbt.Torrent{{Hash: "B", SavePath: otherSavePath, State: qbt.TorrentStatePausedUp}}, nil
+			return []qbt.Torrent{{Hash: hB, SavePath: otherSavePath, State: qbt.TorrentStatePausedUp}}, nil
 		default:
 			return nil, nil
 		}
@@ -292,17 +223,14 @@ func TestBuildFileMap_DefaultSavePathProtectsOverlappingInstance(t *testing.T) {
 	stubSync(svc).getTorrentFilesBatch = func(_ context.Context, instanceID int, _ []string) (map[string]qbt.TorrentFiles, error) {
 		switch instanceID {
 		case 1:
-			return map[string]qbt.TorrentFiles{"a": {{Name: "one.mkv", Size: 1}}}, nil
+			return map[string]qbt.TorrentFiles{ha: {{Name: "one.mkv", Size: 1}}}, nil
 		case 2:
-			return map[string]qbt.TorrentFiles{"b": {{Name: "two.mkv", Size: 1}}}, nil
+			return map[string]qbt.TorrentFiles{hb: {{Name: "two.mkv", Size: 1}}}, nil
 		default:
 			return map[string]qbt.TorrentFiles{}, nil
 		}
 	}
-	stubSync(svc).subcategoriesEnabled = func(_ context.Context, _ int) (bool, error) { return false, nil }
-	stubSync(svc).getAppPreferences = func(_ context.Context, _ int) (qbt.AppPreferences, error) {
-		return qbt.AppPreferences{SavePath: defaultSavePath}, nil
-	}
+	stubSync(svc).folders(qbittorrent.InstanceFolders{DefaultSavePath: defaultSavePath})
 
 	result, err := svc.buildFileMap(context.Background(), localInstance(1), newTestBackend(), scanScope{DefaultSavePath: true})
 	if err != nil {
@@ -310,7 +238,7 @@ func TestBuildFileMap_DefaultSavePathProtectsOverlappingInstance(t *testing.T) {
 	}
 
 	protected := filepath.Join(otherSavePath, "two.mkv")
-	if !result.fileMap.Has(fsops.NormalizePath(fsops.HostPaths, protected)) {
+	if !newTestProtected(t, fsops.HostPaths, nil, result.fileMap).torrentFile(protected) {
 		t.Fatalf("file %q seeded by the other local instance is not protected inside the default save path", protected)
 	}
 }

@@ -13,6 +13,7 @@ import (
 )
 
 type capturingJackettSearcher struct {
+	noIDSearchCaps
 	priority jackett.RateLimitPriority
 	req      *jackett.TorznabSearchRequest
 	scope    string
@@ -27,48 +28,23 @@ func (c *capturingJackettSearcher) SearchWithScope(ctx context.Context, req *jac
 		c.priority = priority
 		c.captured = true
 	}
+	req.OnAllComplete(&jackett.SearchResponse{}, nil)
 	return nil
 }
 
-func TestSearcher_Search(t *testing.T) {
-	tests := []struct {
-		name     string
-		setupCtx func(context.Context) context.Context
-	}{
-		{
-			name: "uses background priority",
-			setupCtx: func(ctx context.Context) context.Context {
-				return jackett.WithSearchPriority(ctx, jackett.RateLimitPriorityInteractive)
-			},
-		},
-		{
-			name: "uses fixed torznab window and returns all results",
-		},
-	}
+func TestSearcher_SearchUsesBackgroundPriorityAndFixedWindow(t *testing.T) {
+	capture := &capturingJackettSearcher{}
+	searcher := NewSearcher(capture, NewParser(nil))
+	meta := searcher.parser.Parse("Example.Movie.2024.1080p.WEB-DL")
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			capture := &capturingJackettSearcher{}
-			searcher := NewSearcher(capture, NewParser(nil))
+	ctx := jackett.WithSearchPriority(t.Context(), jackett.RateLimitPriorityInteractive)
+	_, err := searcher.searchPass(ctx, searcher.buildSearchRequest(meta, nil, nil))
+	require.NoError(t, err)
 
-			req := &SearchRequest{
-				Searchee: &Searchee{Name: "Example.Movie.2024.1080p.WEB-DL"},
-			}
-
-			ctx := context.Background()
-			if tt.setupCtx != nil {
-				ctx = tt.setupCtx(ctx)
-			}
-
-			err := searcher.Search(ctx, req)
-			require.NoError(t, err)
-
-			require.True(t, capture.captured)
-			require.Equal(t, jackett.RateLimitPriorityBackground, capture.priority)
-			require.NotNil(t, capture.req)
-			require.Equal(t, SearchScope, capture.scope)
-			require.Equal(t, torznabDirScanSearchLimit, capture.req.Limit)
-			require.True(t, capture.req.ReturnAllResults)
-		})
-	}
+	require.True(t, capture.captured)
+	require.Equal(t, jackett.RateLimitPriorityBackground, capture.priority)
+	require.NotNil(t, capture.req)
+	require.Equal(t, SearchScope, capture.scope)
+	require.Equal(t, torznabDirScanSearchLimit, capture.req.Limit)
+	require.True(t, capture.req.ReturnAllResults)
 }

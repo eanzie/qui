@@ -8,32 +8,35 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
-	"path/filepath"
-	"sort"
+	"io/fs"
+	"maps"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
 
-	// Register pgx as database/sql driver.
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 //go:embed postgres_migrations/*.sql
 var postgresMigrationsFS embed.FS
 
 const (
-	// postgresMigrationAdvisoryLockID prevents concurrent migration runners on the same database.
-	// Keep this as a stable, app-specific 64-bit key shared by all qui migration processes.
 	postgresMigrationAdvisoryLockID int64 = 922337203685477000
 )
 
 func newPostgres(dsn string, opts OpenOptions) (*DB, error) {
 	log.Info().Msg("Initializing postgres database")
 
-	writerConn, err := sql.Open("pgx", dsn)
+	connConfig, err := postgresConnConfig(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("open postgres connection: %w", err)
+		return nil, err
 	}
+
+	writerConn := openPostgresDB(connConfig)
 
 	maxOpenConns := opts.MaxOpenConns
 	if maxOpenConns <= 0 {
@@ -59,12 +62,7 @@ func newPostgres(dsn string, opts OpenOptions) (*DB, error) {
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
 
-	// Separate pool for readers to preserve existing architecture.
-	readerPool, err := sql.Open("pgx", dsn)
-	if err != nil {
-		_ = writerConn.Close()
-		return nil, fmt.Errorf("open postgres reader pool: %w", err)
-	}
+	readerPool := openPostgresDB(connConfig)
 	readerPool.SetMaxOpenConns(maxOpenConns)
 	readerPool.SetMaxIdleConns(maxIdleConns)
 	readerPool.SetConnMaxLifetime(connMaxLifetime)
@@ -78,15 +76,14 @@ func newPostgres(dsn string, opts OpenOptions) (*DB, error) {
 	readerStmtsCache := newStmtCache()
 
 	db := &DB{
-		writerConn:      writerConn,
-		readerPool:      readerPool,
-		writerStmts:     writerStmtsCache,
-		readerStmts:     readerStmtsCache,
-		dialect:         DialectPostgres,
-		serializeWrites: false,
+		writerConn:  writerConn,
+		readerPool:  readerPool,
+		writerStmts: writerStmtsCache,
+		readerStmts: readerStmtsCache,
+		dialect:     DialectPostgres,
 	}
 
-	if err := db.migratePostgres(); err != nil {
+	if err := db.migratePostgres(opts.Migrations.Postgres, opts.Version); err != nil {
 		_ = writerConn.Close()
 		_ = readerPool.Close()
 		return nil, fmt.Errorf("run postgres migrations: %w", err)
@@ -99,10 +96,84 @@ func newPostgres(dsn string, opts OpenOptions) (*DB, error) {
 	return db, nil
 }
 
-func (db *DB) migratePostgres() error {
+func postgresConnConfig(dsn string) (*pgx.ConnConfig, error) {
+	config, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse postgres dsn: %w", err)
+	}
+	useUTCSessionZone(config)
+	return config, nil
+}
+
+func useUTCSessionZone(config *pgx.ConnConfig) {
+	maps.DeleteFunc(config.RuntimeParams, func(name, _ string) bool {
+		return strings.EqualFold(name, "timezone")
+	})
+	config.RuntimeParams["timezone"] = "UTC"
+}
+
+func openPostgresDB(config *pgx.ConnConfig) *sql.DB {
+	return stdlib.OpenDB(*config, stdlib.OptionAfterConnect(registerUTCTimestampCodec))
+}
+
+func openPostgresPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse postgres dsn: %w", err)
+	}
+	useUTCSessionZone(config.ConnConfig)
+	config.AfterConnect = registerUTCTimestampCodec
+
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		return nil, fmt.Errorf("open postgres pool: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+	return pool, nil
+}
+
+func registerUTCTimestampCodec(_ context.Context, conn *pgx.Conn) error {
+	m := conn.TypeMap()
+	timestamp := &pgtype.Type{Name: "timestamp", OID: pgtype.TimestampOID, Codec: &utcTimestampCodec{}}
+	m.RegisterType(timestamp)
+	m.RegisterType(&pgtype.Type{Name: "_timestamp", OID: pgtype.TimestampArrayOID, Codec: &pgtype.ArrayCodec{ElementType: timestamp}})
+	return nil
+}
+
+type utcTimestampCodec struct {
+	pgtype.TimestampCodec
+}
+
+func (c *utcTimestampCodec) PlanEncode(m *pgtype.Map, oid uint32, format int16, value any) pgtype.EncodePlan {
+	if _, ok := value.(pgtype.TimestampValuer); !ok {
+		return nil
+	}
+	next := c.TimestampCodec.PlanEncode(m, oid, format, pgtype.Timestamp{})
+	if next == nil {
+		return nil
+	}
+	return utcTimestampEncodePlan{next: next}
+}
+
+type utcTimestampEncodePlan struct {
+	next pgtype.EncodePlan
+}
+
+func (p utcTimestampEncodePlan) Encode(value any, buf []byte) ([]byte, error) {
+	ts, err := value.(pgtype.TimestampValuer).TimestampValue()
+	if err != nil {
+		return nil, err
+	}
+	ts.Time = ts.Time.UTC()
+	return p.next.Encode(ts, buf)
+}
+
+func (db *DB) migratePostgres(migrations fs.FS, version string) error {
 	ctx := context.Background()
 
-	// Prevent concurrent migrators on the same DB.
 	tx, err := db.writerConn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin migration tx: %w", err)
@@ -125,38 +196,33 @@ func (db *DB) migratePostgres() error {
 		return fmt.Errorf("create migrations table: %w", err)
 	}
 
-	if err := db.normalizeMigrationFilenamesWithExecer(ctx, tx, sharedMigrationFilenameRenames, postgresMigrationFilenameRenames); err != nil {
-		return fmt.Errorf("normalize postgres migration filenames: %w", err)
-	}
-
-	entries, err := postgresMigrationsFS.ReadDir("postgres_migrations")
+	files, err := migrationFiles(migrations)
 	if err != nil {
-		// No postgres migrations embedded: keep existing schema as-is.
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("commit empty migration tx: %w", err)
 		}
 		return nil
 	}
-
-	files := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".sql" {
-			continue
-		}
-		files = append(files, entry.Name())
+	applied, err := readAppliedMigrations(ctx, tx)
+	if err != nil {
+		return err
 	}
-	sort.Strings(files)
+	record, err := readVersionRecord(ctx, tx, postgresVersionTableQuery)
+	if err != nil {
+		return err
+	}
+	plan := planMigrations(applied, files, sharedMigrationFilenameRenames, postgresMigrationFilenameRenames)
+	if err := db.refuseNewerDatabase(applied, files, record, version, postgresMigrationFilenameRenames); err != nil {
+		return err
+	}
+	db.freshInstall = len(applied) == 0
 
-	for _, filename := range files {
-		var count int
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM migrations WHERE filename = $1", filename).Scan(&count); err != nil {
-			return fmt.Errorf("check migration %s: %w", filename, err)
-		}
-		if count > 0 {
-			continue
-		}
+	if err := db.normalizeMigrationFilenamesWithExecer(ctx, tx, sharedMigrationFilenameRenames, postgresMigrationFilenameRenames); err != nil {
+		return fmt.Errorf("normalize postgres migration filenames: %w", err)
+	}
 
-		content, err := postgresMigrationsFS.ReadFile("postgres_migrations/" + filename)
+	for _, filename := range plan.pending {
+		content, err := fs.ReadFile(migrations, filename)
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", filename, err)
 		}
@@ -166,6 +232,10 @@ func (db *DB) migratePostgres() error {
 		if _, err := tx.ExecContext(ctx, "INSERT INTO migrations (filename) VALUES ($1)", filename); err != nil {
 			return fmt.Errorf("record migration %s: %w", filename, err)
 		}
+	}
+
+	if err := db.writeVersionRecord(ctx, tx, version, plan.changesDatabase()); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {

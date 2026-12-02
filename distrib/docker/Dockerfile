@@ -14,6 +14,8 @@ COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 
 COPY web ./
+COPY internal/themes/testdata/outside_files.json /app/internal/themes/testdata/
+COPY internal/api/handlers/testdata/preview_actions.json /app/internal/api/handlers/testdata/
 RUN pnpm run build
 
 # Go build stage
@@ -96,7 +98,8 @@ EXPOSE 7476
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider http://localhost:7476/health || exit 1
+    CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:7476/health || \
+        wget --no-verbose --tries=1 --spider 'http://[::1]:7476/health' || exit 1
 
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["serve"]

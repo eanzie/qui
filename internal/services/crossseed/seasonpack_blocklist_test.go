@@ -6,11 +6,14 @@ package crossseed
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	qbt "github.com/autobrr/go-qbittorrent"
 	"github.com/stretchr/testify/require"
@@ -19,12 +22,8 @@ import (
 	"github.com/autobrr/qui/internal/fsops/local"
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/testutil/testdb"
-	"github.com/autobrr/qui/pkg/hardlinktree"
-	"github.com/autobrr/qui/pkg/stringutils"
 )
 
-// blocklistWithPack returns a blocklist store that blocks the torrent's infohash
-// on instance 1.
 func blocklistWithPack(t *testing.T, torrentData string) *models.CrossSeedBlocklistStore {
 	t.Helper()
 
@@ -42,7 +41,7 @@ func blocklistWithPack(t *testing.T, torrentData string) *models.CrossSeedBlockl
 	require.NoError(t, err)
 
 	store := models.NewCrossSeedBlocklistStore(db)
-	_, err = store.Upsert(ctx, &models.CrossSeedBlocklistEntry{InstanceID: instance.ID, InfoHash: meta.HashV1})
+	_, err = store.Upsert(ctx, instance.ID, meta.HashV1, "", models.BlockedTorrent{})
 	require.NoError(t, err)
 	return store
 }
@@ -50,14 +49,20 @@ func blocklistWithPack(t *testing.T, torrentData string) *models.CrossSeedBlockl
 type blockedPackFixture struct {
 	svc         *Service
 	sm          *seasonPackSyncManager
+	adds        *adderFake
 	runs        *stubSeasonPackRunStore
 	packName    string
 	torrentData string
-	treeCalls   int
+	linkDir     string
 }
 
-// newBlockedPackFixture builds a season pack that applies in full on instance 1,
-// with its infohash on the blocklist when blocked is true.
+func (f *blockedPackFixture) treeEntries(t *testing.T) []os.DirEntry {
+	t.Helper()
+	entries, err := os.ReadDir(f.linkDir)
+	require.NoError(t, err)
+	return entries
+}
+
 func newBlockedPackFixture(t *testing.T, blocked bool) *blockedPackFixture {
 	t.Helper()
 
@@ -79,6 +84,7 @@ func newBlockedPackFixture(t *testing.T, blocked bool) *blockedPackFixture {
 	mediaDir := t.TempDir()
 	episodeTorrents := make([]qbt.Torrent, 0, len(packFiles))
 	for i, file := range packFiles {
+		require.NoError(t, os.WriteFile(filepath.Join(mediaDir, file), []byte("episode"), 0o600))
 		episodeTorrents = append(episodeTorrents, qbt.Torrent{
 			Hash: fmt.Sprintf("e%02d", i+1), Name: strings.TrimSuffix(file, ".mkv"), ContentPath: filepath.Join(mediaDir, file), Progress: 1.0,
 		})
@@ -95,29 +101,23 @@ func newBlockedPackFixture(t *testing.T, blocked bool) *blockedPackFixture {
 		runs:        &stubSeasonPackRunStore{},
 		packName:    packName,
 		torrentData: torrentData,
+		linkDir:     inst.HardlinkBaseDir,
 	}
-	f.svc = &Service{
-		instanceStore:    &fakeInstanceStore{instances: map[int]*models.Instance{inst.ID: inst}},
-		syncManager:      f.sm,
-		releaseCache:     NewReleaseCache(),
-		stringNormalizer: stringutils.NewDefaultNormalizer(),
-		automationSettingsLoader: func(context.Context) (*models.CrossSeedAutomationSettings, error) {
-			return &models.CrossSeedAutomationSettings{
-				SeasonPackEnabled:           true,
-				SeasonPackAutomationEnabled: true,
-				SeasonPackCoverageThreshold: 0.75,
-			}, nil
-		},
-		seasonPackRunStore: f.runs,
-		seasonPackLinkCreator: func(context.Context, *hardlinktree.TreePlan) (*fsops.TreeCreateResult, error) {
-			f.treeCalls++
-			return &fsops.TreeCreateResult{}, nil
-		},
-	}
+	f.svc = testService(t, Parts{
+		Instances:      &fakeInstanceStore{instances: map[int]*models.Instance{inst.ID: inst}},
+		Sync:           f.sm,
+		SeasonPackRuns: f.runs,
+	})
+	f.svc.settingsSource = fixedSettings{settings: &models.CrossSeedAutomationSettings{
+		SeasonPackEnabled:           true,
+		SeasonPackAutomationEnabled: true,
+		SeasonPackCoverageThreshold: 0.75,
+	}}
 	if blocked {
 		f.svc.blocklistStore = blocklistWithPack(t, torrentData)
 	}
-	f.svc.SetBackendPool(fsops.NewPool(f.svc.instanceStore, local.NewBackend()))
+	f.adds = withLinkAdder(f.svc)
+	f.svc.backendPool = fsops.NewPool(f.svc.instanceStore, local.NewBackend())
 	return f
 }
 
@@ -133,13 +133,13 @@ func TestApplySeasonPackWebhook_SkipsBlocklistedPack(t *testing.T) {
 
 			if !blocked {
 				require.True(t, resp.Applied, "%+v", resp)
-				require.Len(t, f.sm.addCalls, 1)
+				require.Len(t, f.adds.added, 1)
 				return
 			}
 			require.False(t, resp.Applied)
 			require.Equal(t, "blocked", resp.Reason)
-			require.Zero(t, f.treeCalls, "a blocked pack must not build a link tree")
-			require.Empty(t, f.sm.addCalls)
+			require.Empty(t, f.treeEntries(t), "a blocked pack must not build a link tree")
+			require.Empty(t, f.adds.added)
 			require.Len(t, f.runs.runs, 1)
 			require.Equal(t, "blocked", f.runs.runs[0].Reason)
 			require.Equal(t, "skipped", f.runs.runs[0].Status)
@@ -161,17 +161,15 @@ func TestCrossSeed_SeasonPackDiversionHonorsBlocklist(t *testing.T) {
 
 			require.Equal(t, !blocked, resp.Success)
 			if blocked {
-				require.Zero(t, f.treeCalls, "a blocked pack must not build a link tree")
-				require.Empty(t, f.sm.addCalls)
+				require.Empty(t, f.treeEntries(t), "a blocked pack must not build a link tree")
+				require.Empty(t, f.adds.added)
 			} else {
-				require.Len(t, f.sm.addCalls, 1)
+				require.Len(t, f.adds.added, 1)
 			}
 		})
 	}
 }
 
-// addUnblockedInstanceB adds instance 2 with the same episodes as instance 1
-// and no blocklist entry.
 func addUnblockedInstanceB(t *testing.T, f *blockedPackFixture) {
 	t.Helper()
 	instB := &models.Instance{
@@ -196,8 +194,8 @@ func TestApplySeasonPackWebhook_BlockedOnOneInstanceAppliesOnAnother(t *testing.
 	})
 	require.NoError(t, err)
 	require.True(t, resp.Applied, "%+v", resp)
-	require.Len(t, f.sm.addCalls, 1)
-	require.Equal(t, 2, f.sm.addCalls[0].instanceID)
+	require.Len(t, f.adds.added, 1)
+	require.Equal(t, 2, f.adds.instanceIDs[0])
 }
 
 func TestApplySeasonPackWebhook_BlockedAndSeededIsAlreadyExists(t *testing.T) {
@@ -207,13 +205,85 @@ func TestApplySeasonPackWebhook_BlockedAndSeededIsAlreadyExists(t *testing.T) {
 	require.NoError(t, err)
 	meta, err := ParseTorrentMetadataWithInfo(torrentBytes)
 	require.NoError(t, err)
-	fsm := f.sm.fakeSyncManager
-	fsm.all[1] = append(fsm.all[1], qbt.Torrent{Hash: meta.HashV1, Name: f.packName, Progress: 1})
+	f.adds.existing = &qbt.Torrent{Hash: meta.HashV1.String(), Name: f.packName, Progress: 1}
+	f.adds.existingOn = 1
 
 	resp, err := f.svc.ApplySeasonPackWebhook(t.Context(), &SeasonPackApplyRequest{
 		TorrentName: f.packName, TorrentData: f.torrentData, InstanceIDs: []int{1, 2},
 	})
 	require.NoError(t, err)
 	require.Equal(t, "already_exists", resp.Reason, "%+v", resp)
-	require.Empty(t, f.sm.addCalls)
+	require.Empty(t, f.adds.added)
+}
+
+func TestSeasonPackAdds_RunExternalProgramOnSuccessOnly(t *testing.T) {
+	add := func(ctx context.Context, f *blockedPackFixture) error {
+		_, err := f.svc.ApplySeasonPackWebhook(ctx, &SeasonPackApplyRequest{
+			TorrentName: f.packName, TorrentData: f.torrentData, InstanceIDs: []int{1},
+		})
+		return err
+	}
+	assemble := func(ctx context.Context, f *blockedPackFixture) error {
+		_, err := f.svc.CrossSeed(ctx, &CrossSeedRequest{
+			TorrentData: f.torrentData, TargetInstanceIDs: []int{1}, FindIndividualEpisodes: true,
+		})
+		return err
+	}
+	tests := []struct {
+		name    string
+		run     func(context.Context, *blockedPackFixture) error
+		blocked bool
+		addErr  error
+		ran     bool
+	}{
+		{name: "apply webhook", run: add, ran: true},
+		{name: "automatic assembly", run: assemble, ran: true},
+		{name: "apply webhook refused", run: add, blocked: true},
+		{name: "automatic assembly refused", run: assemble, blocked: true},
+		{name: "apply webhook add failed", run: add, addErr: errors.New("add failed")},
+		{name: "automatic assembly add failed", run: assemble, addErr: errors.New("add failed")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newBlockedPackFixture(t, tt.blocked)
+			f.adds.addErr = tt.addErr
+			torrentBytes, err := base64.StdEncoding.DecodeString(f.torrentData)
+			require.NoError(t, err)
+			meta, err := ParseTorrentMetadataWithInfo(torrentBytes)
+			require.NoError(t, err)
+			programs := runProgramAfterAdd(f.svc, qbt.Torrent{Hash: meta.HashV1.String()})
+
+			if tt.blocked {
+				require.NoError(t, tt.run(t.Context(), f))
+			} else {
+				synctest.Test(t, func(t *testing.T) {
+					require.NoError(t, tt.run(t.Context(), f))
+					synctest.Wait()
+				})
+			}
+
+			want := []string(nil)
+			if tt.ran {
+				want = []string{programRun(testProgramID, 1, meta.HashV1.String())}
+			}
+			require.Equal(t, want, programs.ran())
+		})
+	}
+}
+
+func TestApplySeasonPackWebhook_BlocklistReadFails(t *testing.T) {
+	f := newBlockedPackFixture(t, false)
+	f.svc.blocklistStore = models.NewCrossSeedBlocklistStore(closedDB(t))
+	f.adds = withLinkAdder(f.svc)
+
+	resp, err := f.svc.ApplySeasonPackWebhook(t.Context(), &SeasonPackApplyRequest{
+		TorrentName: f.packName, TorrentData: f.torrentData, InstanceIDs: []int{1},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "blocklist_check_failed", resp.Reason)
+	require.Equal(t, "failed to check cross-seed blocklist on instance 1: sql: database is closed", resp.Message)
+	require.Empty(t, f.treeEntries(t), "a failed check must not build a link tree")
+	require.Empty(t, f.adds.added)
+	require.Len(t, f.runs.runs, 1)
+	require.Equal(t, "blocklist_check_failed", f.runs.runs[0].Reason)
 }

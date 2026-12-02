@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	qbt "github.com/autobrr/go-qbittorrent"
@@ -18,13 +19,10 @@ import (
 
 const trackerHealthTestHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-// trackerHealthRig is a qBittorrent stub with one torrent whose tracker status
-// the test flips between passes. Its MainData also lists a torrent that
-// torrents/info no longer returns, as cached MainData does after a delete.
 type trackerHealthRig struct {
 	sm          *SyncManager
 	sink        *mockSyncEventSink
-	status      atomic.Int32 // qbt.TrackerStatus served by torrents/info
+	status      atomic.Int32
 	failInfo    atomic.Bool
 	infoFetches atomic.Int32
 }
@@ -34,14 +32,14 @@ func newTrackerHealthRig(t *testing.T) *trackerHealthRig {
 
 	rig := &trackerHealthRig{sink: &mockSyncEventSink{}}
 	rig.status.Store(int32(qbt.TrackerStatusNotWorking))
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v2/auth/login":
 			_, _ = io.WriteString(w, "Ok.")
 		case "/api/v2/app/webapiVersion":
 			_, _ = io.WriteString(w, "2.11.4")
 		case "/api/v2/sync/maindata":
-			_, _ = fmt.Fprintf(w, `{"rid":1,"full_update":true,"torrents":{%q:{"name":"One"},%q:{"name":"Deleted"}}}`,
+			_, _ = fmt.Fprintf(w, `{"rid":1,"full_update":true,"torrents":{%q:{"name":"One"},%q:{"name":"Deleted"}},"trackers":{"https://tracker.example.invalid/announce":[%[1]q]}}`,
 				trackerHealthTestHash, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 		case "/api/v2/torrents/info":
 			rig.infoFetches.Add(1)
@@ -54,14 +52,16 @@ func newTrackerHealthRig(t *testing.T) *trackerHealthRig {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})
+	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
 	client, err := NewClientWithTimeout(1, srv.URL, "", "", "", nil, nil, false, time.Second, time.Second)
 	require.NoError(t, err)
 	t.Cleanup(client.optimisticUpdates.Close)
-	require.NoError(t, client.GetSyncManager().Sync(t.Context()))
-	require.True(t, client.supportsTrackerInclude())
+	serveInProcess(client.api, handler)
+	require.NoError(t, client.SyncOwner().Sync(t.Context()))
+	require.True(t, client.Supports(CapTrackerHealth))
 
 	rig.sm = NewSyncManager(&ClientPool{clients: map[int]*Client{1: client}}, nil)
 	rig.sm.SetSyncEventSink(rig.sink)
@@ -69,17 +69,10 @@ func newTrackerHealthRig(t *testing.T) *trackerHealthRig {
 }
 
 func (rig *trackerHealthRig) unhealthy() bool {
-	counts := rig.sm.GetTrackerHealthCounts(1)
-	if counts == nil {
-		return false
-	}
-	_, down := counts.TrackerDownSet[trackerHealthTestHash]
-	_, errored := counts.TrackerErrorSet[trackerHealthTestHash]
-	return down || errored
+	health := rig.sm.GetTrackerHealthSnapshot(1).Health(trackerHealthTestHash)
+	return health == TrackerHealthDown || health == TrackerHealthError
 }
 
-// A health pass must ask qBittorrent again rather than re-serve the tracker
-// cache, or the badge stays stale until the cache entry expires.
 func TestRefreshTrackerHealthCountsReadsFreshStatus(t *testing.T) {
 	t.Parallel()
 
@@ -94,8 +87,6 @@ func TestRefreshTrackerHealthCountsReadsFreshStatus(t *testing.T) {
 	require.False(t, rig.unhealthy(), "second pass sees the recovered tracker")
 }
 
-// A failed fetch must keep the previous snapshot instead of publishing a
-// library with no tracker data.
 func TestRefreshTrackerHealthCountsKeepsSnapshotWhenFetchFails(t *testing.T) {
 	t.Parallel()
 
@@ -116,29 +107,42 @@ func TestKickTrackerHealthRefreshRunsSettledRateLimitedPass(t *testing.T) {
 	rig.sm.trackerHealthRefresh = time.Hour
 	rig.sm.trackerHealthKickSettle = 100 * time.Millisecond
 	rig.sm.trackerHealthKickInterval = 500 * time.Millisecond
-	rig.sm.StartTrackerHealthRefresh(1)
-	t.Cleanup(func() { rig.sm.StopTrackerHealthRefresh(1) })
 
-	passes := func() int { return len(rig.sink.getTrackerHealthUpdates()) }
-	require.Eventually(t, func() bool { return passes() == 1 }, 2*time.Second, 5*time.Millisecond, "initial pass")
-	require.True(t, rig.unhealthy())
+	synctest.Test(t, func(t *testing.T) {
+		rig.sm.StartTrackerHealthRefresh(1)
+		t.Cleanup(func() {
+			rig.sm.StopTrackerHealthRefresh(1)
+			time.Sleep(5 * time.Minute)
+		})
 
-	rig.status.Store(int32(qbt.TrackerStatusOK))
-	rig.sm.KickTrackerHealthRefresh(1)
-	time.Sleep(60 * time.Millisecond)
-	lastKick := time.Now()
-	rig.sm.KickTrackerHealthRefresh(1)
-	require.Eventually(t, func() bool { return passes() == 2 }, 2*time.Second, 5*time.Millisecond, "a kick runs a pass")
-	require.GreaterOrEqual(t, time.Since(lastKick), 100*time.Millisecond, "every kick gets the full settle delay")
-	require.False(t, rig.unhealthy(), "the kicked pass sees the new status")
+		passes := func() int { return int(rig.infoFetches.Load()) }
+		synctest.Wait()
+		require.Equal(t, 1, passes(), "initial pass")
+		require.True(t, rig.unhealthy(), "initial pass")
 
-	// A burst inside the interval coalesces into one pass at the interval's end,
-	// which starts when the previous kicked pass started.
-	for range 5 {
+		rig.status.Store(int32(qbt.TrackerStatusOK))
 		rig.sm.KickTrackerHealthRefresh(1)
-	}
-	require.Eventually(t, func() bool { return passes() == 3 }, 2*time.Second, 5*time.Millisecond, "a burst runs one more pass")
-	require.GreaterOrEqual(t, time.Since(lastKick), 600*time.Millisecond, "kicked passes wait for the interval")
-	time.Sleep(700 * time.Millisecond)
-	require.Equal(t, 3, passes(), "the burst ran exactly one pass")
+		time.Sleep(60 * time.Millisecond)
+		rig.sm.KickTrackerHealthRefresh(1)
+		time.Sleep(99 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 1, passes(), "every kick gets the full settle delay")
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 2, passes(), "a kick runs a pass")
+		require.False(t, rig.unhealthy(), "the kicked pass sees the new status")
+
+		for range 5 {
+			rig.sm.KickTrackerHealthRefresh(1)
+		}
+		time.Sleep(499 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 2, passes(), "kicked passes wait for the interval")
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 3, passes(), "a burst runs one more pass")
+		time.Sleep(700 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 3, passes(), "the burst ran exactly one pass")
+	})
 }

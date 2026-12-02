@@ -6,6 +6,7 @@ package prowlarr
 import (
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -20,7 +21,6 @@ import (
 	"github.com/autobrr/qui/pkg/redact"
 )
 
-// Config holds the options for constructing a Client.
 type Config struct {
 	Host       string
 	APIKey     string
@@ -32,7 +32,6 @@ type Config struct {
 	Version    string
 }
 
-// TorznabError represents a Torznab error response
 type TorznabError struct {
 	Code    string `xml:"code,attr"`
 	Message string `xml:",chardata"`
@@ -55,7 +54,6 @@ func (e *responseError) RetryAfterHeader() string {
 	return e.RetryAfter
 }
 
-// Client provides a minimal Prowlarr API wrapper suitable for Torznab-style access.
 type Client struct {
 	host       string
 	apiKey     string
@@ -66,7 +64,6 @@ type Client struct {
 	version    string
 }
 
-// NewClient constructs a new Client using the provided configuration.
 func NewClient(cfg Config) *Client {
 	timeout := time.Duration(cfg.Timeout) * time.Second
 	if timeout <= 0 {
@@ -92,13 +89,26 @@ func NewClient(cfg Config) *Client {
 		apiKey:     cfg.APIKey,
 		basicUser:  strings.TrimSpace(cfg.BasicUser),
 		basicPass:  strings.TrimSpace(cfg.BasicPass),
-		httpClient: client,
+		httpClient: withoutAPIKeyOffHost(client),
 		userAgent:  ua,
 		version:    version,
 	}
 }
 
-// Indexer represents a configured Prowlarr indexer returned by the API.
+func withoutAPIKeyOffHost(client *http.Client) *http.Client {
+	guarded := *client
+	guarded.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+			req.Header.Del("X-Api-Key")
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &guarded
+}
+
 type Indexer struct {
 	ID                 int    `json:"id"`
 	Name               string `json:"name"`
@@ -106,10 +116,9 @@ type Indexer struct {
 	Implementation     string `json:"implementation"`
 	ImplementationName string `json:"implementationName"`
 	Enable             bool   `json:"enable"`
-	Protocol           string `json:"protocol"` // "unknown", "usenet", "torrent"
+	Protocol           string `json:"protocol"`
 }
 
-// IndexerDetail represents detailed information about a Prowlarr indexer
 type IndexerDetail struct {
 	ID                 int            `json:"id"`
 	Name               string         `json:"name"`
@@ -120,7 +129,6 @@ type IndexerDetail struct {
 	Fields             []IndexerField `json:"fields"`
 }
 
-// IndexerField represents a configuration field for an indexer
 type IndexerField struct {
 	Order    int    `json:"order"`
 	Name     string `json:"name"`
@@ -130,7 +138,6 @@ type IndexerField struct {
 	Advanced bool   `json:"advanced"`
 }
 
-// SearchIndexer performs a Torznab search via the specified Prowlarr indexer ID.
 func (c *Client) SearchIndexer(ctx context.Context, indexerID string, params map[string]string) (gojackett.Rss, error) {
 	var rss gojackett.Rss
 
@@ -187,18 +194,13 @@ func (c *Client) SearchIndexer(ctx context.Context, indexerID string, params map
 		}
 	}
 
-	// Read the response body
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return rss, fmt.Errorf("failed to read prowlarr response: %w", err)
 	}
 
-	// Check if the response is an error
 	bodyStr := strings.TrimSpace(string(body))
 	if strings.HasPrefix(bodyStr, "<error") {
-		// Prowlarr records upstream Torznab body errors as indexer failures, then
-		// returns the post-search failure as HTTP 429 with Retry-After:
-		// https://github.com/Prowlarr/Prowlarr/blob/50f3e7d33068e362fcd4e51f78ea6990f92623c9/src/Prowlarr.Api.V1/Indexers/NewznabController.cs#L180-L188
 		var torznabErr TorznabError
 		if err := xml.Unmarshal(body, &torznabErr); err != nil {
 			return rss, fmt.Errorf("failed to decode torznab error response: %w", err)
@@ -206,7 +208,6 @@ func (c *Client) SearchIndexer(ctx context.Context, indexerID string, params map
 		return rss, fmt.Errorf("torznab error %s: %s", torznabErr.Code, torznabErr.Message)
 	}
 
-	// Decode the RSS response
 	if err := xml.Unmarshal(body, &rss); err != nil {
 		return rss, fmt.Errorf("failed to decode prowlarr response: %w", err)
 	}
@@ -214,7 +215,6 @@ func (c *Client) SearchIndexer(ctx context.Context, indexerID string, params map
 	return rss, nil
 }
 
-// GetIndexers retrieves all configured indexers from the Prowlarr instance.
 func (c *Client) GetIndexers(ctx context.Context) ([]Indexer, error) {
 	if c.httpClient == nil {
 		return nil, errors.New("prowlarr HTTP client is not configured")
@@ -248,7 +248,6 @@ func (c *Client) GetIndexers(ctx context.Context) ([]Indexer, error) {
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		// continue
 	case http.StatusNotFound:
 		return nil, errors.New("prowlarr endpoint not found (404)")
 	case http.StatusUnauthorized, http.StatusForbidden:
@@ -265,7 +264,6 @@ func (c *Client) GetIndexers(ctx context.Context) ([]Indexer, error) {
 	return payload, nil
 }
 
-// GetIndexer retrieves detailed information about a specific indexer from Prowlarr
 func (c *Client) GetIndexer(ctx context.Context, indexerID int) (*IndexerDetail, error) {
 	if c.httpClient == nil {
 		return nil, errors.New("prowlarr HTTP client is not configured")
@@ -299,7 +297,6 @@ func (c *Client) GetIndexer(ctx context.Context, indexerID int) (*IndexerDetail,
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		// continue
 	case http.StatusNotFound:
 		return nil, fmt.Errorf("prowlarr indexer %d not found (404)", indexerID)
 	case http.StatusUnauthorized, http.StatusForbidden:
@@ -316,21 +313,17 @@ func (c *Client) GetIndexer(ctx context.Context, indexerID int) (*IndexerDetail,
 	return &payload, nil
 }
 
-// ExtractDomainFromIndexerFields extracts the tracker domain from Prowlarr indexer configuration fields
 func ExtractDomainFromIndexerFields(fields []IndexerField) string {
-	// Look for common field names that contain the tracker URL
 	for _, field := range fields {
 		if field.Value == nil {
 			continue
 		}
 
-		// Convert value to string
 		valueStr := fmt.Sprintf("%v", field.Value)
 		if valueStr == "" {
 			continue
 		}
 
-		// Check for common field names that contain URLs
 		fieldName := strings.ToLower(field.Name)
 		if fieldName == "baseurl" || fieldName == "base_url" || fieldName == "url" || fieldName == "siteurl" || fieldName == "site_url" {
 			if domain := extractDomainFromURL(valueStr); domain != "" {
@@ -338,7 +331,6 @@ func ExtractDomainFromIndexerFields(fields []IndexerField) string {
 			}
 		}
 
-		// Also check if the value looks like a URL
 		if strings.HasPrefix(valueStr, "http://") || strings.HasPrefix(valueStr, "https://") {
 			if domain := extractDomainFromURL(valueStr); domain != "" {
 				return domain
@@ -349,32 +341,80 @@ func ExtractDomainFromIndexerFields(fields []IndexerField) string {
 	return ""
 }
 
-// extractDomainFromURL extracts the domain from a URL string (copied from jackett service)
 func extractDomainFromURL(urlStr string) string {
 	if urlStr == "" {
 		return ""
 	}
 
-	// Parse the URL
 	u, err := url.Parse(urlStr)
 	if err != nil {
 		return ""
 	}
 
-	// Extract hostname
 	hostname := u.Hostname()
 	if hostname == "" {
 		return ""
 	}
 
-	// Remove common subdomains
 	parts := strings.Split(hostname, ".")
 	if len(parts) >= 3 {
-		// Remove www, api, etc.
 		if parts[0] == "www" || parts[0] == "api" || parts[0] == "tracker" {
 			hostname = strings.Join(parts[1:], ".")
 		}
 	}
 
 	return hostname
+}
+
+type IndexerStatus struct {
+	IndexerID    int
+	DisabledTill time.Time
+}
+
+type indexerStatusPayload struct {
+	IndexerID    int        `json:"indexerId"`
+	DisabledTill *time.Time `json:"disabledTill"`
+}
+
+func (c *Client) GetIndexerStatus(ctx context.Context) ([]IndexerStatus, error) {
+	endpoint, err := url.JoinPath(c.host, "api", "v1", "indexerstatus")
+	if err != nil {
+		return nil, fmt.Errorf("failed to build prowlarr endpoint: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build prowlarr request: %w", err)
+	}
+	if c.apiKey != "" {
+		req.Header.Set("X-Api-Key", c.apiKey)
+	}
+	if c.basicUser != "" {
+		req.SetBasicAuth(c.basicUser, c.basicPass)
+	}
+	req.Header.Set("User-Agent", c.userAgent)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query prowlarr: %w", redact.URLError(err))
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("prowlarr indexer status returned status %d", resp.StatusCode)
+	}
+
+	var payload []indexerStatusPayload
+	if err := jsonv2.UnmarshalRead(resp.Body, &payload); err != nil {
+		return nil, fmt.Errorf("failed to decode prowlarr indexer status: %w", err)
+	}
+
+	statuses := make([]IndexerStatus, 0, len(payload))
+	for _, entry := range payload {
+		if entry.DisabledTill == nil {
+			continue
+		}
+		statuses = append(statuses, IndexerStatus{IndexerID: entry.IndexerID, DisabledTill: *entry.DisabledTill})
+	}
+	return statuses, nil
 }

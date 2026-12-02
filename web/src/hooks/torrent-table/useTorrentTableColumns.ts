@@ -5,25 +5,21 @@
 
 import { createColumns, type TableViewMode } from "@/components/torrents/TorrentTableColumns"
 import type { TorrentTableColumnDef } from "@/components/torrents/tanstackTableFeatures"
+import type { IncognitoView } from "@/lib/incognito"
 import type { SpeedUnit } from "@/lib/speedUnits"
 import type { TrackerCustomizationLookup } from "@/lib/tracker-customizations"
 import type { Torrent } from "@/types"
 import type { TFunction } from "i18next"
-import { type RefObject, useMemo } from "react"
+import { useMemo } from "react"
 
 export interface UseTorrentTableColumnsParams {
-  // Selection enhancers (from useTorrentSelection)
-  shiftPressedRef: RefObject<boolean>
-  lastSelectedIndexRef: RefObject<number | null>
   handleSelectAll: () => void
   isSelectAllChecked: boolean
   isSelectAllIndeterminate: boolean
-  handleRowSelection: (selectionIdentity: string, checked: boolean, rowId?: string) => void
-  getSelectionIdentity: (torrent: Torrent) => string
-  isAllSelected: boolean
-  excludedFromSelectAll: Set<string>
-  // Display / format
-  incognitoMode: boolean
+  isTorrentSelected: (torrent: Torrent) => boolean
+  handleCheckboxPointerDown: (event: React.PointerEvent<HTMLElement>) => void
+  handleCheckboxChange: (torrent: Torrent, rowId: string, checked: boolean) => void
+  incognito: IncognitoView
   speedUnit: SpeedUnit
   trackerIcons?: Record<string, string>
   formatTimestamp: (timestamp: number, relative?: boolean) => string
@@ -35,7 +31,6 @@ export interface UseTorrentTableColumnsParams {
   trackerCustomizationLookup?: TrackerCustomizationLookup
   isReadOnly: boolean
   t: TFunction
-  // Data (for the duplicate-identity counts that feed the table's getRowId)
   sortedTorrents: Torrent[]
 }
 
@@ -44,23 +39,14 @@ export interface TorrentTableColumns {
   torrentIdentityCounts: Map<string, number>
 }
 
-/**
- * Builds the table column definitions (via createColumns) and the per-identity
- * duplicate counts the table's getRowId uses. Kept as a hook so the heavy
- * createColumns call stays memoized over its exact inputs and the torrent table
- * orchestrator only consumes the result.
- */
 export function useTorrentTableColumns({
-  shiftPressedRef,
-  lastSelectedIndexRef,
   handleSelectAll,
   isSelectAllChecked,
   isSelectAllIndeterminate,
-  handleRowSelection,
-  getSelectionIdentity,
-  isAllSelected,
-  excludedFromSelectAll,
-  incognitoMode,
+  isTorrentSelected,
+  handleCheckboxPointerDown,
+  handleCheckboxChange,
+  incognito,
   speedUnit,
   trackerIcons,
   formatTimestamp,
@@ -74,23 +60,16 @@ export function useTorrentTableColumns({
   t,
   sortedTorrents,
 }: UseTorrentTableColumnsParams): TorrentTableColumns {
-  // Memoize columns to avoid unnecessary recalculations
   const columns = useMemo(
     () => createColumns({
-      incognitoMode,
-      selectionEnhancers: {
-        shiftPressedRef,
-        lastSelectedIndexRef,
-        // Pass custom selection handlers
-        customSelectAll: {
-          onSelectAll: handleSelectAll,
-          isAllSelected: isSelectAllChecked,
-          isIndeterminate: isSelectAllIndeterminate,
-        },
-        onRowSelection: handleRowSelection,
-        getSelectionIdentity,
-        isAllSelected,
-        excludedFromSelectAll,
+      incognito,
+      selection: isReadOnly ? undefined : {
+        onSelectAll: handleSelectAll,
+        isAllChecked: isSelectAllChecked,
+        isIndeterminate: isSelectAllIndeterminate,
+        isSelected: isTorrentSelected,
+        onCheckboxPointerDown: handleCheckboxPointerDown,
+        onCheckboxChange: handleCheckboxChange,
       },
       speedUnit,
       trackerIcons,
@@ -100,10 +79,8 @@ export function useTorrentTableColumns({
       showInstanceColumn: isUnifiedView && isCrossInstanceEndpoint,
       viewMode: desktopViewMode as TableViewMode,
       trackerCustomizationLookup,
-      includeSelectionColumn: !isReadOnly,
     }, t),
-    // shiftPressedRef/lastSelectedIndexRef are stable refs (passed in); listed to satisfy exhaustive-deps.
-    [shiftPressedRef, lastSelectedIndexRef, incognitoMode, speedUnit, trackerIcons, formatTimestamp, handleSelectAll, isSelectAllChecked, isSelectAllIndeterminate, handleRowSelection, getSelectionIdentity, isAllSelected, excludedFromSelectAll, instanceMaxRatio, supportsTrackerHealth, isUnifiedView, isCrossInstanceEndpoint, desktopViewMode, trackerCustomizationLookup, isReadOnly, t]
+    [incognito, speedUnit, trackerIcons, formatTimestamp, handleSelectAll, isSelectAllChecked, isSelectAllIndeterminate, isTorrentSelected, handleCheckboxPointerDown, handleCheckboxChange, instanceMaxRatio, supportsTrackerHealth, isUnifiedView, isCrossInstanceEndpoint, desktopViewMode, trackerCustomizationLookup, isReadOnly, t]
   )
 
   const torrentIdentityCounts = useMemo(() => {

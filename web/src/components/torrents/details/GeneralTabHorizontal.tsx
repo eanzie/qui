@@ -3,21 +3,21 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { Button } from "@/components/ui/button"
+import { CopyButton } from "@/components/ui/copy-button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Separator } from "@/components/ui/separator"
 import { TruncatedText } from "@/components/ui/truncated-text"
 import { useDateTimeFormatters } from "@/hooks/useDateTimeFormatters"
-import { api } from "@/lib/api"
+import { useTorrentDetailTab } from "@/hooks/useTorrentDetailTab"
+import { useIncognito } from "@/lib/incognito"
 import { renderTextWithLinks } from "@/lib/linkUtils"
 import { formatSpeedWithUnit, type SpeedUnit } from "@/lib/speedUnits"
-import { copyTextToClipboard, formatBytes, formatDuration, getRatioColor } from "@/lib/utils"
+import { formatBytes, formatDuration, getRatioColor } from "@/lib/utils"
 import type { Torrent, TorrentProperties } from "@/types"
-import { useQuery } from "@tanstack/react-query"
-import { Copy, Loader2 } from "lucide-react"
+import { Loader2 } from "lucide-react"
 import { memo, useMemo } from "react"
 import { useTranslation } from "react-i18next"
-import { toast } from "sonner"
+import { CategoryTagBadges } from "./CategoryTagBadges"
 import { PieceBar } from "./PieceBar"
 import { StatRow } from "./StatRow"
 
@@ -29,15 +29,11 @@ interface GeneralTabHorizontalProps {
   speedUnit: SpeedUnit
   downloadLimit: number
   uploadLimit: number
-  displayName?: string
-  displaySavePath: string
-  displayTempPath?: string
   tempPathEnabled: boolean
-  displayInfohashV1: string
-  displayInfohashV2?: string
-  displayComment?: string
-  displayCreatedBy?: string
+  infohashV1: string
+  infohashV2?: string
   queueingEnabled?: boolean
+  reannounceIn?: string
 }
 
 export const GeneralTabHorizontal = memo(function GeneralTabHorizontal({
@@ -48,40 +44,37 @@ export const GeneralTabHorizontal = memo(function GeneralTabHorizontal({
   speedUnit,
   downloadLimit,
   uploadLimit,
-  displayName,
-  displaySavePath,
-  displayTempPath,
   tempPathEnabled,
-  displayInfohashV1,
-  displayInfohashV2,
-  displayComment,
-  displayCreatedBy,
+  infohashV1,
+  infohashV2,
   queueingEnabled,
+  reannounceIn,
 }: GeneralTabHorizontalProps) {
   const { t } = useTranslation("torrents")
   const { formatTimestamp } = useDateTimeFormatters()
+  const incognito = useIncognito()
+  const savePath = properties?.save_path ?? ""
+  const tempPath = properties?.download_path ?? ""
+  const displayName = incognito.torrentName(torrent)
+  const displaySavePath = incognito.savePath(savePath)
+  const displayTempPath = incognito.savePath(tempPath)
+  const displayInfohashV1 = incognito.hash(infohashV1)
+  const displayInfohashV2 = incognito.hash(infohashV2 ?? "")
+  const displayComment = incognito.comment(properties?.comment ?? "")
+  const displayCreatedBy = incognito.createdBy(properties?.created_by ?? "")
 
-  // Only fetch piece states when downloading or rechecking (not needed for completed torrents)
   const isDownloading = torrent.progress < 1
   const isChecking = torrent.state?.includes("checking") ?? false
   const needsPieceStates = isDownloading || isChecking
 
-  const { data: pieceStates, isLoading: loadingPieces } = useQuery({
-    queryKey: ["torrent-piece-states", instanceId, torrent.hash],
-    queryFn: () => api.getTorrentPieceStates(instanceId, torrent.hash),
-    enabled: instanceId != null && !!torrent.hash && needsPieceStates,
-    staleTime: 3000,
-    refetchInterval: needsPieceStates ? 5000 : false,
-  })
+  const { data: pieceStates, isLoading: loadingPieces } = useTorrentDetailTab(instanceId, needsPieceStates ? torrent.hash : null, "pieces")
 
-  // Calculate pieces stats from actual piece states when available (more accurate than properties)
   const piecesStats = useMemo(() => {
     const totalFromProperties = properties?.pieces_num || 0
     const haveFromProperties = properties?.pieces_have || 0
     const isCompleteFromProperties = (properties?.completion_date != null && properties.completion_date !== -1)
       || (totalFromProperties > 0 && haveFromProperties >= totalFromProperties)
 
-    // When we don't need piece states anymore, prefer properties (react-query can keep stale pieceStates cached).
     if (!needsPieceStates) {
       const total = totalFromProperties
       const have = isCompleteFromProperties ? total : haveFromProperties
@@ -95,21 +88,11 @@ export const GeneralTabHorizontal = memo(function GeneralTabHorizontal({
       const progress = (have / total) * 100
       return { have, total, progress }
     }
-    // For completed torrents (no piece states fetched), use properties
     const total = totalFromProperties
     const have = haveFromProperties
     const progress = total > 0 ? (have / total) * 100 : 0
     return { have, total, progress }
   }, [needsPieceStates, pieceStates, properties?.completion_date, properties?.pieces_have, properties?.pieces_num])
-
-  const copyToClipboard = async (text: string, label: string) => {
-    try {
-      await copyTextToClipboard(text)
-      toast.success(t("detailsPanel.toast.copied", { type: label }))
-    } catch {
-      toast.error(t("detailsPanel.toast.copyFailed"))
-    }
-  }
 
   const downloadLimitLabel = downloadLimit > 0? formatSpeedWithUnit(downloadLimit, speedUnit): t("generalTab.unlimited")
   const uploadLimitLabel = uploadLimit > 0? formatSpeedWithUnit(uploadLimit, speedUnit): t("generalTab.unlimited")
@@ -140,28 +123,21 @@ export const GeneralTabHorizontal = memo(function GeneralTabHorizontal({
   return (
     <ScrollArea className="h-full">
       <div className="p-3">
-        {/* Row 1: Name + Size */}
+        <CategoryTagBadges torrent={torrent} className="mb-2 flex flex-wrap gap-1.5" />
         <div className="grid grid-cols-2 gap-6 h-5">
           <div className="flex items-start gap-2 min-w-0">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
+            <span className="text-10 font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
               {t("generalTab.name")}
             </span>
             <TruncatedText className="text-xs font-mono text-muted-foreground">
               {displayName || t("generalTab.na")}
             </TruncatedText>
             {displayName && (
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-5 w-5 shrink-0"
-                onClick={() => copyToClipboard(displayName, t("generalTab.name"))}
-              >
-                <Copy className="h-4 w-4" />
-              </Button>
+              <CopyButton value={torrent.name} label={t("detailsPanel.labels.torrentName")} className="h-5 w-5" iconClassName="h-4 w-4" />
             )}
           </div>
           <div className="flex items-start gap-2 min-w-0">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
+            <span className="text-10 font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
               {t("generalTab.size")}
             </span>
             <span className="text-xs text-muted-foreground">
@@ -170,93 +146,62 @@ export const GeneralTabHorizontal = memo(function GeneralTabHorizontal({
           </div>
         </div>
 
-        {/* Row 2: Hash v1 + Hash v2 */}
         <div className="grid grid-cols-2 gap-6 h-5">
           <div className="flex items-start gap-2 min-w-0">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
+            <span className="text-10 font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
               {t("generalTab.hashV1")}
             </span>
             <TruncatedText className="text-xs font-mono text-muted-foreground">
               {displayInfohashV1 || t("generalTab.na")}
             </TruncatedText>
             {displayInfohashV1 && (
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-5 w-5 shrink-0"
-                onClick={() => copyToClipboard(displayInfohashV1, t("generalTab.hashV1"))}
-              >
-                <Copy className="h-4 w-4" />
-              </Button>
+              <CopyButton value={infohashV1} label={t("detailsPanel.labels.infoHashV1")} className="h-5 w-5" iconClassName="h-4 w-4" />
             )}
           </div>
           {displayInfohashV2 && (
             <div className="flex items-start gap-2 min-w-0">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
+              <span className="text-10 font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
                 {t("generalTab.hashV2")}
               </span>
               <TruncatedText className="text-xs font-mono text-muted-foreground">
                 {displayInfohashV2}
               </TruncatedText>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-5 w-5 shrink-0"
-                onClick={() => copyToClipboard(displayInfohashV2, t("generalTab.hashV2"))}
-              >
-                <Copy className="h-4 w-4" />
-              </Button>
+              <CopyButton value={infohashV2 ?? ""} label={t("detailsPanel.labels.infoHashV2")} className="h-5 w-5" iconClassName="h-4 w-4" />
             </div>
           )}
         </div>
 
-        {/* Row 3: Save Path + Temp Path (if enabled) */}
         <div className="grid grid-cols-2 gap-6 h-5">
           <div className="flex items-start gap-2 min-w-0">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
+            <span className="text-10 font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
               {t("generalTab.savePath")}
             </span>
             <TruncatedText className="text-xs font-mono text-muted-foreground">
               {displaySavePath || t("generalTab.na")}
             </TruncatedText>
             {displaySavePath && (
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-5 w-5 shrink-0"
-                onClick={() => copyToClipboard(displaySavePath, t("generalTab.savePath"))}
-              >
-                <Copy className="h-4 w-4" />
-              </Button>
+              <CopyButton value={savePath} label={t("detailsPanel.labels.savePath")} className="h-5 w-5" iconClassName="h-4 w-4" />
             )}
           </div>
           {tempPathEnabled && displayTempPath ? (
             <div className="flex items-start gap-2 min-w-0">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
+              <span className="text-10 font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
                 {t("generalTab.tempPath")}
               </span>
               <TruncatedText className="text-xs font-mono text-muted-foreground">
                 {displayTempPath}
               </TruncatedText>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-5 w-5 shrink-0"
-                onClick={() => copyToClipboard(displayTempPath, t("generalTab.tempPath"))}
-              >
-                <Copy className="h-4 w-4" />
-              </Button>
+              <CopyButton value={tempPath} label={t("detailsPanel.labels.downloadPath")} className="h-5 w-5" iconClassName="h-4 w-4" />
             </div>
           ) : null}
         </div>
 
 
-        {/* Row 4: Comment & Created By */}
-        {(displayComment) && (
+        {(displayComment || displayCreatedBy) && (
           <div className="grid grid-cols-2 gap-6">
             {displayComment && (
               <div className="flex items-start gap-2 min-w-0">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
+                <span className="text-10 font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
                   {t("generalTab.comment")}
                 </span>
                 <span className="min-w-0 flex-1 font-mono text-xs text-muted-foreground whitespace-pre-wrap break-words">
@@ -266,12 +211,12 @@ export const GeneralTabHorizontal = memo(function GeneralTabHorizontal({
             )}
             {displayCreatedBy && (
               <div className="flex items-start gap-2 min-w-0">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
+                <span className="text-10 font-semibold uppercase tracking-wider text-muted-foreground shrink-0 whitespace-nowrap">
                   {t("generalTab.createdBy")}
                 </span>
-                <span className="min-w-0 flex-1 text-xs text-muted-foreground truncate" title={displayCreatedBy}>
+                <TruncatedText className="min-w-0 flex-1 text-xs text-muted-foreground">
                   {renderTextWithLinks(displayCreatedBy)}
-                </span>
+                </TruncatedText>
               </div>
             )}
           </div>
@@ -279,11 +224,9 @@ export const GeneralTabHorizontal = memo(function GeneralTabHorizontal({
 
         <Separator className="opacity-30 mt-2" />
 
-        {/* Row 5: Transfer Stats + Network + Time + Limits */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-x-6 gap-y-6 lg:gap-y-0 m-0 mt-2">
-          {/* Transfer Stats */}
           <div className="space-y-1">
-            <h4 className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">{t("generalTab.transfer")}</h4>
+            <h4 className="text-10 font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">{t("generalTab.transfer")}</h4>
             <StatRow label={t("generalTab.downloaded")} value={formatBytes(properties.total_downloaded || 0)} />
             <StatRow label={t("generalTab.uploaded")} value={formatBytes(properties.total_uploaded || 0)} />
             <StatRow
@@ -295,18 +238,17 @@ export const GeneralTabHorizontal = memo(function GeneralTabHorizontal({
             {torrent.seq_dl && <StatRow label={t("generalTab.sequentialDownload")} value={t("generalTab.enabled")} />}
           </div>
 
-          {/* Network */}
           <div className="space-y-1">
-            <h4 className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">{t("generalTab.network")}</h4>
+            <h4 className="text-10 font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">{t("generalTab.network")}</h4>
             <StatRow
               label="DL"
               value={`${formatSpeedWithUnit(properties.dl_speed || 0, speedUnit)} - (${formatSpeedWithUnit(properties.dl_speed_avg || 0, speedUnit)} avg.)`}
-              highlight="green"
+              valueClassName="text-chart-text-2"
             />
             <StatRow
               label="UL"
               value={`${formatSpeedWithUnit(properties.up_speed || 0, speedUnit)} - (${formatSpeedWithUnit(properties.up_speed_avg || 0, speedUnit)} avg.)`}
-              highlight="blue"
+              valueClassName="text-chart-text-3"
             />
             <StatRow
               label={t("generalTab.seeds")}
@@ -329,11 +271,11 @@ export const GeneralTabHorizontal = memo(function GeneralTabHorizontal({
             )}
           </div>
 
-          {/* Time */}
           <div className="space-y-1">
-            <h4 className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">{t("generalTab.time")}</h4>
+            <h4 className="text-10 font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">{t("generalTab.time")}</h4>
             <StatRow label={t("generalTab.timeActive")} value={formatDuration(properties.time_elapsed || 0)} />
             <StatRow label={t("generalTab.seedingTime")} value={formatDuration(properties.seeding_time || 0)} />
+            {reannounceIn !== undefined && <StatRow label={t("tableColumns.reannounce")} value={reannounceIn} />}
             <StatRow label={t("generalTab.addedOn")} value={formatTimestamp(properties.addition_date, true)} />
             {properties.completion_date > 0 && (
               <StatRow label={t("generalTab.completedOn")} value={formatTimestamp(properties.completion_date, true)} />
@@ -343,9 +285,8 @@ export const GeneralTabHorizontal = memo(function GeneralTabHorizontal({
             )}
           </div>
 
-          {/* Limits */}
           <div className="space-y-1">
-            <h4 className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">{t("generalTab.limits")}</h4>
+            <h4 className="text-10 font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">{t("generalTab.limits")}</h4>
             <StatRow label={t("generalTab.ratioLimit")} value={torrent.max_ratio > 0 ? torrent.max_ratio.toFixed(2) : "∞"} />
             <StatRow label={t("generalTab.downLimit")} value={downloadLimitLabel} />
             <StatRow label={t("generalTab.upLimit")} value={uploadLimitLabel} />
@@ -362,11 +303,10 @@ export const GeneralTabHorizontal = memo(function GeneralTabHorizontal({
           </div>
         </div>
 
-        {/* Pieces visualization */}
         <Separator className="opacity-30 mt-2" />
         <div className="mt-2">
           <div className="flex items-center justify-between mb-1.5">
-            <h4 className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+            <h4 className="text-10 font-semibold uppercase tracking-wider text-muted-foreground">
               {t("generalTab.pieces")}
             </h4>
             <span className="text-xs text-muted-foreground tabular-nums">

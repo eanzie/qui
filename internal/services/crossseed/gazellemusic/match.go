@@ -4,256 +4,129 @@
 package gazellemusic
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"math"
 	"path"
-	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
+
+	"github.com/autobrr/go-torrent/metainfo"
+
+	"github.com/autobrr/qui/pkg/infohash"
 )
+
+type MatchKind string
 
 const maxSearchResults = 20
 
+const (
+	MatchHash MatchKind = "hash"
+	MatchSize MatchKind = "size"
+)
+
 type Match struct {
-	Host       string
-	SourceFlag string
-	TorrentID  int64
-	GroupID    int64
-	Size       int64
-	Title      string
-	Reason     string // "hash", "size", "filelist"
+	Host        string
+	SourceFlag  string
+	TorrentID   int64
+	GroupID     int64
+	Size        int64
+	Title       string
+	Kind        MatchKind
+	TargetHash  infohash.Hash
+	QueriedHash infohash.Hash
 }
 
-// FindMatch returns nil, nil when the tracker has no copy. A failed lookup
-// (tracker down, rate limited) returns the error instead of a miss, so the
-// caller does not stamp a cooldown on a torrent that was never checked.
-func FindMatch(ctx context.Context, c *Client, torrentBytes []byte, localFiles map[string]int64, totalSize int64) (*Match, error) {
-	// 1) Hash-based match (preferred).
-	if torrentBytes != nil {
-		if hashes, err := c.TargetHashes(torrentBytes); err == nil {
-			for _, targetHash := range hashes {
-				res, err := c.SearchByHash(ctx, targetHash)
-				if err != nil {
-					return nil, err
-				}
-				if res != nil {
-					return &Match{
-						Host:       c.Host(),
-						SourceFlag: c.SourceFlag(),
-						TorrentID:  res.TorrentID,
-						GroupID:    res.GroupID,
-						Size:       res.Size,
-						Title:      res.Title,
-						Reason:     "hash",
-					}, nil
-				}
-			}
-		}
-	}
+var ErrInconsistentIdentity = errors.New("hash lookup returned inconsistent target identity")
 
-	// 2) Filename search + verify by size/filelist.
+func FindMatch(ctx context.Context, c *Client, torrentBytes []byte, localFiles map[string]int64, totalSize int64) (*Match, error) {
+	var currentFlagHash, oldFlagHashes []infohash.Hash
+	if hashes, err := c.TargetHashes(torrentBytes); err == nil && len(hashes) > 0 {
+		currentFlagHash, oldFlagHashes = hashes[:1], hashes[1:]
+	}
+	if match, err := findByHash(ctx, c, currentFlagHash); match != nil || err != nil {
+		return match, err
+	}
+	searchFiles := localFiles
+	if files, err := torrentFileSizes(torrentBytes); err == nil {
+		searchFiles = files
+	}
+	match, decided, searchErr := findByFilename(ctx, c, searchFiles, totalSize)
+	if decided {
+		return match, searchErr
+	}
+	if match, err := findByHash(ctx, c, oldFlagHashes); match != nil || err != nil {
+		return match, err
+	}
+	return nil, searchErr
+}
+
+func findByHash(ctx context.Context, c *Client, hashes []infohash.Hash) (*Match, error) {
+	for _, targetHash := range hashes {
+		res, err := c.SearchByHash(ctx, targetHash)
+		if err != nil {
+			return nil, err
+		}
+		if res == nil {
+			continue
+		}
+		if res.InfoHash.IsZero() {
+			res.InfoHash = targetHash
+		}
+		if !validIdentity(res.TorrentID, res.Size, res.InfoHash) || res.InfoHash != targetHash {
+			return nil, ErrInconsistentIdentity
+		}
+		return &Match{Host: c.Host(), SourceFlag: c.SourceFlag(), TorrentID: res.TorrentID, GroupID: res.GroupID, Size: res.Size, Title: res.Title, Kind: MatchHash, TargetHash: res.InfoHash, QueriedHash: targetHash}, nil
+	}
+	return nil, nil
+}
+
+func findByFilename(ctx context.Context, c *Client, localFiles map[string]int64, totalSize int64) (match *Match, decided bool, err error) {
 	var lookupErr error
-	searchFiles := selectSearchFilenames(localFiles, 5)
-	for _, fname := range searchFiles {
+	for _, fname := range selectSearchFilenames(localFiles, 5) {
 		query := makeSearchQuery(fname)
 		if query == "" {
 			continue
 		}
-
 		results, err := c.SearchByFilename(ctx, query)
-		if errors.Is(err, ErrAccessDenied) {
-			return nil, err
+		if errors.Is(err, ErrAccessDenied) || IsRateLimited(err) {
+			return nil, true, err
 		}
 		if err != nil {
 			lookupErr = err
 			continue
 		}
-
 		for _, r := range results {
-			if r.Size == totalSize && r.TorrentID > 0 {
-				return &Match{
-					Host:       c.Host(),
-					SourceFlag: c.SourceFlag(),
-					TorrentID:  r.TorrentID,
-					GroupID:    r.GroupID,
-					Size:       r.Size,
-					Title:      r.Title,
-					Reason:     "size",
-				}, nil
+			if totalSize > 0 && r.Size == totalSize && r.TorrentID > 0 {
+				return &Match{Host: c.Host(), SourceFlag: c.SourceFlag(), TorrentID: r.TorrentID, GroupID: r.GroupID, Size: r.Size, Title: r.Title, Kind: MatchSize}, true, nil
 			}
 		}
-
-		if len(results) > maxSearchResults {
-			continue
-		}
-
-		// Pre-filter by size proximity (within 10% tolerance).
-		sizeTolerance := float64(totalSize) * 0.1
-		for _, r := range results {
-			sizeDiff := math.Abs(float64(r.Size) - float64(totalSize))
-			if sizeDiff > sizeTolerance {
-				continue
-			}
-
-			torrentResp, err := c.GetTorrent(ctx, r.TorrentID)
-			if errors.Is(err, ErrAccessDenied) {
-				return nil, err
-			}
-			if err != nil {
-				lookupErr = err
-				continue
-			}
-			if torrentResp == nil {
-				continue
-			}
-
-			remoteFiles := parseFileList(torrentResp.Torrent.FileList)
-			if filesConflict(localFiles, remoteFiles) {
-				continue
-			}
-
-			return &Match{
-				Host:       c.Host(),
-				SourceFlag: c.SourceFlag(),
-				TorrentID:  r.TorrentID,
-				GroupID:    r.GroupID,
-				Size:       r.Size,
-				Title:      r.Title,
-				Reason:     "filelist",
-			}, nil
-		}
-
-		// Stop early if we already tried a music file.
-		if isMusicFile(fname) {
-			break
+		if len(results) <= maxSearchResults && isMusicFile(fname) {
+			return nil, true, lookupErr
 		}
 	}
-
-	return nil, lookupErr
+	return nil, false, lookupErr
 }
 
-func parseFileList(fileList string) map[string]int64 {
-	result := make(map[string]int64)
-
-	for line := range strings.SplitSeq(fileList, "|||") {
-		parts := strings.Split(line, "{{{")
-		if len(parts) != 2 {
-			continue
-		}
-		fileName := parts[0]
-		sizeStr := strings.TrimSuffix(parts[1], "}}}")
-		size, err := strconv.ParseInt(sizeStr, 10, 64)
-		if err != nil {
-			continue
-		}
-		fileName = path.Clean(fileName)
-		result[fileName] = size
+func torrentFileSizes(torrentBytes []byte) (map[string]int64, error) {
+	mi, err := metainfo.Load(bytes.NewReader(torrentBytes))
+	if err != nil {
+		return nil, err
 	}
-
-	return result
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		return nil, err
+	}
+	files := make(map[string]int64)
+	for _, f := range info.UpvertedFiles() {
+		files[path.Join(append([]string{info.BestName()}, f.BestPath()...)...)] = f.Length
+	}
+	return files, nil
 }
 
-func filesConflict(localFiles, remoteFiles map[string]int64) bool {
-	if len(localFiles) != len(remoteFiles) {
-		return true
-	}
-
-	type fileSig struct {
-		size int64
-		name string // normalized relative path (root folder stripped when consistent)
-	}
-
-	singleRoot := func(files map[string]int64) string {
-		root := ""
-		for name := range files {
-			n := strings.TrimPrefix(path.Clean(strings.ReplaceAll(name, "\\", "/")), "./")
-			n = strings.TrimPrefix(n, "/")
-			if n == "" || n == "." {
-				return ""
-			}
-			parts := strings.Split(n, "/")
-			if len(parts) < 2 {
-				return ""
-			}
-			if parts[0] == "" {
-				return ""
-			}
-			if root == "" {
-				root = parts[0]
-				continue
-			}
-			if root != parts[0] {
-				return ""
-			}
-		}
-		return root
-	}
-
-	localRoot := singleRoot(localFiles)
-	remoteRoot := singleRoot(remoteFiles)
-
-	normalize := func(name string, root string) string {
-		n := strings.ReplaceAll(name, "\\", "/")
-		n = strings.TrimPrefix(path.Clean(n), "./")
-		n = strings.TrimPrefix(n, "/")
-		if root != "" {
-			prefix := root + "/"
-			if trimmed, ok := strings.CutPrefix(n, prefix); ok {
-				n = trimmed
-			}
-		}
-		if n == "." {
-			n = ""
-		}
-		parts := strings.Split(n, "/")
-		out := make([]string, 0, len(parts))
-		for _, part := range parts {
-			if part == "" || part == "." {
-				continue
-			}
-			out = append(out, normalizeFilenameForCompare(part))
-		}
-		return strings.Join(out, "/")
-	}
-
-	localSigs := make([]fileSig, 0, len(localFiles))
-	for name, size := range localFiles {
-		localSigs = append(localSigs, fileSig{
-			size: size,
-			name: normalize(name, localRoot),
-		})
-	}
-	remoteSigs := make([]fileSig, 0, len(remoteFiles))
-	for name, size := range remoteFiles {
-		remoteSigs = append(remoteSigs, fileSig{
-			size: size,
-			name: normalize(name, remoteRoot),
-		})
-	}
-
-	sort.Slice(localSigs, func(i, j int) bool {
-		if localSigs[i].size != localSigs[j].size {
-			return localSigs[i].size < localSigs[j].size
-		}
-		return localSigs[i].name < localSigs[j].name
-	})
-	sort.Slice(remoteSigs, func(i, j int) bool {
-		if remoteSigs[i].size != remoteSigs[j].size {
-			return remoteSigs[i].size < remoteSigs[j].size
-		}
-		return remoteSigs[i].name < remoteSigs[j].name
-	})
-
-	for i := range localSigs {
-		if localSigs[i] != remoteSigs[i] {
-			return true
-		}
-	}
-
-	return false
+func validIdentity(id, size int64, hash infohash.Hash) bool {
+	return id > 0 && size > 0 && !hash.IsZero() && !hash.IsV2()
 }
 
 var musicExtensions = map[string]bool{
@@ -269,7 +142,7 @@ var musicExtensions = map[string]bool{
 }
 
 func isMusicFile(filename string) bool {
-	ext := strings.ToLower(filepath.Ext(filename))
+	ext := strings.ToLower(path.Ext(filename))
 	return musicExtensions[ext]
 }
 
@@ -310,21 +183,6 @@ var (
 	zeroWidthChars = regexp.MustCompile("[\x00-\x1F\x7F\u200B-\u200D\uFEFF]")
 )
 
-func normalizeFilenameForCompare(name string) string {
-	name = strings.TrimSpace(strings.ToLower(name))
-	name = zeroWidthChars.ReplaceAllString(name, "")
-
-	// Common torrent name separators; keep extensions but make formatting differences match.
-	name = strings.NewReplacer(
-		".", " ",
-		"_", " ",
-		"-", " ",
-	).Replace(name)
-
-	name = multipleSpaces.ReplaceAllString(name, " ")
-	return name
-}
-
 var genericFilenames = map[string]bool{
 	"cover":    true,
 	"folder":   true,
@@ -345,8 +203,8 @@ var genericFilenames = map[string]bool{
 }
 
 func makeSearchQuery(filename string) string {
-	name := filepath.Base(filename)
-	ext := filepath.Ext(name)
+	name := path.Base(filename)
+	ext := path.Ext(name)
 	if ext != "" {
 		name = strings.TrimSuffix(name, ext)
 	}

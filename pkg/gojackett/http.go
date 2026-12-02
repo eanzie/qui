@@ -65,40 +65,38 @@ func (c *Client) getRawCtx(ctx context.Context, reqURL string) (*http.Response, 
 }
 
 func (c *Client) getCtx(ctx context.Context, endpoint string, opts map[string]string) (*http.Response, error) {
-	return c.getRawCtx(ctx, c.buildURL(endpoint, opts))
+	reqURL, err := c.buildURL(endpoint, opts)
+	if err != nil {
+		return nil, err
+	}
+	return c.getRawCtx(ctx, reqURL)
 }
 
-func (c *Client) buildURL(endpoint string, params map[string]string) string {
-	var joinedURL string
+func (c *Client) buildURL(endpoint string, params map[string]string) (string, error) {
+	parsedURL, err := url.Parse(c.cfg.Host)
+	if err != nil {
+		return "", errors.New("invalid host: the base URL does not parse")
+	}
 
-	if c.cfg.DirectMode {
-		if endpoint != "" && endpoint != "/" {
-			joinedURL, _ = url.JoinPath(c.cfg.Host, endpoint)
-		} else {
-			joinedURL = c.cfg.Host
-		}
-	} else {
-		apiBase := "/api/v2.0/indexers/"
-		joinedURL, _ = url.JoinPath(c.cfg.Host, apiBase, endpoint)
+	if !c.cfg.DirectMode {
+		parsedURL = parsedURL.JoinPath("/api/v2.0/indexers/", endpoint)
+	} else if endpoint != "" && endpoint != "/" {
+		parsedURL = parsedURL.JoinPath(endpoint)
 	}
 
 	queryParams := url.Values{}
 	for key, value := range params {
 		queryParams.Add(key, value)
 	}
-
-	parsedURL, _ := url.Parse(joinedURL)
 	parsedURL.RawQuery = queryParams.Encode()
 
-	return parsedURL.String()
+	return parsedURL.String(), nil
 }
 
-// drainAndClose drains and closes the response body to ensure HTTP connection reuse
 func drainAndClose(body io.ReadCloser) {
 	if body == nil {
 		return
 	}
-	// Drain the body to allow connection reuse
 	_, _ = io.Copy(io.Discard, body)
 	body.Close()
 }
@@ -143,13 +141,13 @@ func (c *Client) retryDo(ctx context.Context, req *http.Request) (*http.Response
 			if resp.StatusCode < 500 {
 				return err
 			} else if resp.StatusCode >= 500 {
+				resp.Body.Close()
 				return retry.Unrecoverable(errors.New("unrecoverable status: %v", resp.StatusCode))
 			}
 		}
 
 		retry.Delay(time.Second * 3)
 
-		// Redact sensitive params from URL errors to prevent secret leakage in logs
 		return redact.URLError(err)
 	},
 		retry.OnRetry(func(n uint, err error) {

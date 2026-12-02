@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { CrossSeedRouteForm } from "@/components/cross-seed/CrossSeedRouteForm"
 import { PooledCompletionSetting } from "@/components/cross-seed/PooledCompletionSetting"
+import { countRoutedTorrents, RouteProtectionConfirmDialog } from "@/components/cross-seed/RouteProtectionConfirm"
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -16,19 +18,21 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
 import { useInstances } from "@/hooks/useInstances"
+import { api } from "@/lib/api"
 import type { Instance } from "@/types"
 import { ChevronDown, Loader2 } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
-// Nothing clones files over sftp, so reflink mode stays local-only even though
-// a remote instance has Write (#2942).
 function reflinkAllowed(instance: Instance): boolean {
   return instance.capabilities.write && instance.filesystemMode === "local"
 }
 
-/** Per-instance hardlink/reflink mode settings plus the global pooled-completion checkbox. */
+function baseDirKey(dir: string): string {
+  return dir.trim().normalize("NFC").replace(/(?<=.)([\\/])[\\/]+/g, "$1").replace(/(?<=.)[\\/]+$/, "")
+}
+
 export function HardlinkModeSettings({
   pooledPartialCompletionEnabled,
   onPooledPartialCompletionEnabledChange,
@@ -49,19 +53,17 @@ export function HardlinkModeSettings({
   }
   const [formMap, setFormMap] = useState<Record<number, InstanceFormState>>({})
   const [isOpen, setIsOpen] = useState<boolean | undefined>(undefined)
+  const [checking, setChecking] = useState(false)
+  const [pendingSave, setPendingSave] = useState<{ instance: Instance; crossSeedName: string; routedTorrents: number | null } | null>(null)
 
   const activeInstances = useMemo(
     () => (instances ?? []).filter((inst) => inst.isActive),
     [instances]
   )
 
-  // Auto-expand when 3 or fewer instances (only on first load)
-  useEffect(() => {
-    if (isOpen === undefined && instances !== undefined) {
-      const activeCount = (instances ?? []).filter((inst) => inst.isActive).length
-      setIsOpen(activeCount <= 3)
-    }
-  }, [instances, isOpen])
+  if (isOpen === undefined && instances !== undefined) {
+    setIsOpen(activeInstances.length <= 3)
+  }
 
   const getForm = useCallback((instance: Instance) => {
     return formMap[instance.id] ?? {
@@ -108,7 +110,6 @@ export function HardlinkModeSettings({
   const handleSave = (instance: Instance) => {
     const form = getForm(instance)
 
-    // Validate before saving
     if ((form.useHardlinks && !instance.capabilities.write) || (form.useReflinks && !reflinkAllowed(instance))) {
       const mode = form.useReflinks ? "reflink" : "hardlink"
       toast.error(t("toast.cannotEnableMode", { mode }), {
@@ -125,6 +126,25 @@ export function HardlinkModeSettings({
       return
     }
 
+    if (form.useHardlinks || form.useReflinks) {
+      setChecking(true)
+      void api.getCrossSeedRoute(instance.id)
+        .then(route => {
+          const kept = form.hardlinkBaseDir.split(",").map(baseDirKey)
+          const removed = route?.rows.filter(row => !kept.includes(baseDirKey(row.baseDir))) ?? []
+          if (!route || !removed.length) return saveInstance(instance)
+          const crossSeedName = instances?.find(i => i.id === route.crossSeedInstanceId)?.name ?? ""
+          setPendingSave({ instance, crossSeedName, routedTorrents: countRoutedTorrents(removed) })
+        })
+        .catch((error: Error) => toast.error(t("routeConfirm.routeReadFailed", { source: instance.name }), { description: error.message }))
+        .finally(() => setChecking(false))
+      return
+    }
+    saveInstance(instance)
+  }
+
+  const saveInstance = (instance: Instance) => {
+    const form = getForm(instance)
     updateInstance({
       id: instance.id,
       data: {
@@ -212,17 +232,17 @@ export function HardlinkModeSettings({
                     <div className="flex items-center gap-3 flex-1 min-w-0">
                       <span className="font-medium truncate">{instance.name}</span>
                       {form.useHardlinks && (
-                        <Badge variant="outline" className="shrink-0 bg-primary/10 text-primary border-primary/30 text-xs">
+                        <Badge variant="outline" className="shrink-0 bg-chart-2/10 border-chart-2/30">
                           {t("rules.hardlink")}
                         </Badge>
                       )}
                       {form.useReflinks && (
-                        <Badge variant="outline" className="shrink-0 bg-blue-500/10 text-blue-500 border-blue-500/30 text-xs">
+                        <Badge variant="outline" className="shrink-0 bg-chart-5/10 border-chart-5/30">
                           {t("rules.reflink")}
                         </Badge>
                       )}
                       {!canEnableModes && (
-                        <Badge variant="outline" className="shrink-0 bg-muted text-muted-foreground border-muted-foreground/30 text-xs">
+                        <Badge variant="outline" className="shrink-0 bg-muted text-muted-foreground border-muted-foreground/30">
                           {t("rules.noLocalAccess")}
                         </Badge>
                       )}
@@ -230,9 +250,8 @@ export function HardlinkModeSettings({
                   </AccordionTrigger>
                   <AccordionContent className="px-4 pb-4">
                     <div className="space-y-4 pt-2">
-                      {/* Link mode selection */}
                       <div className="space-y-2">
-                        <Label className="font-medium">{t("rules.crossSeedMode")}</Label>
+                        <Label>{t("rules.crossSeedMode")}</Label>
                         {!canEnableModes && (
                           <p className="text-xs text-muted-foreground">
                             {t("rules.enableLocalFilesystem")}
@@ -241,13 +260,13 @@ export function HardlinkModeSettings({
                         <RadioGroup
                           value={form.useReflinks ? "reflink" : form.useHardlinks ? "hardlink" : "regular"}
                           onValueChange={(value) => handleModeChange(instance.id, value as "regular" | "hardlink" | "reflink", form)}
-                          disabled={isUpdating}
+                          disabled={isUpdating || checking}
                           className="space-y-2"
                         >
                           <div className="flex items-start gap-3">
                             <RadioGroupItem value="regular" id={`mode-regular-${instance.id}`} className="mt-0.5" />
                             <div className="space-y-0.5 flex-1">
-                              <Label htmlFor={`mode-regular-${instance.id}`} className="font-medium cursor-pointer">{t("rules.regular")}</Label>
+                              <Label htmlFor={`mode-regular-${instance.id}`} className="cursor-pointer">{t("rules.regular")}</Label>
                               <p className="text-xs text-muted-foreground">{t("rules.regularDescription")}</p>
                             </div>
                           </div>
@@ -259,7 +278,7 @@ export function HardlinkModeSettings({
                               disabled={!canEnableModes}
                             />
                             <div className="space-y-0.5 flex-1">
-                              <Label htmlFor={`mode-hardlink-${instance.id}`} className={`font-medium cursor-pointer ${!canEnableModes ? "text-muted-foreground" : ""}`}>{t("rules.hardlink")}</Label>
+                              <Label htmlFor={`mode-hardlink-${instance.id}`} className={`cursor-pointer ${!canEnableModes ? "text-muted-foreground" : ""}`}>{t("rules.hardlink")}</Label>
                               <p className="text-xs text-muted-foreground">{t("rules.hardlinkDescription2")}</p>
                             </div>
                           </div>
@@ -271,7 +290,7 @@ export function HardlinkModeSettings({
                               disabled={!canEnableReflink}
                             />
                             <div className="space-y-0.5 flex-1">
-                              <Label htmlFor={`mode-reflink-${instance.id}`} className={`font-medium cursor-pointer ${!canEnableReflink ? "text-muted-foreground" : ""}`}>{t("rules.reflink")}</Label>
+                              <Label htmlFor={`mode-reflink-${instance.id}`} className={`cursor-pointer ${!canEnableReflink ? "text-muted-foreground" : ""}`}>{t("rules.reflink")}</Label>
                               <p className="text-xs text-muted-foreground">{t("rules.reflinkDescription")}</p>
                             </div>
                           </div>
@@ -292,6 +311,7 @@ export function HardlinkModeSettings({
                                 placeholder={t("rules.baseDirectoriesPlaceholder")}
                                 value={form.hardlinkBaseDir}
                                 onChange={(e) => handleFormChange(instance.id, "hardlinkBaseDir", e.target.value, form)}
+                                disabled={checking}
                               />
                             </div>
 
@@ -302,6 +322,7 @@ export function HardlinkModeSettings({
                                 onValueChange={(value: "flat" | "by-tracker" | "by-instance") =>
                                   handleFormChange(instance.id, "hardlinkDirPreset", value, form)
                                 }
+                                disabled={checking}
                               >
                                 <SelectTrigger>
                                   <SelectValue />
@@ -321,9 +342,10 @@ export function HardlinkModeSettings({
                                 onCheckedChange={(checked) =>
                                   handleFormChange(instance.id, "fallbackToRegularMode", checked === true, form)
                                 }
+                                disabled={checking}
                               />
                               <div className="flex items-center gap-1.5">
-                                <Label htmlFor={`fallback-${instance.id}`} className="font-medium cursor-pointer">
+                                <Label htmlFor={`fallback-${instance.id}`} className="cursor-pointer">
                                   {t("rules.fallbackToRegular")}
                                 </Label>
                                 <FieldHelp>
@@ -339,12 +361,14 @@ export function HardlinkModeSettings({
                         <Button
                           size="sm"
                           onClick={() => handleSave(instance)}
-                          disabled={isUpdating}
+                          disabled={isUpdating || checking}
                         >
                           {isUpdating && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
                           {t("rules.saveChanges")}
                         </Button>
                       )}
+
+                      <CrossSeedRouteForm instance={instance} localWrite={canEnableReflink} />
                     </div>
                   </AccordionContent>
                 </AccordionItem>
@@ -355,6 +379,17 @@ export function HardlinkModeSettings({
           {pooledCompletionSetting}
         </div>
       </CollapsibleContent>
+      <RouteProtectionConfirmDialog
+        open={pendingSave !== null}
+        onOpenChange={(open) => !open && setPendingSave(null)}
+        sourceName={pendingSave?.instance.name ?? ""}
+        crossSeedName={pendingSave?.crossSeedName ?? ""}
+        routedTorrents={pendingSave?.routedTorrents}
+        onConfirm={() => {
+          if (pendingSave) saveInstance(pendingSave.instance)
+          setPendingSave(null)
+        }}
+      />
     </Collapsible>
   )
 }

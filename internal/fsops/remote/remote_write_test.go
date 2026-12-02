@@ -7,6 +7,7 @@ import (
 	"context"
 	"io/fs"
 	"os"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/autobrr/qui/internal/fsops"
+	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/testutil/sshtest"
 	"github.com/autobrr/qui/pkg/fsutil"
 	"github.com/autobrr/qui/pkg/hardlinktree"
@@ -33,11 +35,8 @@ func TestMkdirAll_WalksUpOverExistingPrefix(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, info.IsDir())
 
-	// Idempotent, like os.MkdirAll.
 	require.NoError(t, b.MkdirAll(t.Context(), target, fsutil.ContentDirMode))
 
-	// The created list is what rollback removes, so a pre-existing prefix
-	// must never be on it.
 	client, err := b.client(t.Context())
 	require.NoError(t, err)
 	created, err := mkdirAll(t.Context(), client, remotePath(dir, "a", "b", "c", "d", "e"))
@@ -57,8 +56,6 @@ func TestMkdirAll_SymlinkedAncestorIsADirectory(t *testing.T) {
 		t.Skipf("symlinks unsupported: %v", err)
 	}
 
-	// Like os.MkdirAll: the child lands in the target, and the link itself
-	// is never recorded as created.
 	client, err := b.client(t.Context())
 	require.NoError(t, err)
 	created, err := mkdirAll(t.Context(), client, remotePath(link, "child"))
@@ -81,12 +78,29 @@ func TestMkdirAll_FileInTheWay(t *testing.T) {
 	require.ErrorIs(t, err, syscall.ENOTDIR)
 }
 
+func TestMkdir_SecondCallSeesExist(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newBackend(t)
+	dir := t.TempDir()
+	target := remotePath(dir, "Movie")
+
+	require.NoError(t, b.Mkdir(t.Context(), target, fsutil.ContentDirMode))
+	info, err := os.Stat(target)
+	require.NoError(t, err)
+	assert.True(t, info.IsDir())
+
+	require.ErrorIs(t, b.Mkdir(t.Context(), target, fsutil.ContentDirMode), fs.ErrExist)
+
+	require.NoError(t, os.WriteFile(remotePath(dir, "file"), nil, 0o600))
+	require.ErrorIs(t, b.Mkdir(t.Context(), remotePath(dir, "file"), fsutil.ContentDirMode), fs.ErrExist)
+}
+
 func TestRemove_File(t *testing.T) {
 	t.Parallel()
 
 	b, _ := newBackend(t)
 	dir := t.TempDir()
-	// Option-like and shell-metacharacter names are bytes to sftp, nothing more.
 	file := remotePath(dir, "-rf; rm $HOME `x`")
 	writeFile(t, file, "x")
 
@@ -103,8 +117,6 @@ func TestRemove_NonRecursiveDirFailsWhenNotEmpty(t *testing.T) {
 	sub := remotePath(dir, "sub")
 	writeFile(t, remotePath(sub, "f"), "x")
 
-	// Callers classify on ENOTEMPTY, which SSH_FX_FAILURE alone does not carry.
-	// fsops.IsDirNotEmpty reads only the code, so this is all it can match.
 	removeErr := b.Remove(t.Context(), sub, fsops.RemoveOptions{})
 	require.ErrorIs(t, removeErr, syscall.ENOTEMPTY)
 	require.True(t, fsops.IsDirNotEmpty(removeErr))
@@ -145,8 +157,6 @@ func TestRemove_Recursive_ChildSwappedForSymlinkIsNotDescended(t *testing.T) {
 	dir := t.TempDir()
 	keep := remotePath(dir, "keep")
 	writeFile(t, remotePath(keep, "precious"), "x")
-	// The listing saw a directory here; by the time the child is removed it
-	// is a symlink to keep, the swap SFTP v3 cannot rule out.
 	child := remotePath(dir, "child")
 	if err := os.Symlink(keep, child); err != nil {
 		t.Skipf("symlinks unsupported: %v", err)
@@ -187,12 +197,10 @@ func TestRemove_Missing(t *testing.T) {
 
 	b, _ := newBackend(t)
 	missing := remotePath(t.TempDir(), "nope")
-	// Like os.RemoveAll and os.Remove respectively.
 	require.NoError(t, b.Remove(t.Context(), missing, fsops.RemoveOptions{Recursive: true}))
 	require.ErrorIs(t, b.Remove(t.Context(), missing, fsops.RemoveOptions{}), fs.ErrNotExist)
 }
 
-// linkPlan is a two-file plan rooted under dir, with one nested target.
 func linkPlan(t *testing.T, dir string) *hardlinktree.TreePlan {
 	t.Helper()
 	src1 := remotePath(dir, "src", "one.mkv")
@@ -214,7 +222,6 @@ func TestHardlinkTree_CreateAndRemoveTree(t *testing.T) {
 
 	b, _ := newBackend(t)
 	dir := t.TempDir()
-	// A pre-existing prefix must not be recorded as created.
 	require.NoError(t, os.MkdirAll(remotePath(dir, "links"), 0o755))
 	plan := linkPlan(t, dir)
 
@@ -243,11 +250,10 @@ func TestHardlinkTree_CreateAndRemoveTree(t *testing.T) {
 func TestHardlinkTree_ExistingTargetFailsAndRollsBack(t *testing.T) {
 	t.Parallel()
 
-	b, _ := newBackend(t)
+	b, server := newBackend(t)
+	server.SetExec(sshtest.ExecSFTPOnly)
 	dir := t.TempDir()
 	plan := linkPlan(t, dir)
-	// Even a target that already links the source is a conflict over sftp:
-	// without identity the backend cannot tell it from a stranger's file.
 	require.NoError(t, os.MkdirAll(remotePath(plan.RootDir, "Sub -rf"), 0o755))
 	require.NoError(t, os.Link(plan.Files[1].SourcePath, plan.Files[1].TargetPath))
 
@@ -303,7 +309,6 @@ func TestHardlinkTree_ServerWithoutExtension(t *testing.T) {
 	_, err = os.Lstat(plan.RootDir)
 	require.ErrorIs(t, err, fs.ErrNotExist, "nothing is created before the gate")
 
-	// Every other operation still works on that server.
 	require.NoError(t, b.MkdirAll(t.Context(), remotePath(dir, "plain"), fsutil.ContentDirMode))
 }
 
@@ -314,9 +319,6 @@ func TestRemove_RefusedUnlinkNeverReportsMissing(t *testing.T) {
 	server.SetSFTP(sshtest.SFTPRefuseRemove)
 	client, err := b.client(t.Context())
 	require.NoError(t, err)
-	// Remove and rmdir fail with different errors, so Client.Remove names the
-	// error from a link-following Stat, which reads "not found" for this
-	// dangling link. Our own lstat answers instead.
 	require.NoError(t, client.Symlink("/missing", "/link"))
 
 	err = b.Remove(t.Context(), "/link", fsops.RemoveOptions{})
@@ -326,17 +328,14 @@ func TestRemove_RefusedUnlinkNeverReportsMissing(t *testing.T) {
 	require.NoError(t, err, "the link is still there")
 }
 
-// cancelHeldWrite cancels once the server holds a write, then checks the
-// call is still waiting for it before the server answers.
 func cancelHeldWrite(t *testing.T, server *sshtest.Server, cancel context.CancelFunc, done <-chan error) error {
 	t.Helper()
-	require.Eventually(t, func() bool { return server.HeldMutations() == 1 }, 5*time.Second, 10*time.Millisecond)
-	cancel()
 	select {
-	case err := <-done:
-		t.Fatalf("returned before its held write was answered: %v", err)
-	case <-time.After(100 * time.Millisecond):
+	case <-server.Stalled():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server never held the write")
 	}
+	cancel()
 	server.ReleaseStall()
 	return <-done
 }
@@ -350,11 +349,8 @@ func TestHardlinkTree_CancelledWriteCompletesAndRollsBack(t *testing.T) {
 		oneFile    bool
 		landed     []string
 	}{
-		// Without the root, the first write on the wire is the Mkdir of
-		// its first missing ancestor; with it, the Link.
 		{name: "mkdir", landed: []string{"links"}},
 		{name: "link", rootExists: true, landed: []string{"links", "Show.S01", "one.mkv"}},
-		// The last write in the plan: no later request fails on the cancel.
 		{name: "last link", rootExists: true, oneFile: true, landed: []string{"links", "Show.S01", "one.mkv"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -393,9 +389,8 @@ func TestRemove_CancelledRemoveCompletes(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name string
-		opts fsops.RemoveOptions
-		// remove is the path removed, held the entry whose remove is held.
+		name         string
+		opts         fsops.RemoveOptions
 		remove, held string
 	}{
 		{name: "file", remove: "f", held: "f"},
@@ -412,12 +407,195 @@ func TestRemove_CancelledRemoveCompletes(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(t.Context())
 			done := make(chan error, 1)
-			go func() { done <- b.Remove(ctx, remotePath(dir, tc.remove), tc.opts) }()
+			var held error
+			go func() {
+				err := b.Remove(ctx, remotePath(dir, tc.remove), tc.opts)
+				_, held = os.Lstat(remotePath(dir, tc.held))
+				done <- err
+			}()
 
 			err := cancelHeldWrite(t, server, cancel, done)
 			require.ErrorIs(t, err, context.Canceled)
-			_, err = os.Lstat(remotePath(dir, tc.held))
-			require.ErrorIs(t, err, fs.ErrNotExist, "the held remove landed before the call returned")
+			require.ErrorIs(t, held, fs.ErrNotExist, "the held remove landed before the call returned")
 		})
 	}
+}
+
+func TestHardlinkTree_ExecTierSkipsOwnLink(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newExecBackend(t)
+	dir := t.TempDir()
+	plan := linkPlan(t, dir)
+	require.NoError(t, os.MkdirAll(remotePath(plan.RootDir, "Sub -rf"), 0o755))
+	require.NoError(t, os.Link(plan.Files[1].SourcePath, plan.Files[1].TargetPath))
+
+	created, err := b.HardlinkTree(t.Context(), plan)
+	require.NoError(t, err)
+	assert.Equal(t, 1, created.Created)
+	assert.Equal(t, 1, created.SkippedExists)
+	assert.Equal(t, []string{plan.Files[0].TargetPath}, created.Files, "the skipped link is not ours to record")
+
+	for _, fp := range plan.Files {
+		src, _ := unixID(t, fp.SourcePath, true)
+		dst, _ := unixID(t, fp.TargetPath, false)
+		assert.Equal(t, src, dst, "%s links its source", fp.TargetPath)
+	}
+}
+
+func TestHardlinkTree_ExecTierStrangerStillRefuses(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newExecBackend(t)
+	dir := t.TempDir()
+	plan := linkPlan(t, dir)
+	writeFile(t, plan.Files[1].TargetPath, "stranger")
+
+	created, err := b.HardlinkTree(t.Context(), plan)
+	require.ErrorIs(t, err, hardlinktree.ErrTargetExists)
+	assert.Nil(t, created)
+
+	_, err = os.Lstat(plan.Files[0].TargetPath)
+	require.ErrorIs(t, err, fs.ErrNotExist, "the link made before the conflict is rolled back")
+	body, err := os.ReadFile(plan.Files[1].TargetPath)
+	require.NoError(t, err)
+	assert.Equal(t, "stranger", string(body), "the stranger's file is untouched")
+}
+
+func TestHardlinkTree_ExecTierSymlinkAtTargetRefuses(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newExecBackend(t)
+	dir := t.TempDir()
+	plan := linkPlan(t, dir)
+	require.NoError(t, os.MkdirAll(remotePath(plan.RootDir, "Sub -rf"), 0o755))
+	require.NoError(t, os.Symlink(plan.Files[1].SourcePath, plan.Files[1].TargetPath))
+
+	_, err := b.HardlinkTree(t.Context(), plan)
+	require.ErrorIs(t, err, hardlinktree.ErrTargetExists)
+}
+
+func TestHardlinkTree_ExecTierSkippedLinkSurvivesLaterFailure(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newExecBackend(t)
+	dir := t.TempDir()
+	plan := linkPlan(t, dir)
+	require.NoError(t, os.MkdirAll(plan.RootDir, 0o755))
+	require.NoError(t, os.Link(plan.Files[0].SourcePath, plan.Files[0].TargetPath))
+	writeFile(t, plan.Files[1].TargetPath, "stranger")
+
+	_, err := b.HardlinkTree(t.Context(), plan)
+	require.ErrorIs(t, err, hardlinktree.ErrTargetExists)
+
+	src, _ := unixID(t, plan.Files[0].SourcePath, true)
+	dst, _ := unixID(t, plan.Files[0].TargetPath, false)
+	assert.Equal(t, src, dst, "the pre-existing link is left in place")
+}
+
+func TestHardlinkTree_ExecTierReusesWholeTree(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newExecBackend(t)
+	dir := t.TempDir()
+	plan := linkPlan(t, dir)
+	first, err := b.HardlinkTree(t.Context(), plan)
+	require.NoError(t, err)
+	require.Equal(t, 2, first.Created)
+
+	again, err := b.HardlinkTree(t.Context(), plan)
+	require.NoError(t, err)
+	assert.Equal(t, 0, again.Created)
+	assert.Equal(t, 2, again.SkippedExists)
+	assert.Empty(t, again.Files)
+	require.NoError(t, b.RemoveTree(t.Context(), again), "removing a result that recorded nothing is a no-op")
+	for _, fp := range plan.Files {
+		_, err := os.Lstat(fp.TargetPath)
+		require.NoError(t, err, "%s still belongs to the first run", fp.TargetPath)
+	}
+}
+
+func TestHardlinkTree_ExecTierSymlinkedSourceReuses(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newExecBackend(t)
+	dir := t.TempDir()
+	plan := linkPlan(t, dir)
+	linked := plan.Files[0].SourcePath
+	viaLink := remotePath(dir, "src", "one.via-symlink.mkv")
+	require.NoError(t, os.Symlink(linked, viaLink))
+	plan.Files[0].SourcePath = viaLink
+
+	first, err := b.HardlinkTree(t.Context(), plan)
+	require.NoError(t, err)
+	require.Equal(t, 2, first.Created)
+	again, err := b.HardlinkTree(t.Context(), plan)
+	require.NoError(t, err)
+	assert.Equal(t, 2, again.SkippedExists)
+}
+
+func TestTargetIsSource_JobStoppedDuringStatIsAnError(t *testing.T) {
+	t.Parallel()
+
+	b, server := newExecBackend(t)
+	dir := t.TempDir()
+	plan := linkPlan(t, dir)
+	_, err := b.Stat(t.Context(), plan.Files[0].SourcePath)
+	require.NoError(t, err)
+	server.SetExec(sshtest.ExecHang)
+
+	same, err := b.targetIsSource(cancelOnStall(t, server), plan.Files[0])
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, same)
+}
+
+func TestHardlinkTree_ExecTierMissingSourceStillRefuses(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newExecBackend(t)
+	dir := t.TempDir()
+	plan := linkPlan(t, dir)
+	require.NoError(t, os.MkdirAll(plan.RootDir, 0o755))
+	require.NoError(t, os.Link(plan.Files[0].SourcePath, plan.Files[0].TargetPath))
+	require.NoError(t, os.Remove(plan.Files[0].SourcePath))
+
+	_, err := b.HardlinkTree(t.Context(), plan)
+	require.ErrorIs(t, err, hardlinktree.ErrTargetExists)
+}
+
+func TestHardlinkTree_StaleStoredTierStillReusesOnExecHost(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("the fake exec handler runs the local GNU stat")
+	}
+
+	b, _ := newBackend(t)
+	require.NotEqual(t, models.SSHTierExec, b.inst.SSHTier)
+	dir := t.TempDir()
+	plan := linkPlan(t, dir)
+	require.NoError(t, os.MkdirAll(remotePath(plan.RootDir, "Sub -rf"), 0o755))
+	require.NoError(t, os.Link(plan.Files[1].SourcePath, plan.Files[1].TargetPath))
+
+	created, err := b.HardlinkTree(t.Context(), plan)
+	require.NoError(t, err)
+	assert.Equal(t, 1, created.SkippedExists)
+}
+
+func TestHardlinkTree_LstatFailureAfterLinkIsReported(t *testing.T) {
+	t.Parallel()
+	b, server := newBackend(t)
+	server.SetSFTP(sshtest.SFTPRefuseLinkAndLstat)
+	client, err := b.client(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, client.Mkdir("/links"))
+	plan := &hardlinktree.TreePlan{
+		RootDir: "/links",
+		Files:   []hardlinktree.FilePlan{{SourcePath: "/source.mkv", TargetPath: "/links/one.mkv"}},
+	}
+
+	_, err = b.HardlinkTree(t.Context(), plan)
+	require.Error(t, err)
+	require.ErrorIs(t, err, fs.ErrPermission)
+	assert.NotContains(t, err.Error(), "hardlink ", "the lstat failure is the cause, not the link")
+	assert.Contains(t, err.Error(), "lstat")
 }

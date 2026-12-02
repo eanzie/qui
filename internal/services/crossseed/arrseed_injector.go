@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -23,6 +22,7 @@ import (
 	"github.com/autobrr/qui/internal/services/jackett"
 	"github.com/autobrr/qui/pkg/fsutil"
 	"github.com/autobrr/qui/pkg/hardlinktree"
+	"github.com/autobrr/qui/pkg/infohash"
 )
 
 // arrSeedEpisodeIDPattern extracts episode identifiers like S01E02, E05, etc.
@@ -33,6 +33,8 @@ const (
 	arrSeedQbitBoolFalse = "false"
 
 	arrSeedQbitContentLayoutOriginal = "Original"
+
+	arrSeedPartialUpgradeResumeThreshold = 0.01
 )
 
 // arrSeedInjector handles downloading and injecting torrents into qBittorrent.
@@ -131,7 +133,7 @@ func (inj *arrSeedInjector) tryInject(
 	if inj.svc.jackettService == nil {
 		return nil, errors.New("jackett downloader is nil")
 	}
-	if inj.svc.syncManager == nil {
+	if inj.svc.syncManager == nil || inj.svc.adder == nil || inj.svc.settler == nil {
 		return nil, errors.New("torrent adder is nil")
 	}
 
@@ -176,21 +178,19 @@ func (inj *arrSeedInjector) tryInject(
 		return &ArrSeedInjectResult{ErrorMessage: "torrent contains archive files (RAR/ZIP), cannot hardlink"}, nil
 	}
 
-	// Check if torrent already exists in qBit
-	if inj.svc.syncManager != nil {
-		l.Debug().Str("hash", parsed.InfoHash).Int("instanceID", config.TargetQbitInstanceID).Msg("arrseed: checking if torrent exists in qBit")
-		_, exists, checkErr := inj.svc.syncManager.HasTorrentByAnyHash(ctx, config.TargetQbitInstanceID, []string{parsed.InfoHash})
-		if checkErr != nil {
-			l.Debug().Err(checkErr).Str("hash", parsed.InfoHash).Msg("arrseed: failed to check torrent existence")
-		} else if exists {
-			l.Info().Str("hash", parsed.InfoHash).Msg("arrseed: torrent already exists in qBit, skipping")
-			return &ArrSeedInjectResult{
-				Success:     true,
-				TorrentHash: parsed.InfoHash,
-			}, nil
-		}
-		l.Debug().Msg("arrseed: torrent does not exist in qBit, proceeding with injection")
+	hashes := infohash.ParseAll([]string{parsed.InfoHash})
+	l.Debug().Str("hash", parsed.InfoHash).Int("instanceID", config.TargetQbitInstanceID).Msg("arrseed: checking if torrent exists in qBit")
+	_, exists, checkErr := inj.svc.syncManager.HasTorrentByAnyHash(ctx, config.TargetQbitInstanceID, hashes)
+	if checkErr != nil {
+		l.Debug().Err(checkErr).Str("hash", parsed.InfoHash).Msg("arrseed: failed to check torrent existence")
+	} else if exists {
+		l.Info().Str("hash", parsed.InfoHash).Msg("arrseed: torrent already exists in qBit, skipping")
+		return &ArrSeedInjectResult{
+			Success:     true,
+			TorrentHash: parsed.InfoHash,
+		}, nil
 	}
+	l.Debug().Msg("arrseed: torrent does not exist in qBit, proceeding with injection")
 
 	// Verify the source file(s) exist on disk
 	if len(item.HostFiles) > 0 {
@@ -271,7 +271,7 @@ func (inj *arrSeedInjector) tryInject(
 		Msg("arrseed: adding torrent to qBittorrent")
 
 	// Add the torrent to qBittorrent
-	if _, err := inj.svc.syncManager.AddTorrent(ctx, config.TargetQbitInstanceID, torrentBytes, options); err != nil {
+	if _, err := inj.svc.adder.sync.AddTorrent(ctx, config.TargetQbitInstanceID, torrentBytes, options); err != nil {
 		l.Warn().Err(err).Str("hash", parsed.InfoHash).Msg("arrseed: failed to add torrent to qBit, rolling back hardlinks")
 		if rollbackErr := created.Rollback(); rollbackErr != nil {
 			l.Warn().Err(rollbackErr).Str("rootDir", plan.RootDir).Msg("arrseed: failed to rollback hardlink tree")
@@ -280,37 +280,25 @@ func (inj *arrSeedInjector) tryInject(
 	}
 	l.Info().Str("hash", parsed.InfoHash).Msg("arrseed: torrent added to qBittorrent")
 
-	if isPartialUpgrade {
+	added := AddedTorrent{
+		InstanceID:  config.TargetQbitInstanceID,
+		Hashes:      hashes,
+		LinkedPaths: arrSeedLinkedPaths(plan),
+	}
+	switch {
+	case isPartialUpgrade:
 		l.Info().
 			Str("hash", parsed.InfoHash).
 			Int("hardlinked", len(plan.Files)).
 			Int("unmatched", unmatchedCount).
-			Msg("arrseed: partial season pack upgrade — triggering recheck, qBit will download remaining files")
-		if err := inj.svc.syncManager.BulkAction(ctx, config.TargetQbitInstanceID, []string{parsed.InfoHash}, "recheck"); err != nil {
-			l.Warn().Err(err).Str("hash", parsed.InfoHash).Msg("arrseed: failed to trigger recheck for partial upgrade")
-		} else {
-			// Use a low threshold (1%) so the torrent resumes as soon as recheck
-			// completes and verifies the hardlinked files, regardless of how many
-			// files are still missing.
-			l.Info().Str("hash", parsed.InfoHash).Msg("arrseed: recheck triggered, queuing for resume after recheck completes")
-			if qErr := inj.svc.queueRecheckResumeWithThreshold(config.TargetQbitInstanceID, parsed.InfoHash, 0.01, arrSeedLinkedPaths(plan), nil); qErr != nil {
-				l.Warn().Err(qErr).Str("hash", parsed.InfoHash).Msg("arrseed: failed to queue recheck resume for partial upgrade")
-			}
-		}
-	} else if injOpts.StartPaused {
-		l.Info().Str("hash", parsed.InfoHash).Msg("arrseed: triggering recheck for paused torrent")
-		if err := inj.svc.syncManager.BulkAction(ctx, config.TargetQbitInstanceID, []string{parsed.InfoHash}, "recheck"); err != nil {
-			l.Warn().Err(err).Str("hash", parsed.InfoHash).Msg("arrseed: failed to trigger recheck")
-		} else {
-			// A non-partial add is expected to be complete, so it follows the same
-			// auto-resume budget as any other new cross-seed rather than a coverage
-			// threshold: resume only when the missing data fits the user's
-			// auto_resume_max_download_mb.
-			l.Info().Str("hash", parsed.InfoHash).Msg("arrseed: recheck triggered, queuing for resume")
-			if qErr := inj.svc.queueRecheckResumeWithBudget(config.TargetQbitInstanceID, parsed.InfoHash, inj.svc.resumeBudgetBytes(ctx), false, arrSeedLinkedPaths(plan)); qErr != nil {
-				l.Warn().Err(qErr).Str("hash", parsed.InfoHash).Msg("arrseed: failed to queue recheck resume")
-			}
-		}
+			Msg("arrseed: partial season pack upgrade, qBit will download remaining files after recheck")
+		added.Gate = GateThreshold
+		added.Threshold = arrSeedPartialUpgradeResumeThreshold
+		inj.settle(ctx, added, l)
+	case injOpts.StartPaused:
+		added.Gate = GateBudget
+		added.Budget = inj.svc.ResumeBudgetBytes(ctx)
+		inj.settle(ctx, added, l)
 	}
 
 	return &ArrSeedInjectResult{
@@ -319,6 +307,17 @@ func (inj *arrSeedInjector) tryInject(
 		IsPartialUpgrade: isPartialUpgrade,
 		UnmatchedCount:   unmatchedCount,
 	}, nil
+}
+
+func (inj *arrSeedInjector) settle(ctx context.Context, added AddedTorrent, l *zerolog.Logger) {
+	out := inj.svc.settler.Settle(ctx, added)
+	if out.RecheckFailed || out.QueueFull {
+		l.Warn().
+			Strs("hashes", hashStrings(added.Hashes)).
+			Bool("recheckFailed", out.RecheckFailed).
+			Bool("queueFull", out.QueueFull).
+			Msg("arrseed: torrent left paused, recheck or resume queue failed")
+	}
 }
 
 func (inj *arrSeedInjector) buildHardlinkPlan(item *ArrSeedMediaItem, parsed *arrSeedParsedTorrent, savePath string, allowPartial bool, sizeTolerance float64) (*hardlinktree.TreePlan, int, error) {
@@ -342,7 +341,7 @@ func (inj *arrSeedInjector) buildHardlinkPlan(item *ArrSeedMediaItem, parsed *ar
 		}
 	}
 
-	if err := os.MkdirAll(savePath, fsutil.LinkTreeBaseDirMode); err != nil {
+	if err := os.MkdirAll(savePath, fsutil.ContentDirMode); err != nil {
 		return nil, 0, fmt.Errorf("create save path: %w", err)
 	}
 
@@ -460,29 +459,14 @@ func (inj *arrSeedInjector) buildHardlinkPlan(item *ArrSeedMediaItem, parsed *ar
 		return nil, unmatchedCount, fmt.Errorf("no matching files for partial upgrade (0/%d)", len(contentCandidates))
 	}
 
-	// Build the plan directly from already-paired files instead of calling
-	// BuildPlan (which re-matches from scratch and can fail when filenames
-	// differ, e.g. Sonarr-renamed files vs scene-named torrent files).
-	plan := &hardlinktree.TreePlan{
-		RootDir: savePath,
-		Files:   make([]hardlinktree.FilePlan, 0, len(matchedCandidates)),
-	}
+	paired := make([]hardlinktree.ExistingFile, 0, len(matchedCandidates))
 	for i, cf := range matchedCandidates {
-		if err := hardlinktree.ValidateCandidatePath(fsops.HostPaths, cf.Path); err != nil {
-			return nil, 0, fmt.Errorf("invalid torrent file path: %w", err)
-		}
-		targetPath := filepath.Join(savePath, filepath.FromSlash(cf.Path))
-		if err := hardlinktree.ValidateTargetInsideBase(fsops.HostPaths, targetPath, savePath); err != nil {
-			return nil, 0, fmt.Errorf("path traversal detected: %w", err)
-		}
-		plan.Files = append(plan.Files, hardlinktree.FilePlan{
-			SourcePath: matchedExisting[i].AbsPath,
-			TargetPath: targetPath,
-		})
+		paired = append(paired, hardlinktree.ExistingFile{AbsPath: matchedExisting[i].AbsPath, RelPath: cf.Path, Size: cf.Size})
 	}
-	sort.Slice(plan.Files, func(i, j int) bool {
-		return plan.Files[i].TargetPath < plan.Files[j].TargetPath
-	})
+	plan, err := hardlinktree.BuildLinkPlan(fsops.HostPaths, savePath, paired)
+	if err != nil {
+		return nil, 0, fmt.Errorf("invalid torrent file path: %w", err)
+	}
 	return plan, unmatchedCount, nil
 }
 
