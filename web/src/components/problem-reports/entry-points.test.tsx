@@ -40,7 +40,7 @@ type Info = Pick<ApplicationInfo, "experimentalFeatures" | "problemReports">
 const on: Info = { experimentalFeatures: ["problemReports"], problemReports: true }
 const offStates: { when: string; info: Info; demo: boolean }[] = [
   { when: "the Experimental feature is off", info: { experimentalFeatures: [], problemReports: true }, demo: false },
-  { when: "problemReports is off in the qui config", info: { experimentalFeatures: ["problemReports"], problemReports: false }, demo: false },
+  { when: "Problem reports are off in Settings", info: { experimentalFeatures: ["problemReports"], problemReports: false }, demo: false },
   { when: "isDemo is set", info: on, demo: true },
 ]
 
@@ -178,6 +178,22 @@ describe("Problem report entry points", () => {
   })
 })
 
+describe("Report a problem in a menu", () => {
+  const menu = entryPoints[1]
+
+  it("starts loading the facts on a hover, before the pick", async () => {
+    serve(on)
+    loadClientSettings()
+    const queryClient = mount(menu.node)
+
+    const item = await screen.findByRole("menuitem", { name: "Report a problem" })
+    expect(queryClient.getQueryState(["problem-reports", "facts", "menu", null])).toBeUndefined()
+    fireEvent.pointerEnter(item)
+
+    await waitFor(() => expect(queryClient.getQueryState(["problem-reports", "facts", "menu", null])?.status).toBe("success"))
+  })
+})
+
 describe("useProblemReportsAvailable", () => {
   function availability() {
     const queryClient = newQueryClient()
@@ -185,7 +201,7 @@ describe("useProblemReportsAvailable", () => {
     return { queryClient, ...renderHook(() => useProblemReportsAvailable(), { wrapper }) }
   }
 
-  it("answers on when the Experimental feature and the qui config are on", async () => {
+  it("answers on when the Experimental feature and the Settings switch are on", async () => {
     serve(on)
     const { result } = availability()
 

@@ -4,6 +4,7 @@
 package redact
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -98,6 +99,38 @@ func URLString(raw string) string {
 	return parsed.String()
 }
 
+func URLHost(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if strings.Contains(raw, "://") {
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Host == "" {
+			return ""
+		}
+		return parsed.Host
+	}
+	if strings.ContainsAny(raw, "/?#@ \t\r\n") {
+		return ""
+	}
+	return raw
+}
+
+func StripURLs(s string) string {
+	if s == "" {
+		return s
+	}
+	result := quotedURLInTextRegex.ReplaceAllStringFunc(s, func(quoted string) string {
+		return `"` + cmp.Or(URLHost(quoted[1:len(quoted)-1]), "REDACTED") + `"`
+	})
+	result = urlInTextRegex.ReplaceAllStringFunc(result, func(match string) string {
+		trimmed := strings.TrimRight(match, ".,;:)")
+		suffix := match[len(trimmed):]
+		return cmp.Or(URLHost(trimmed), "REDACTED") + suffix
+	})
+	return String(result)
+}
+
 func URLError(err error) error {
 	if err == nil {
 		return nil
@@ -155,6 +188,18 @@ var (
 	authorizationRegex     = regexp.MustCompile(`(?i)(authorization:[ \t]*)(?:[^\s"\\]|\\.)(?:="[^"\r\n]*"|[^\r\n"\\]|\\.)*`)
 	keyValueSecretRegex    = regexp.MustCompile(`(^|[^A-Za-z0-9_.\-/@])(` + sensitiveFieldName + `:[ \t]*)(?:\[` + flatJSONItem + `*\]|\{` + flatJSONItem + `*\}|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|` + escapedQuotedValue + `|[^\s,;"'}\]]+)`)
 )
+
+var secretMarkers = [][]byte{[]byte("key"), []byte("pass"), []byte("token"), []byte("secret"), []byte("auth"), []byte("://"), []byte("magnet:?"), []byte("/proxy/")}
+
+func HasSecretMarker(text []byte) bool {
+	folded := bytes.ReplaceAll(bytes.ToLower(text), []byte("ſ"), []byte("s"))
+	for _, marker := range secretMarkers {
+		if bytes.Contains(folded, marker) {
+			return true
+		}
+	}
+	return false
+}
 
 func Text(s string) string {
 	if s == "" {

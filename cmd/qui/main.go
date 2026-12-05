@@ -63,6 +63,7 @@ import (
 	"github.com/autobrr/qui/internal/services/peerclienticons"
 	"github.com/autobrr/qui/internal/services/problemreport"
 	"github.com/autobrr/qui/internal/services/reannounce"
+	"github.com/autobrr/qui/internal/services/runhistory"
 	"github.com/autobrr/qui/internal/services/share"
 	"github.com/autobrr/qui/internal/services/sharetracker"
 	"github.com/autobrr/qui/internal/services/systemnotice"
@@ -790,6 +791,7 @@ func (app *Application) runServer() {
 		Sync:                   syncManager,
 		FilesManager:           filesManagerService,
 		CrossSeedStore:         crossSeedStore,
+		RunHistory:             runhistory.New(db),
 		Settings:               crossSeedStore,
 		Blocklist:              crossSeedBlocklistStore,
 		Torznab:                jackettService,
@@ -817,7 +819,8 @@ func (app *Application) runServer() {
 	reannounceService.SetActivityPublisher(activityHub)
 	reannounceService.SetHelperTorrents(transfers)
 
-	automationService := automations.NewService(automations.DefaultConfig(), instanceStore, automationStore, automationActivityStore, trackerCustomizationStore, syncManager, notificationService, externalProgramService, crossSeedService, backendPool)
+	automationConfig := automations.DefaultConfig()
+	automationService := automations.NewService(automationConfig, instanceStore, automationStore, automationActivityStore, trackerCustomizationStore, syncManager, notificationService, externalProgramService, crossSeedService, backendPool)
 	automationService.SetActivityPublisher(activityHub)
 	automationService.SetCrossSeedRoutes(crossSeedRoutes)
 	automationService.SetClaimedTorrents(transfers)
@@ -1062,6 +1065,7 @@ func (app *Application) runServer() {
 		TrackerCustomizationStore:        trackerCustomizationStore,
 		DashboardSettingsStore:           dashboardSettingsStore,
 		UpdateSettingsStore:              updateSettingsStore,
+		MCPSettingsStore:                 models.NewMCPSettingsStore(db),
 		WhatsNewPromptStore:              whatsNewPromptStore,
 		ClientSettingsStore:              clientSettingsStore,
 		ThemeSettingsStore:               themeSettingsStore,

@@ -835,6 +835,7 @@ func (s *Service) ApplyRuleNow(ctx context.Context, instanceID int, rule *models
 	if err != nil {
 		return nil, err
 	}
+	labelGlobal(rule, activities)
 	s.publishActivity(instanceID, activities)
 	return activities, nil
 }
@@ -862,6 +863,7 @@ func (s *Service) ApplyRuleDryRun(ctx context.Context, instanceID int, rule *mod
 	if err != nil {
 		return nil, err
 	}
+	labelGlobal(rule, activities)
 	if len(activities) == 0 {
 		return s.recordDryRunNoMatch(ctx, instanceID), nil
 	}
@@ -895,7 +897,9 @@ func prepareRuleForPreview(rule *models.Automation, instanceID int) *models.Auto
 func prepareRuleForDryRun(rule *models.Automation, instanceID int) *models.Automation {
 	cloned := *rule
 	cloned.ID = runtimeRuleID(cloned.ID, instanceID)
-	cloned.InstanceID = instanceID
+	if !cloned.Owner.Global() {
+		cloned.Owner = models.InstanceRuleOwner(instanceID)
+	}
 	cloned.Enabled = true
 	cloned.DryRun = true
 	return &cloned
@@ -1107,7 +1111,7 @@ func (s *Service) PreviewDeleteRule(ctx context.Context, instanceID int, rule *m
 		return nil, fmt.Errorf("failed to get torrents: %w", err)
 	}
 	torrents = s.leaveOutClaimed(instanceID, torrents)
-	if skip, ok := ruleSkipOf(rule, s.instanceSupports(ctx, instanceID)); ok {
+	if skip, ok := s.ruleSkipOnInstance(ctx, instanceID, rule); ok {
 		return &PreviewResult{Examples: []PreviewTorrent{}, Skipped: &skip}, nil
 	}
 	trackers, err := s.trackersForRule(ctx, instanceID, torrents, rule)
@@ -1123,10 +1127,14 @@ func (s *Service) PreviewDeleteRule(ctx context.Context, instanceID int, rule *m
 	if err != nil {
 		return nil, err
 	}
-	evalCtx.freeSpaceLedgers, err = s.buildFreeSpaceLedgers(ctx, instance, []*models.Automation{rule}, previewView == "eligible", s.previewUsageUnder)
+	ledgers, unread, err := s.buildFreeSpaceLedgers(ctx, instance, []*models.Automation{rule}, previewView == "eligible", s.previewUsageUnder)
 	if err != nil {
 		return nil, err
 	}
+	if len(unread) > 0 {
+		return &PreviewResult{Examples: []PreviewTorrent{}, Skipped: &unread[0].RuleSkip}, nil
+	}
+	evalCtx.freeSpaceLedgers = ledgers
 	enterRule(evalCtx, rule, torrents, scope)
 
 	deleteWaitOf(rule, evalCtx.waited).read(evalCtx)
@@ -1349,7 +1357,7 @@ func (s *Service) previewPlanPart(ctx context.Context, instanceID int, rule *mod
 		return nil, fmt.Errorf("failed to get torrents: %w", err)
 	}
 	torrents = s.leaveOutClaimed(instanceID, torrents)
-	if skip, ok := ruleSkipOf(rule, s.instanceSupports(ctx, instanceID)); ok {
+	if skip, ok := s.ruleSkipOnInstance(ctx, instanceID, rule); ok {
 		return &PreviewResult{Examples: []PreviewTorrent{}, Skipped: &skip}, nil
 	}
 	trackers, err := s.trackersForRule(ctx, instanceID, torrents, rule)
@@ -1367,10 +1375,14 @@ func (s *Service) previewPlanPart(ctx context.Context, instanceID int, rule *mod
 	}
 	crossSeeds := buildCrossSeedGroups(torrents, evalCtx)
 
-	evalCtx.freeSpaceLedgers, err = s.buildFreeSpaceLedgers(ctx, instance, []*models.Automation{rule}, false, s.previewUsageUnder)
+	ledgers, unread, err := s.buildFreeSpaceLedgers(ctx, instance, []*models.Automation{rule}, false, s.previewUsageUnder)
 	if err != nil {
 		return nil, err
 	}
+	if len(unread) > 0 {
+		return &PreviewResult{Examples: []PreviewTorrent{}, Skipped: &unread[0].RuleSkip}, nil
+	}
+	evalCtx.freeSpaceLedgers = ledgers
 
 	plan, own := s.planPreview(ctx, instanceID, rule, keep, torrents, evalCtx, crossSeeds, scope)
 	scoreByHash := buildPreviewScoreMap(torrents, rule, evalCtx)
@@ -1522,7 +1534,7 @@ func (s *Service) applyForInstance(ctx context.Context, instanceID int, force bo
 	}
 	defer s.unlockRun(instanceID)
 
-	rules, err := s.ruleStore.ListByInstance(ctx, instanceID)
+	rules, err := s.rulesOfInstance(ctx, instanceID)
 	if err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("automations: failed to load rules")
 		s.notifyAutomationFailure(ctx, instanceID, err)
@@ -1662,9 +1674,12 @@ func (s *Service) applyRules(ctx context.Context, instanceID int, rules []*model
 	}
 	torrents = s.leaveOutClaimed(instanceID, torrents)
 
-	eligibleRules, skipped := s.skipRulesWithUnknownFields(ctx, instanceID, eligibleRules, now)
+	eligibleRules, skipped := s.skipRulesThatCannotRun(ctx, instanceID, eligibleRules, now)
 	skipActivities := s.recordRuleSkips(ctx, instanceID, skipped, force, dryRun)
+	order := orderRun(eligibleRules)
+	eligibleRules = order.lastWins
 	if len(torrents) == 0 || len(eligibleRules) == 0 {
+		s.forgetSkips(instanceID, eligibleRules)
 		if kind == runRecorded {
 			skipActivities = append(skipActivities, s.recordPendingDeletes(ctx, instanceID, pendingCompare{rules: eligibleRules, waited: s.waitedNow(instanceID)})...)
 		}
@@ -1702,12 +1717,19 @@ func (s *Service) applyRules(ctx context.Context, instanceID int, rules []*model
 	}
 
 	if needs.FreeSpace {
-		evalCtx.freeSpaceLedgers, err = s.freeSpaceLedgers(ctx, instance, eligibleRules, false)
+		var unread []skippedRule
+		evalCtx.freeSpaceLedgers, unread, err = s.freeSpaceLedgers(ctx, instance, eligibleRules, false)
 		if err != nil {
 			s.notifyAutomationFailure(ctx, instanceID, err)
 			return nil, err
 		}
+		if len(unread) > 0 {
+			eligibleRules = s.leaveOutUnread(instanceID, eligibleRules, unread, now)
+			order = orderRun(eligibleRules)
+			skipActivities = append(skipActivities, s.recordRuleSkips(ctx, instanceID, unread, force, dryRun)...)
+		}
 	}
+	s.forgetSkips(instanceID, eligibleRules)
 
 	crossSeeds := buildCrossSeedGroups(torrents, evalCtx)
 	if rulesNeedCrossSeedFiles(eligibleRules) {
@@ -1728,13 +1750,10 @@ func (s *Service) applyRules(ctx context.Context, instanceID int, rules []*model
 
 	rulesUsed, consideredTorrents := rulesWithTorrents(eligibleRules, torrents, scope)
 
-	ruleByID := make(map[int]*models.Automation, len(eligibleRules))
-	for _, r := range eligibleRules {
-		ruleByID[r.ID] = r
-	}
+	ruleByID := order.byID
 	ruleStats := make(map[int]*ruleRunStats)
 	deletions := s.selectDeletions(ctx, instanceID, deletionSelectionInput{
-		rules:      eligibleRules,
+		rules:      order.firstWins,
 		torrents:   torrents,
 		evalCtx:    evalCtx,
 		crossSeeds: crossSeeds,
@@ -1859,7 +1878,7 @@ func (s *Service) applyRules(ctx context.Context, instanceID int, rules []*model
 		deletions:     deletions,
 		torrents:      torrents,
 		torrentByHash: torrentByHash,
-		ruleByID:      ruleByID,
+		rules:         order,
 		crossSeeds:    crossSeeds,
 		evalCtx:       evalCtx,
 		scope:         scope,
@@ -2249,9 +2268,9 @@ func buildNotifiedAutomationSummary(summary *automationSummary, rules []*models.
 		return nil
 	}
 
-	notifyByRuleID := make(map[int]bool, len(rules))
+	ruleByID := make(map[int]*models.Automation, len(rules))
 	for _, rule := range rules {
-		notifyByRuleID[rule.ID] = rule.Notify
+		ruleByID[rule.ID] = rule
 	}
 
 	filtered := newAutomationSummary()
@@ -2267,7 +2286,8 @@ func buildNotifiedAutomationSummary(summary *automationSummary, rules []*models.
 		if hasActions {
 			actionRules++
 		}
-		if !notifyByRuleID[rule.ruleID] {
+		stored := ruleByID[rule.ruleID]
+		if stored == nil || !stored.Notify {
 			continue
 		}
 		notifiedRules++
@@ -2275,9 +2295,13 @@ func buildNotifiedAutomationSummary(summary *automationSummary, rules []*models.
 			notifiedActionRules++
 		}
 
+		ruleName := rule.ruleName
+		if stored.Owner.Global() {
+			ruleName += " (Global)"
+		}
 		clonedRule := &automationRuleSummary{
 			ruleID:   rule.ruleID,
-			ruleName: rule.ruleName,
+			ruleName: ruleName,
 			applied:  rule.applied,
 			failed:   rule.failed,
 			actions:  make(map[models.ActivityAction]*automationActionCounts, len(rule.actions)),
@@ -2735,7 +2759,7 @@ func (s *Service) verifyFileOverlap(ctx context.Context, instanceID int, torrent
 	return percent >= int64(minOverlapPercent), nil
 }
 
-func expandTagStatesForCrossSeeds(states map[string]*torrentDesiredState, ruleByID map[int]*models.Automation, crossSeeds *crossSeedGroups) {
+func expandTagStatesForCrossSeeds(states map[string]*torrentDesiredState, rules runOrder, crossSeeds *crossSeedGroups) {
 	var triggerHashes []string
 	for hash, state := range states {
 		if state != nil && len(state.tagExpandByTag) > 0 {
@@ -2747,12 +2771,12 @@ func expandTagStatesForCrossSeeds(states map[string]*torrentDesiredState, ruleBy
 	}
 	sort.Strings(triggerHashes)
 
-	exp := tagExpansion{states: states, rulePos: rulePositions(ruleByID), injected: make(map[tagInjectionKey]tagInjection)}
+	exp := tagExpansion{states: states, rules: rules, injected: make(map[tagInjectionKey]tagInjection)}
 	for _, hash := range triggerHashes {
 		state := states[hash]
 		for _, tag := range slices.Sorted(maps.Keys(state.tagExpandByTag)) {
 			intent := state.tagExpandByTag[tag]
-			if ruleByID[intent.rule.id] == nil {
+			if rules.byID[intent.rule.id] == nil {
 				continue
 			}
 			for _, sibTorrent := range crossSeeds.members(hash) {
@@ -2762,20 +2786,6 @@ func expandTagStatesForCrossSeeds(states map[string]*torrentDesiredState, ruleBy
 			}
 		}
 	}
-}
-
-func rulePositions(ruleByID map[int]*models.Automation) map[int]int {
-	ordered := slices.SortedFunc(maps.Values(ruleByID), func(a, b *models.Automation) int {
-		if a.SortOrder != b.SortOrder {
-			return a.SortOrder - b.SortOrder
-		}
-		return a.ID - b.ID
-	})
-	pos := make(map[int]int, len(ordered))
-	for i, rule := range ordered {
-		pos[rule.ID] = i
-	}
-	return pos
 }
 
 type tagInjectionKey struct {
@@ -2790,7 +2800,7 @@ type tagInjection struct {
 
 type tagExpansion struct {
 	states   map[string]*torrentDesiredState
-	rulePos  map[int]int
+	rules    runOrder
 	injected map[tagInjectionKey]tagInjection
 }
 
@@ -2807,7 +2817,7 @@ func (e *tagExpansion) inject(sibTorrent qbt.Torrent, tag string, intent tagExpa
 		e.states[sibTorrent.Hash] = sibState
 	}
 	key := tagInjectionKey{hash: sibTorrent.Hash, tag: tag}
-	pos := e.rulePos[intent.rule.id]
+	pos := e.rules.pos[intent.rule.id]
 	prev, wasInjected := e.injected[key]
 	if wasInjected && pos < prev.pos {
 		return
@@ -2815,7 +2825,7 @@ func (e *tagExpansion) inject(sibTorrent qbt.Torrent, tag string, intent tagExpa
 	if wasInjected && pos == prev.pos && prev.action == "add" && intent.action == "remove" {
 		return
 	}
-	if ownRule, hasOwn := sibState.tagRuleByTag[tag]; hasOwn && !wasInjected {
+	if ownRule, hasOwn := sibState.tagRuleByTag[tag]; hasOwn && !wasInjected && !e.rules.instanceBeatsGlobal(intent.rule.id, ownRule.id) {
 		if ownRule.id != intent.rule.id {
 			return
 		}

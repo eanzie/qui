@@ -6,9 +6,13 @@
 import { Outlet, useLocation } from "@tanstack/react-router"
 import { useReturnFocus } from "@/components/kit/use-return-focus"
 import { CommandPalette } from "@/components/command-palette/CommandPalette"
+import { KonamiEasterEgg } from "@/components/konami/KonamiEasterEgg"
 import { MobileFooterNav } from "@/components/layout/MobileFooterNav"
 import { PageVersionBar } from "@/components/layout/PageVersionBar"
+import { RouteProgress } from "@/components/layout/RouteProgress"
 import { Header } from "@/components/layout/Header"
+import type { DockedSidebar } from "@/components/layout/HeaderBrand"
+import { PageHeaderSlotProvider } from "@/components/layout/PageHeaderSlotProvider"
 import { Sidebar } from "@/components/layout/Sidebar"
 import { ProblemReportDialogRoot } from "@/components/problem-reports/ProblemReportDialog"
 import { SupportDialogRoot } from "@/components/support/SupportDialog"
@@ -16,7 +20,7 @@ import { ReminderBar } from "@/components/support/SupportReminder"
 import { LayoutRouteProvider, useLayoutRoute } from "@/contexts/LayoutRouteContext"
 import { usePersistedSidebarHidden, usePersistedSidebarIconOnly } from "@/hooks/usePersistedSidebarState"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
-import { useRef, useState, type MouseEvent } from "react"
+import { useRef, useState, type MouseEvent, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { useSpreadsheetDisguise } from "@/lib/spreadsheet-disguise"
 import { cn } from "@/lib/utils"
@@ -35,7 +39,7 @@ function opensInPlace(event: MouseEvent): boolean {
   return link !== null && link.getAttribute("target") !== "_blank" && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey
 }
 
-function AppLayoutContent() {
+function AppLayoutContent({ children }: { children?: ReactNode }) {
   const { t } = useTranslation("common")
   const [sidebarIconOnly, setSidebarIconOnly] = usePersistedSidebarIconOnly()
   const [sidebarHidden, setSidebarHidden] = usePersistedSidebarHidden()
@@ -55,6 +59,9 @@ function AppLayoutContent() {
       dockedSidebarRef.current?.querySelector("button")?.focus()
     }))
   }
+  const dockedSidebar: DockedSidebar = sidebarHidden
+    ? { mode: "hidden", flyoutOpen, openButtonRef: openSidebarButtonRef, onOpen: () => setFlyout({ kind: "open", pathname }) }
+    : { mode: sidebarIconOnly ? "icons" : "full" }
   const { isFooterVisible } = useMobileScroll()
   const isInstanceRoute = useLayoutRoute().state.instanceId !== null
   const spreadsheetDisguise = useSpreadsheetDisguise()
@@ -110,7 +117,8 @@ function AppLayoutContent() {
       )}
 
       <div className="flex flex-1 flex-col min-w-0 relative">
-        <Header sidebarIconOnly={sidebarIconOnly} sidebarHidden={sidebarHidden} sidebarOpen={flyoutOpen} openSidebarButtonRef={openSidebarButtonRef} onOpenSidebar={() => setFlyout({ kind: "open", pathname })} />
+        <RouteProgress />
+        <Header sidebar={dockedSidebar} />
         <ReminderBar />
         <main className={cn(
           "flex-1 overflow-y-auto",
@@ -119,7 +127,7 @@ function AppLayoutContent() {
           isFooterVisible ? "pb-[calc(4rem+env(safe-area-inset-bottom))]" : "pb-0",
           "lg:pb-0"
         )}>
-          <Outlet />
+          {children ?? <Outlet />}
         </main>
       </div>
 
@@ -128,26 +136,29 @@ function AppLayoutContent() {
       <CommandPalette />
       <SupportDialogRoot />
       <ProblemReportDialogRoot />
+      <KonamiEasterEgg />
     </div>
   )
 }
 
-export function AppLayout() {
+export function AppLayout({ children }: { children?: ReactNode }) {
   useCustomThemes()
   return (
     <LayoutRouteProvider>
-      <TorrentSelectionProvider>
-        <BulkActionProvider>
-          <MobileScrollProvider>
-            <DatabaseShrinkProvider>
-              <div data-page-version-arrival className="flex h-[calc(100dvh-var(--app-inset-top))] flex-col bg-background">
-                <PageVersionBar />
-                <AppLayoutContent />
-              </div>
-            </DatabaseShrinkProvider>
-          </MobileScrollProvider>
-        </BulkActionProvider>
-      </TorrentSelectionProvider>
+      <PageHeaderSlotProvider>
+        <TorrentSelectionProvider>
+          <BulkActionProvider>
+            <MobileScrollProvider>
+              <DatabaseShrinkProvider>
+                <div data-page-version-arrival className="flex h-[calc(100dvh-var(--app-inset-top))] flex-col bg-background">
+                  <PageVersionBar />
+                  <AppLayoutContent>{children}</AppLayoutContent>
+                </div>
+              </DatabaseShrinkProvider>
+            </MobileScrollProvider>
+          </BulkActionProvider>
+        </TorrentSelectionProvider>
+      </PageHeaderSlotProvider>
     </LayoutRouteProvider>
   )
 }

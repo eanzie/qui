@@ -3,21 +3,23 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query"
+import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { ExternalLink, MessageSquareWarning, Trash2 } from "lucide-react"
 import { useEffect, useRef } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
-import { clearProblemReportDraft, isNotSent, useProblemReportDraft, type ProblemReportDraft } from "@/components/problem-reports/draft"
+import { SectionError } from "@/components/kit/Section"
+import { clearProblemReportDraft, useProblemReportDraft } from "@/components/problem-reports/draft"
 import { showProblemReportView } from "@/components/problem-reports/open"
-import { brrbinReportURL, SEND_REPORT_KEY, SENT_REPORTS_KEY, useSentReports } from "@/components/problem-reports/sent-reports"
+import { brrbinReportURL, SENT_REPORTS_KEY, STORED_SENT_REPORTS_KEY, useNotSent, useSentReports } from "@/components/problem-reports/sent-reports"
 import { Button } from "@/components/ui/button"
 import { DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useDateTimeFormatters } from "@/hooks/useDateTimeFormatters"
 import { api, APIError } from "@/lib/api"
 import { parseJsonNumber, readClientSetting, useClientSetting, writeClientSetting } from "@/lib/client-settings"
+import { patchCache } from "@/lib/optimistic"
 import { cn } from "@/lib/utils"
 import type { ListedProblemReport, ProblemReportSender, SentProblemReportList } from "@/types"
 
@@ -58,10 +60,10 @@ export function SentReportsEntry({ reports }: { reports: ListedProblemReport[] |
   )
 }
 
-export function SentReportsView() {
+export function SentReportsView({ composable }: { composable: boolean }) {
   const { t } = useTranslation("common")
-  const { data } = useSentReports()
-  const reports = data?.reports ?? []
+  const sentQuery = useSentReports()
+  const { data } = sentQuery
   const draft = useProblemReportDraft()
   const notSent = useNotSent(draft)
   const headingRef = useRef<HTMLHeadingElement>(null)
@@ -81,26 +83,28 @@ export function SentReportsView() {
         <MessageSquareWarning className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
         <div className="min-w-0">
           <DialogTitle ref={headingRef} tabIndex={-1} className="text-sm font-semibold leading-snug outline-none">{t("problemReports.sentReports.title")}</DialogTitle>
-          <DialogDescription className="mt-0.5 text-xs text-muted-foreground">{t("problemReports.sentReports.subtitle")}</DialogDescription>
+          <DialogDescription className="mt-0.5 text-xs text-muted-foreground">{t(composable ? "problemReports.sentReports.subtitle" : "problemReports.sentReports.subtitleOff")}</DialogDescription>
         </div>
       </div>
       <ul className="space-y-0.5 px-2 pb-3 pl-9 pt-3">
         {notSent && <NotSentRow text={draft.text} />}
         {data?.reports.map((report) => <SentReportRow key={report.id} report={report} brrbinUrl={data.brrbinUrl} />)}
-        {reports.length === 0 && !notSent && <li className="px-2 py-1.5 text-xs text-muted-foreground">{t("problemReports.sentReports.empty")}</li>}
+        {data?.reports.length === 0 && !notSent && <li className="px-2 py-1.5 text-xs text-muted-foreground">{t("problemReports.sentReports.empty")}</li>}
       </ul>
-      <div className="flex items-center gap-2 border-t px-4 py-2.5 pl-11">
-        <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={() => showProblemReportView("compose")}>
-          {t("problemReports.sentReports.back")}
-        </Button>
-      </div>
+      {sentQuery.isLoadingError && (
+        <div className="px-4 pb-3 pl-11">
+          <SectionError queries={[sentQuery]} />
+        </div>
+      )}
+      {composable && (
+        <div className="flex items-center gap-2 border-t px-4 py-2.5 pl-11">
+          <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={() => showProblemReportView("compose")}>
+            {t("problemReports.sentReports.back")}
+          </Button>
+        </div>
+      )}
     </>
   )
-}
-
-function useNotSent(draft: ProblemReportDraft): boolean {
-  const sending = useIsMutating({ mutationKey: SEND_REPORT_KEY }) > 0
-  return !sending && isNotSent(draft)
 }
 
 function NotSentRow({ text }: { text: string }) {
@@ -145,19 +149,31 @@ function DeleteButton({ onClick, disabled }: { onClick: () => void; disabled?: b
   )
 }
 
+function withReport(reports: ListedProblemReport[], report: ListedProblemReport): ListedProblemReport[] {
+  const newer = reports.filter((row) => Date.parse(row.sentAt) >= Date.parse(report.sentAt))
+  return [...newer, report, ...reports.slice(newer.length)]
+}
+
 function SentReportRow({ report, brrbinUrl }: { report: ListedProblemReport; brrbinUrl: string }) {
   const { t } = useTranslation("common")
   const { formatDateOnly } = useDateTimeFormatters()
   const queryClient = useQueryClient()
   const deleteMutation = useMutation({
     mutationFn: () => api.deleteProblemReport(report.id),
+    onMutate: () => patchCache<SentProblemReportList>(queryClient, SENT_REPORTS_KEY, (list) => ({ ...list, reports: list.reports.filter((row) => row.id !== report.id) })),
+    onError: (error) => {
+      queryClient.setQueryData<SentProblemReportList>(SENT_REPORTS_KEY, (list) => list && !list.reports.some((row) => row.id === report.id)
+        ? { ...list, reports: withReport(list.reports, report) }
+        : list)
+      toast.error(error instanceof APIError && error.message === "unavailable"
+        ? t("problemReports.sentReports.deleteUnavailable")
+        : t("problemReports.sentReports.deleteFailed", { message: error.message }))
+    },
     onSuccess: async () => {
       await queryClient.cancelQueries({ queryKey: SENT_REPORTS_KEY })
       queryClient.setQueryData<SentProblemReportList>(SENT_REPORTS_KEY, (list) => list && { ...list, reports: list.reports.filter((row) => row.id !== report.id) })
+      void queryClient.invalidateQueries({ queryKey: STORED_SENT_REPORTS_KEY, exact: true })
     },
-    onError: (error) => toast.error(error instanceof APIError && error.message === "unavailable"
-      ? t("problemReports.sentReports.deleteUnavailable")
-      : t("problemReports.sentReports.deleteFailed", { message: error.message })),
   })
 
   return (

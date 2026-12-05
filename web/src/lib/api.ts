@@ -29,6 +29,11 @@ import type {
   AutomationInput,
   AutomationPreviewInput,
   AutomationPreviewResult,
+  AutomationRule,
+  GlobalAutomation,
+  GlobalCheckResult,
+  GlobalRunResult,
+  MoveToGlobalResult,
   PendingDeleteList,
   BackupManifest,
   BackupRun,
@@ -49,6 +54,9 @@ import type {
   CrossSeedQueryDegradedReason,
   CrossSeedSearchDecisionTrace,
   CrossSeedRun,
+  CrossSeedRunFilter,
+  CrossSeedRunList,
+  CrossSeedRunResultsPage,
   CrossSeedSearchRun,
   CrossSeedSearchSettings,
   CrossSeedSearchSettingsPatch,
@@ -119,6 +127,7 @@ import type {
   RestoreMode,
   RestorePlan,
   RestoreResult,
+  RSSAutoDownloadRule,
   RSSItems,
   RSSMatchingArticles,
   RSSRules,
@@ -144,11 +153,11 @@ import type {
   TorznabSearchCacheStats,
   TorznabSearchRequest,
   TorznabSearchResponse,
-  TorznabSearchResult,
   TrackerCustomization,
   TrackerCustomizationInput,
   TransferInfo,
   BuiltinTheme,
+  SelfUpdateProgress,
   SelfUpdateResult,
   ThemeSettings,
   ThemeSlot,
@@ -158,6 +167,7 @@ import type {
   User,
   VersionInfo,
   SystemNotice,
+  NavFailures,
   DatabaseShrinkStatus,
   WarningResponse,
   WebSeed,
@@ -174,7 +184,8 @@ import type {
   LatestRelease,
   RunningRelease,
   UpdateChannel,
-  UpdateChannelSettings
+  UpdateChannelSettings,
+  McpSettings
 } from "@/types"
 import type {
   ArrSeedConfigCreate,
@@ -197,6 +208,9 @@ import { getApiBaseUrl, withBasePath } from "./base-url"
 import { recordFailedRequest } from "./failed-requests"
 import { normalizeCrossInstanceTorrents, type RawCrossInstanceTorrent } from "./cross-instance-torrents"
 import type { CustomThemeFile } from "./custom-themes"
+import { readBlobWithProgress, type DownloadProgress } from "./read-with-progress"
+import { readZipCountingEntries, type ZipEntryProgress } from "./read-zip-entries"
+import { toTorznabSearchResponse, type RawTorznabSearchResponse } from "./torznab-search-result"
 import i18n from "i18next"
 
 const API_BASE = getApiBaseUrl()
@@ -458,23 +472,50 @@ export function writeInFlight(): boolean {
   return writesInFlight > 0
 }
 
-async function ssoSafeFetch(url: string, options: RequestInit): Promise<Response> {
-  if (options.method === undefined || options.method === "GET") return fetchPastSSO(url, options)
+type Transport = (url: string, options: RequestInit) => Promise<Response>
+
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
+
+function uploadWithProgress(body: FormData, onUploadProgress: (fraction: number) => void): Transport {
+  return (url, options) => new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open(options.method ?? "POST", url)
+    xhr.withCredentials = options.credentials === "include"
+    new Headers(options.headers).forEach((value, name) => xhr.setRequestHeader(name, value))
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) onUploadProgress(Math.min(event.loaded / event.total, 1))
+    }
+    xhr.upload.onload = () => onUploadProgress(1)
+    xhr.onload = () => {
+      const headers = new Headers()
+      for (const line of xhr.getAllResponseHeaders().trim().split(/[\r\n]+/)) {
+        const at = line.indexOf(":")
+        if (at > 0) headers.append(line.slice(0, at).trim(), line.slice(at + 1).trim())
+      }
+      resolve(new Response(NULL_BODY_STATUSES.has(xhr.status) ? null : xhr.responseText, { status: xhr.status, statusText: xhr.statusText, headers }))
+    }
+    xhr.onerror = () => reject(new TypeError("Failed to fetch"))
+    xhr.send(body)
+  })
+}
+
+async function ssoSafeFetch(url: string, options: RequestInit, transport: Transport = fetch): Promise<Response> {
+  if (options.method === undefined || options.method === "GET") return fetchPastSSO(url, options, transport)
   writesInFlight++
   try {
-    return await fetchPastSSO(url, options)
+    return await fetchPastSSO(url, options, transport)
   } finally {
     writesInFlight--
   }
 }
 
-async function fetchPastSSO(url: string, options: RequestInit): Promise<Response> {
+async function fetchPastSSO(url: string, options: RequestInit, transport: Transport): Promise<Response> {
   const isLoginRequest = url.includes("/api/auth/login")
   const isSetupCheck = url.includes("/api/auth/check-setup")
 
   let response: Response
   try {
-    response = await fetch(url, {
+    response = await transport(url, {
       ...options,
       headers: {
         "X-Requested-With": "XMLHttpRequest",
@@ -513,6 +554,10 @@ async function fetchPastSSO(url: string, options: RequestInit): Promise<Response
 
 function cancelledByCaller(signal: AbortSignal | null | undefined): boolean {
   return signal?.aborted === true && (signal.reason as Error | undefined)?.name !== "TimeoutError"
+}
+
+function isGlobalRunResult(data: unknown): data is GlobalRunResult {
+  return typeof data === "object" && data !== null && "instances" in data && Array.isArray(data.instances)
 }
 
 export class APIError extends Error {
@@ -813,7 +858,7 @@ class ApiClient {
     return this.request(`/instances/${id}`, { method: "DELETE" })
   }
 
-  async testConnection(id: number): Promise<{ connected: boolean; message: string }> {
+  async testConnection(id: number): Promise<{ connected: boolean; message: string; error?: string }> {
     return this.request(`/instances/${id}/test`, { method: "POST" })
   }
 
@@ -1882,13 +1927,33 @@ class ApiClient {
     return this.request<CrossSeedAutomationStatus>("/cross-seed/status")
   }
 
-  async listCrossSeedRuns(params?: { limit?: number; offset?: number }): Promise<CrossSeedRun[]> {
+  async listCrossSeedRuns(params?: { limit?: number; offset?: number; filter?: CrossSeedRunFilter }): Promise<CrossSeedRunList> {
     const search = new URLSearchParams()
     if (params?.limit !== undefined) search.set("limit", params.limit.toString())
     if (params?.offset !== undefined) search.set("offset", params.offset.toString())
+    if (params?.filter !== undefined) search.set("filter", params.filter)
     const query = search.toString()
     const suffix = query ? `?${query}` : ""
-    return this.request<CrossSeedRun[]>(`/cross-seed/runs${suffix}`)
+    return this.request<CrossSeedRunList>(`/cross-seed/runs${suffix}`)
+  }
+
+  async listCrossSeedRunResults(runId: number, params: {
+    limit?: number
+    offset?: number
+    upTo?: number
+    class?: CrossSeedResultClass
+    reason?: string
+    q?: string
+  } = {}): Promise<CrossSeedRunResultsPage> {
+    const search = new URLSearchParams()
+    if (params.limit !== undefined) search.set("limit", params.limit.toString())
+    if (params.offset !== undefined) search.set("offset", params.offset.toString())
+    if (params.upTo !== undefined) search.set("upTo", params.upTo.toString())
+    if (params.class !== undefined) search.set("class", params.class)
+    if (params.reason) search.set("reason", params.reason)
+    if (params.q) search.set("q", params.q)
+    const query = search.toString()
+    return this.request<CrossSeedRunResultsPage>(`/cross-seed/runs/${runId}/results${query ? `?${query}` : ""}`)
   }
 
   async getCrossSeedSearchStatus(): Promise<CrossSeedSearchStatus> {
@@ -2012,7 +2077,7 @@ class ApiClient {
     hash: string
     category: string
     filename?: string
-  }>): Promise<{ blob: Blob; filename: string | null }> {
+  }>, onEntry: ZipEntryProgress): Promise<{ blob: Blob; filename: string | null }> {
     const response = await ssoSafeFetch(`${API_BASE}/torrents/export`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2026,7 +2091,7 @@ class ApiClient {
     }
 
     return {
-      blob: await response.blob(),
+      blob: await readZipCountingEntries(response, onEntry),
       filename: parseContentDispositionFilename(response.headers.get("content-disposition")),
     }
   }
@@ -2215,6 +2280,78 @@ class ApiClient {
   async applyAutomationNow(instanceId: number, ruleId: number): Promise<AutomationDryRunResult> {
     return this.request<AutomationDryRunResult>(`/instances/${instanceId}/automations/${ruleId}/apply`, {
       method: "POST",
+    })
+  }
+
+  async listGlobalAutomations(): Promise<GlobalAutomation[]> {
+    return this.request("/automations/global")
+  }
+
+  async createGlobalAutomation(payload: AutomationInput): Promise<AutomationRule> {
+    return this.request("/automations/global", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async updateGlobalAutomation(ruleId: number, payload: AutomationInput): Promise<AutomationRule> {
+    return this.request(`/automations/global/${ruleId}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async deleteGlobalAutomation(ruleId: number): Promise<void> {
+    return this.request(`/automations/global/${ruleId}`, {
+      method: "DELETE",
+    })
+  }
+
+  async reorderGlobalAutomations(orderedIds: number[]): Promise<void> {
+    return this.request("/automations/global/order", {
+      method: "PUT",
+      body: JSON.stringify({ orderedIds }),
+    })
+  }
+
+  async previewGlobalAutomation(instanceId: number, payload: AutomationPreviewInput): Promise<AutomationPreviewResult> {
+    return this.request<AutomationPreviewResult>(`/automations/global/preview?instanceId=${instanceId}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async dryRunGlobalAutomation(instanceId: number, payload: AutomationInput): Promise<AutomationDryRunResult> {
+    return this.request<AutomationDryRunResult>(`/automations/global/dry-run?instanceId=${instanceId}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async applyGlobalAutomationNow(ruleId: number): Promise<GlobalRunResult> {
+    try {
+      return await this.request<GlobalRunResult>(`/automations/global/${ruleId}/apply`, {
+        method: "POST",
+      })
+    } catch (error) {
+      if (error instanceof APIError && error.status === 503 && isGlobalRunResult(error.data)) {
+        return error.data
+      }
+      throw error
+    }
+  }
+
+  async checkGlobalAutomation(payload: AutomationInput): Promise<GlobalCheckResult> {
+    return this.request<GlobalCheckResult>("/automations/global/check", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async moveAutomationToGlobal(instanceId: number, ruleId: number): Promise<MoveToGlobalResult> {
+    return this.request<MoveToGlobalResult>("/automations/global/move", {
+      method: "POST",
+      body: JSON.stringify({ instanceId, ruleId }),
     })
   }
 
@@ -2462,7 +2599,7 @@ class ApiClient {
     return this.request<ProblemReportFacts>(`/problem-reports/facts?${params}`)
   }
 
-  async sendProblemReport(report: ProblemReportPayload, sender: ProblemReportSender, image?: Blob): Promise<SentProblemReport> {
+  async sendProblemReport(report: ProblemReportPayload, sender: ProblemReportSender, image?: Blob, onUploadProgress?: (fraction: number) => void): Promise<SentProblemReport> {
     const endpoint = "/problem-reports"
     const formData = new FormData()
     formData.append("report", JSON.stringify(report))
@@ -2472,7 +2609,7 @@ class ApiClient {
     const response = await ssoSafeFetch(`${API_BASE}${endpoint}`, {
       method: "POST",
       body: formData,
-    })
+    }, image && onUploadProgress ? uploadWithProgress(formData, onUploadProgress) : undefined)
 
     if (!response.ok) {
       const { message, data } = await extractErrorData(response)
@@ -2483,8 +2620,8 @@ class ApiClient {
     return response.json()
   }
 
-  async getSentProblemReports(): Promise<SentProblemReportList> {
-    return this.request<SentProblemReportList>("/problem-reports")
+  async getSentProblemReports({ stored = false }: { stored?: boolean } = {}): Promise<SentProblemReportList> {
+    return this.request<SentProblemReportList>(stored ? "/problem-reports?stored=true" : "/problem-reports")
   }
 
   async deleteProblemReport(id: string): Promise<void> {
@@ -2507,12 +2644,20 @@ class ApiClient {
     await this.request<void>("/problem-reports/sign-in", { method: "DELETE" })
   }
 
+  async setProblemReportsEnabled(enabled: boolean): Promise<{ enabled: boolean }> {
+    return this.request<{ enabled: boolean }>("/problem-reports/enabled", { method: "PUT", body: JSON.stringify({ enabled }) })
+  }
+
   async getVersion(): Promise<VersionInfo> {
     return this.request<VersionInfo>("/version")
   }
 
   async restartQui(): Promise<void> {
     await this.request<void>("/system/restart", { method: "POST" })
+  }
+
+  async getSelfUpdateProgress(): Promise<SelfUpdateProgress> {
+    return this.request<SelfUpdateProgress>("/system/update")
   }
 
   async selfUpdateQui(version: string): Promise<SelfUpdateResult> {
@@ -2553,6 +2698,21 @@ class ApiClient {
       method: "PUT",
       body: JSON.stringify({ channel }),
     })
+  }
+
+  async getMcpSettings(): Promise<McpSettings> {
+    return this.request<McpSettings>("/mcp-settings")
+  }
+
+  async updateMcpSettings(change: Partial<McpSettings>): Promise<McpSettings> {
+    return this.request<McpSettings>("/mcp-settings", {
+      method: "PUT",
+      body: JSON.stringify(change),
+    })
+  }
+
+  async getNavFailures(): Promise<NavFailures> {
+    return this.request<NavFailures>("/nav-status")
   }
 
   async getSystemNotices(): Promise<SystemNotice[]> {
@@ -2801,59 +2961,19 @@ class ApiClient {
   }
 
   async searchTorznab(request: TorznabSearchRequest): Promise<TorznabSearchResponse> {
-    const response = await this.request<{
-      results: Array<{
-        indexer: string
-        indexer_id: number
-        title: string
-        download_url: string
-        info_url?: string
-        size: number
-        seeders: number
-        leechers: number
-        category_id: number
-        category_name: string
-        publish_date: string
-        download_volume_factor: number
-        upload_volume_factor: number
-        guid: string
-        imdb_id?: string
-        tvdb_id?: string
-        source?: string
-        collection?: string
-        group?: string
-      }>
-      total: number
-      cache?: TorznabSearchCacheMetadata
-    }>("/torznab/search", {
+    const response = await this.request<RawTorznabSearchResponse>("/torznab/search", {
       method: "POST",
       body: JSON.stringify(request),
     })
+    return toTorznabSearchResponse(response)
+  }
 
-    return {
-      ...response,
-      results: response.results.map((result): TorznabSearchResult => ({
-        indexer: result.indexer,
-        indexerId: result.indexer_id,
-        title: result.title,
-        downloadUrl: result.download_url,
-        infoUrl: result.info_url,
-        size: result.size,
-        seeders: result.seeders,
-        leechers: result.leechers,
-        categoryId: result.category_id,
-        categoryName: result.category_name,
-        publishDate: result.publish_date,
-        downloadVolumeFactor: result.download_volume_factor,
-        uploadVolumeFactor: result.upload_volume_factor,
-        guid: result.guid,
-        imdbId: result.imdb_id,
-        tvdbId: result.tvdb_id,
-        source: result.source,
-        collection: result.collection,
-        group: result.group,
-      })),
-    }
+  async openTorznabSearchStream(request: TorznabSearchRequest): Promise<Response> {
+    return ssoSafeFetch(`${API_BASE}/torznab/search/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    })
   }
 
   async getRecentTorznabSearches(limit?: number, scope?: string): Promise<TorznabRecentSearch[]> {
@@ -3001,14 +3121,14 @@ class ApiClient {
     return this.request<LogFile[]>("/logs/files")
   }
 
-  async downloadLogFile(filename: string): Promise<void> {
+  async downloadLogFile(filename: string, onProgress?: DownloadProgress, expectedSize?: number): Promise<void> {
     const response = await ssoSafeFetch(`${API_BASE}/logs/files/${encodeURIComponent(filename)}`, { method: "GET" })
 
     if (!response.ok) {
       throw new Error(`Failed to download log file: ${response.statusText}`)
     }
 
-    const blob = await response.blob()
+    const blob = await readBlobWithProgress(response, onProgress, expectedSize)
     const url = window.URL.createObjectURL(blob)
     const a = document.createElement("a")
     a.href = url
@@ -3262,6 +3382,13 @@ class ApiClient {
 
   async getRSSMatchingArticles(instanceId: number, ruleName: string): Promise<RSSMatchingArticles> {
     return this.request<RSSMatchingArticles>(`/instances/${instanceId}/rss/rules/${encodeURIComponent(ruleName)}/preview`)
+  }
+
+  async previewRSSRule(instanceId: number, rule: RSSAutoDownloadRule): Promise<RSSMatchingArticles> {
+    return this.request<RSSMatchingArticles>(`/instances/${instanceId}/rss/rule-preview`, {
+      method: "POST",
+      body: JSON.stringify({ rule }),
+    })
   }
 
   async reprocessRSSRules(instanceId: number): Promise<void> {

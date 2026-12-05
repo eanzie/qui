@@ -1,8 +1,6 @@
 {
   "pageTitle": "Cross-Seed",
   "pageDescription": "Визначайте сумісні торенти та автоматизуйте крос-сідинг між вашими екземплярами.",
-  "automationOnBadge": "Автоматизацію увімкнено",
-  "automationOffBadge": "Автоматизацію вимкнено",
   "indexersMissing": {
     "title": "Відсутні Torznab індексатори",
     "description": "RSS автоматизація потребує принаймні одного увімкненого Torznab індексатора. Пошук серед торентів, що роздаються, може все ще знаходити збіги OPS/RED через Gazelle, якщо увімкнено.",
@@ -33,7 +31,17 @@
   "nav": {
     "sources": "Джерела",
     "matching": "Зіставлення",
-    "injection": "Ін'єкція"
+    "injection": "Ін'єкція",
+    "status": {
+      "running": "Виконується",
+      "failed": "Невдача",
+      "on": "Увімкнено",
+      "off": "Вимкнено"
+    },
+    "blocked_one": "{{count}} заблокований",
+    "blocked_few": "{{count}} заблоковані",
+    "blocked_many": "{{count}} заблокованих",
+    "blocked_other": "{{count}} заблокованого"
   },
   "automation": {
     "title": "RSS Автоматизація",
@@ -89,8 +97,14 @@
     "items": "{{count}} елементів",
     "failedCount": "{{count}} невдалих",
     "runError": "Помилка: {{message}}",
-    "runSummary": "{{runs}} запусків • +{{added}}",
-    "runSummaryWithFailures": "{{runs}} запусків • +{{added}} • {{failed}} невдалих",
+    "runSummary_one": "{{count}} запуск • +{{added}}",
+    "runSummary_few": "{{count}} запуски • +{{added}}",
+    "runSummary_many": "{{count}} запусків • +{{added}}",
+    "runSummary_other": "{{count}} запуску • +{{added}}",
+    "runSummaryWithFailures_one": "{{count}} запуск • +{{added}} • {{failed}} невдалих",
+    "runSummaryWithFailures_few": "{{count}} запуски • +{{added}} • {{failed}} невдалих",
+    "runSummaryWithFailures_many": "{{count}} запусків • +{{added}} • {{failed}} невдалих",
+    "runSummaryWithFailures_other": "{{count}} запуску • +{{added}} • {{failed}} невдалих",
     "runDisabledCooldown": "Ручні запуски обмежені інтервалом у {{minutes}} хвилин. Спробуйте знову через {{remaining}}."
   },
   "webhook": {
@@ -107,7 +121,8 @@
   },
   "completion": {
     "title": "Після завершення",
-    "description": "Теги та автовідновлення для крос-сідів, які додає пошук після завершеного завантаження. Увімкніть пошук для кожного екземпляра нижче."
+    "description": "Теги та автовідновлення для крос-сідів, які додає пошук після завершеного завантаження. Увімкніть пошук для кожного екземпляра нижче.",
+    "save": "Зберегти теги й автовідновлення"
   },
   "sourceCard": {
     "crossSeedTags": "Теги крос-сіду",
@@ -156,8 +171,14 @@
     "startRun": "Почати запуск",
     "runningUpper": "ВИКОНУЄТЬСЯ",
     "idleUpper": "ОЧІКУВАННЯ",
-    "runSummary": "{{runs}} запусків • +{{added}} крос-сідів",
-    "runSummaryWithFailures": "{{runs}} запусків • +{{added}} крос-сідів • {{failed}} невдалих",
+    "runSummary_one": "{{count}} запуск • +{{added}} крос-сідів",
+    "runSummary_few": "{{count}} запуски • +{{added}} крос-сідів",
+    "runSummary_many": "{{count}} запусків • +{{added}} крос-сідів",
+    "runSummary_other": "{{count}} запуску • +{{added}} крос-сідів",
+    "runSummaryWithFailures_one": "{{count}} запуск • +{{added}} крос-сідів • {{failed}} невдалих",
+    "runSummaryWithFailures_few": "{{count}} запуски • +{{added}} крос-сідів • {{failed}} невдалих",
+    "runSummaryWithFailures_many": "{{count}} запусків • +{{added}} крос-сідів • {{failed}} невдалих",
+    "runSummaryWithFailures_other": "{{count}} запуску • +{{added}} крос-сідів • {{failed}} невдалих",
     "searchNeedsTorznabUnlessGazelle": "Пошук серед торентів, що роздаються, потребує Torznab індексаторів (якщо тільки ви не скануєте OPS/RED через Gazelle).",
     "torrentsCount": "{{count}} кандидатів",
     "failedCount": "{{count}} невдалих",
@@ -165,7 +186,6 @@
     "indexers": {
       "placeholderAllEnabled": "Усі ввімкнені індексатори (залиште порожнім для всіх)",
       "placeholderNoTorznabConfigured": "Індексатори Torznab не налаштовані",
-      "helpNoTorznabConfigured": "Індексатори Torznab не налаштовані.",
       "helpAllEnabledNonOpsRedQueried": "Буде надіслано запит до всіх увімкнених не-OPS/RED індексаторів Torznab. Gazelle також перевіряє RED/OPS.",
       "helpAllEnabledTorznabQueried": "Буде надіслано запит до всіх увімкнених індексаторів Torznab щодо збігів.",
       "helpSelectedQueried_one": "Буде надіслано запит лише до {{count}} вибраного індексатора.",
@@ -213,7 +233,9 @@
       "nextRun": "Наступне заплановане сканування: {{time}}",
       "dueNow": "Заплановане сканування має початися зараз",
       "dueAfterCurrentRun": "Заплановане сканування почнеться після поточного запуску",
-      "scheduledRunActive": "Виконується заплановане сканування."
+      "scheduledRunActive": "Виконується заплановане сканування.",
+      "runNowHelp": "Запускає сканування зараз зі збереженими налаштуваннями розкладу.",
+      "runNowBusy": "Триває сканування. Дочекайтеся його завершення або скасуйте."
     },
     "runKind": {
       "scheduled": "Заплановане",
@@ -228,7 +250,11 @@
       "exclude": "Виключити: {{filters}}",
       "categories": "категорії {{list}}",
       "tags": "теги {{list}}"
-    }
+    },
+    "advanced": "Додатково",
+    "advancedSummary": "Пауза {{interval}} с між торентами, охолодження {{cooldown}} хв",
+    "advancedSummaryNoInterval": "Охолодження {{cooldown}} хв",
+    "startRunHelp": "Запускає сканування зараз із налаштуваннями цієї форми."
   },
   "rules": {
     "hardlinkReflink": "Режим жорстких/рефлінк посилань",
@@ -275,7 +301,6 @@
       "ignoreYearDescription": "Дозволяти збіги, коли один реліз містить рік, а інший — ні.",
       "tvdbApiKey": "API ключ TVDB",
       "pasteTvdbApiKey": "Вставте API ключ TVDB",
-      "enableToConfigure": "Увімкніть для налаштування",
       "tvdbPin": "PIN підписника TVDB",
       "pasteTvdbPin": "Вставте PIN TVDB",
       "tvdbDescription": "Необов'язково. Покращує точність порогу, коли кінцева точка перевірки викликається без даних торента. TVMaze використовується автоматично як безкоштовна резервна опція.",
@@ -297,7 +322,13 @@
           "remux": "Remux",
           "hdtv": "HDTV"
         }
-      }
+      },
+      "offHint": "Увімкніть перемикач вище, щоб налаштувати зіставлення сезонних паків.",
+      "tolerancesNone": "Усі деталі мають збігатися",
+      "tolerancesRelaxed_one": "Послаблено {{count}} порівняння",
+      "tolerancesRelaxed_few": "Послаблено {{count}} порівняння",
+      "tolerancesRelaxed_many": "Послаблено {{count}} порівнянь",
+      "tolerancesRelaxed_other": "Послаблено {{count}} порівняння"
     },
     "matching": {
       "title": "Епізоди",
@@ -322,7 +353,11 @@
       "pieceBoundaryDisabled": "Перевірку безпеки меж фрагментів вимкнено",
       "pieceBoundaryEnabled": "Перевірку безпеки меж фрагментів увімкнено",
       "pieceBoundaryDisabledDescription": "Дозволяти збіги, навіть якщо зайві файли поділяють фрагменти з вмістом. Може пошкодити наявні файли, що роздаються, якщо вміст відрізняється. Розгляньте натомість режим рефлінк.",
-      "pieceBoundaryEnabledDescription": "Збіги блокуються, коли зайві файли поділяють фрагменти з вмістом, захищаючи наявні файли, що роздаються."
+      "pieceBoundaryEnabledDescription": "Збіги блокуються, коли зайві файли поділяють фрагменти з вмістом, захищаючи наявні файли, що роздаються.",
+      "advanced": "Розширена безпека",
+      "advancedSafe": "Повторну перевірку й перевірку меж частин увімкнено",
+      "advancedRisky": "Одну перевірку безпеки вимкнено",
+      "rescueNeedsRecheck": "Щоб скористатися цим, вимкніть «Пропустити повторну перевірку»."
     },
     "categories": {
       "title": "Категорії",
@@ -395,10 +430,15 @@
     "tabDescriptions": {
       "matching": "Правила, які визначають, які кандидати qui додає, для всіх джерел.",
       "categories": "Категорія та теги, які qui призначає кожному новому cross-seed."
-    }
+    },
+    "saveInstance": "Зберегти {{instance}}"
   },
   "run": {
-    "starting": "Запуск розпочинається."
+    "starting": "Запуск розпочинається.",
+    "rssSince": "Виконується з {{time}}",
+    "rssProgress": "Виконується з {{time}} · елементів стрічки: {{items}} · додано: {{added}}",
+    "progressWithEta": "{{progress}} · завершиться приблизно {{eta}}",
+    "noteWithProgress": "{{note}} · {{progress}}"
   },
   "seasonPackRuns": {
     "title": "Останні запуски сезонних паків",
@@ -406,7 +446,6 @@
     "filterByName": "Фільтр за назвою…",
     "refresh": "Оновити",
     "loadError": "Не вдалося завантажити запуски сезонних паків.",
-    "loading": "Завантаження запусків сезонних паків...",
     "noActivity": "Активності webhook сезонних паків ще не було.",
     "noMatches": "Жоден запуск не відповідає вашим фільтрам.",
     "statusFilter": "Фільтр стану",
@@ -426,7 +465,11 @@
       "check": "Перевірка",
       "apply": "Застосування",
       "resume": "Відновлення"
-    }
+    },
+    "summary_one": "{{count}} запуск · застосовано: {{applied}} · невдало: {{failed}}",
+    "summary_few": "{{count}} запуски · застосовано: {{applied}} · невдало: {{failed}}",
+    "summary_many": "{{count}} запусків · застосовано: {{applied}} · невдало: {{failed}}",
+    "summary_other": "{{count}} запуску · застосовано: {{applied}} · невдало: {{failed}}"
   },
   "cancelDialog": {
     "title": "Скасувати запуск RSS автоматизації?",
@@ -435,7 +478,6 @@
     "cancelRun": "Скасувати запуск"
   },
   "toast": {
-    "settingsUpdated": "Налаштування оновлено",
     "settingsSavedKeyUnchecked": "Налаштування збережено, але qui не вдалося перевірити новий ключ API",
     "searchRunStarted": "Запуск пошуку розпочато",
     "searchRunCanceled": "Запуск пошуку скасовано",
@@ -450,7 +492,6 @@
     "unknownError": "Невідома помилка",
     "noIndexersConfigured": "Torznab індексатори не налаштовано",
     "pickInstanceBeforeRunning": "Виберіть принаймні один екземпляр для пошуку перед запуском RSS автоматизації.",
-    "enableAutomationAfterIndexers": "Увімкніть RSS автоматизацію лише після налаштування Torznab індексаторів.",
     "saveSettingsFirst": "Збережіть налаштування RSS автоматизації, щоб застосувати оновлені екземпляри для пошуку перед запуском.",
     "selectInstanceToRun": "Виберіть екземпляр для запуску",
     "seededSearchNeedsGazelle": "Вибрані сайти RED/OPS не мають API-ключа",
@@ -540,11 +581,11 @@
       "save": "Зберегти"
     },
     "toast": {
-      "addedToBlocklist": "Додано до чорного списку",
-      "removedFromBlocklist": "Видалено з чорного списку",
       "invalidInfohash": "Інфохеш має містити 40 або 64 шістнадцяткові символи",
-      "noteSaved": "Нотатку збережено",
-      "hashCopied": "Хеш скопійовано"
+      "hashCopied": "Хеш скопійовано",
+      "addFailed": "Не вдалося заблокувати хеш",
+      "noteSaveFailed": "Не вдалося зберегти примітку",
+      "removeFailed": "Не вдалося вилучити хеш зі списку блокування"
     }
   },
   "routeConfirm": {
@@ -561,13 +602,11 @@
     "routesUnknown": "qui не вдалося прочитати маршрути крос-сідів, тому він не може назвати вихідні екземпляри, які втратять захист після цього видалення.",
     "routeReadFailed": "qui не вдалося прочитати маршрут крос-сідів для {{source}}, тому зміну не збережено.",
     "routeChanged": "Маршрут кросс-сідів {{source}} змінився в іншій вкладці, тому qui не зберіг форму. Перевірте маршрут і збережіть знову.",
-    "confirm": "Продовжити",
     "cancel": "Скасувати"
   },
   "dirScan": {
     "title": "Сканер директорій",
     "description": "Сканує локальні директорії для завершених завантажень і автоматично виконує їх крос-сідинг.",
-    "settings": "Налаштування",
     "enabled": "Увімкнено",
     "disabled": "Вимкнено",
     "noLocalAccessWarning": "Жоден екземпляр qBittorrent не має доступу до файлової системи. Увімкніть «Доступ до локальної файлової системи» або налаштуйте доступ через SSH у налаштуваннях екземпляра, щоб використовувати сканер директорій.",
@@ -588,7 +627,6 @@
     "added": "{{count}} додано",
     "noTorrentsAddedOrFailed": "У цьому запуску не було додано або не вдалося додати жодного торента.",
     "addedOrFailed": "Додано / Невдалих",
-    "recentScanRuns": "Останні запуски сканування",
     "recentScanRunsDescription": "Зберігаються останні 10 запусків для цієї директорії.",
     "noScanRunsYet": "Запусків сканування ще не було.",
     "showError": "Показати помилку",
@@ -607,8 +645,6 @@
     "requeueNoMatchSuccess_many": "Наступне сканування повторить {{count}} файлів без збігів.",
     "requeueNoMatchSuccess_other": "Наступне сканування повторить {{count}} файлів без збігів.",
     "toast": {
-      "scannerEnabled": "Сканер директорій увімкнено",
-      "scannerDisabled": "Сканер директорій вимкнено",
       "failedToUpdateSettings": "Не вдалося оновити налаштування: {{error}}",
       "scanStarted": "Сканування розпочато",
       "scanStartFailed": "Не вдалося розпочати сканування: {{error}}",
@@ -618,7 +654,6 @@
       "directoryCreateFailed": "Не вдалося додати директорію: {{error}}",
       "directoryUpdated": "Директорію оновлено",
       "directoryUpdateFailed": "Не вдалося оновити директорію: {{error}}",
-      "directoryDeleted": "Директорію видалено",
       "directoryDeleteFailed": "Не вдалося видалити директорію: {{error}}",
       "settingsSaved": "Налаштування збережено",
       "settingsSaveFailed": "Не вдалося зберегти налаштування: {{error}}",
@@ -686,7 +721,9 @@
       "typeToAddTags": "Введіть для додавання тегів",
       "noTags": "Без тегів",
       "cancel": "Скасувати",
-      "save": "Зберегти"
+      "save": "Зберегти",
+      "advanced": "Додатково",
+      "advancedSummary": "Допуск розміру й кількість пошуків за запуск"
     },
     "directoryDialog": {
       "addTitle": "Додати директорію сканування",
@@ -723,19 +760,40 @@
       "saveButton": "Зберегти зміни",
       "allowedDownloadClientsLabel": "Дозволені клієнти завантаження",
       "allowedDownloadClientsPlaceholder": "Всі клієнти (залиште порожнім для всіх)",
-      "allowedDownloadClientsHelp": "Запускати сканування webhook лише коли назва клієнта завантаження Sonarr/Radarr збігається. Точні назви копіюються з Sonarr/Radarr; зіставлення нечутливе до регістру."
+      "allowedDownloadClientsHelp": "Запускати сканування webhook лише коли назва клієнта завантаження Sonarr/Radarr збігається. Точні назви копіюються з Sonarr/Radarr; зіставлення нечутливе до регістру.",
+      "advanced": "Додатково",
+      "advancedSummary": "Префікс шляху qBittorrent і дозволені клієнти завантаження"
     },
     "deleteDialog": {
-      "title": "Видалити директорію?",
       "description": "Це видалить директорію сканування та її історію запусків. Вже додані торенти не постраждають.",
       "cancel": "Скасувати",
-      "delete": "Видалити"
+      "titleFor": "Видалити {{path}}?",
+      "deleteDirectory": "Видалити каталог"
     },
     "linkModeLabels": {
       "regular": "Звичайний",
       "hardlink": "Жорстке посилання",
       "reflink": "Рефлінк"
-    }
+    },
+    "runBlocked": {
+      "disabled": "Цей каталог вимкнено. Відредагуйте його й увімкніть, щоб сканувати."
+    },
+    "scannerSettings": "Налаштування сканера…",
+    "actions": {
+      "scanNow": "Сканувати зараз",
+      "cancelScan": "Скасувати сканування",
+      "edit": "Редагувати каталог",
+      "delete": "Видалити каталог…",
+      "showRuns": "Показати запуски",
+      "hideRuns": "Сховати запуски"
+    },
+    "cancelDialog": {
+      "title": "Скасувати сканування?",
+      "description": "qui зупиняє сканування {{path}}. Уже додані торенти залишаться."
+    },
+    "showInjections": "Показати додані й невдалі торенти",
+    "hideInjections": "Сховати додані й невдалі торенти",
+    "recentScanRunsFor": "Останні сканування {{path}}"
   },
   "arrScan": {
     "title": "Сканування Arr",
@@ -899,6 +957,57 @@
     "unavailable": "Екземпляр для крос-сідів недоступний",
     "cannotSeeData": "Екземпляр для крос-сідів не бачить даних"
   },
+  "runResult": {
+    "classes": {
+      "failed": "Невдалі",
+      "stranded": "Застряглі",
+      "added": "Додані",
+      "exists": "Уже є",
+      "skipped": "Пропущені"
+    },
+    "reasons": {
+      "added": "Додано",
+      "addedHardlink": "Додано з жорсткими посиланнями",
+      "addedReflink": "Додано з reflink",
+      "exists": "Уже є в qBittorrent",
+      "noMatch": "Немає збігу",
+      "rejected": "Розміри файлів відрізняються",
+      "blocked": "У списку блокування",
+      "requiresLinkMode": "Потрібен режим жорстких посилань або reflink",
+      "belowThreshold": "Замало файлів, що збігаються",
+      "skippedRecheck": "Потрібна повторна перевірка",
+      "unsafePieces": "Додаткові файли мають спільні частини",
+      "contentMismatch": "Вміст відрізняється",
+      "seasonPackCooldown": "Чекає паузи сезонного пакета",
+      "wouldAdd": "Було б додано",
+      "noInstance": "Жоден екземпляр не може його прийняти",
+      "alignmentFailed": "Не вдалося перейменувати",
+      "pauseFailed": "Не вдалося призупинити",
+      "partialPoolFailed": "Збій часткового пулу",
+      "error": "Не вдалося додати",
+      "noSavePath": "Немає шляху збереження",
+      "invalidContentPath": "Недійсний шлях до вмісту",
+      "hardlinkError": "Не вдалося створити жорстке посилання",
+      "reflinkError": "Не вдалося створити reflink",
+      "sizeMismatch": "Розмір не збігається",
+      "crossSeedUnavailable": "Екземпляр для крос-сідів недоступний",
+      "crossSeedCannotSee": "Екземпляр для крос-сідів не бачить даних",
+      "lookupFailed": "Не вдалося знайти збіги",
+      "downloadFailed": "Не вдалося завантажити",
+      "requestFailed": "Не вдалося надіслати запит на додавання",
+      "canceled": "Скасовано"
+    },
+    "indexerLabel": "Індексатор",
+    "instanceLabel": "Екземпляр",
+    "matches": "збігається з {{name}}",
+    "loading": "Завантаження результатів",
+    "loadFailed": "Не вдалося завантажити результати",
+    "retry": "Спробувати ще раз",
+    "showMore": "Показати більше",
+    "showing": "Показано {{shown}} з {{total}}",
+    "notKept": "Результати до оновлення не збережено",
+    "skippedNotKept": "Пропущені результати зберігаються для 10 найновіших запусків"
+  },
   "routeForm": {
     "crossSeedInstance": "Екземпляр для крос-сідів",
     "crossSeedInstanceDescription": "Крос-сіди, які qui знаходить на цьому екземплярі, надходять лише до екземпляра для крос-сідів. Цей екземпляр їх ніколи не отримує. qui створює файли як жорсткі посилання або рефлінки в базових директоріях цього екземпляра.",
@@ -925,6 +1034,25 @@
       "cannotSeeFolder": "екземпляр для крос-сідів не бачить папку",
       "cannotWrite": "qui не може записувати в папку на цьому екземплярі"
     },
-    "markerHint": "Мережеве монтування (NFS) може до 60 секунд показувати старий список папки. Зачекайте хвилину, потім перевірте знову."
+    "markerHint": "Мережеве монтування (NFS) може до 60 секунд показувати старий список папки. Зачекайте хвилину, потім перевірте знову.",
+    "routesTo": "Спрямовує до {{name}}",
+    "pickCrossSeedInstance": "Виберіть екземпляр для крос-сідів, щоб перевірити або зберегти маршрут.",
+    "receivesFrom": "Отримує від {{names}}"
+  },
+  "form": {
+    "unsaved": "Незбережені зміни",
+    "unsavedShort": "Не збережено",
+    "discardTitle": "Відкинути незбережені зміни?",
+    "discardDescription": "У цьому розділі є незбережені зміни. Вони зникнуть, якщо ви його залишите.",
+    "discard": "Відкинути зміни",
+    "keepEditing": "Продовжити редагування"
+  },
+  "sourceFilters": {
+    "title": "Фільтри джерел",
+    "noneSet": "Усі категорії й теги, нічого не виключено",
+    "someSet_one": "Задано {{count}} фільтр",
+    "someSet_few": "Задано {{count}} фільтри",
+    "someSet_many": "Задано {{count}} фільтрів",
+    "someSet_other": "Задано {{count}} фільтра"
   }
 }

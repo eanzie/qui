@@ -70,6 +70,14 @@ linters:
           deny:
             - { pkg: github.com/autobrr/qui/internal/api, desc: "qbittorrent never imports api or services; declare the interface that it needs in qbittorrent and let the caller set it, as SyncManager.SetFilesManager does" }
             - { pkg: github.com/autobrr/qui/internal/services, desc: "qbittorrent never imports api or services; declare the interface that it needs in qbittorrent and let the caller set it, as SyncManager.SetFilesManager does" }
+        mcp-reaches-qui-through-its-api:
+          files: ["**/internal/mcp/**"]
+          deny:
+            - { pkg: github.com/autobrr/qui/internal/qbittorrent, desc: "MCP reaches qui only through its API caller, so Permissions and Hidden forms apply; run the Operation through the caller" }
+            - { pkg: github.com/autobrr/go-qbittorrent, desc: "MCP reaches qui only through its API caller, so Permissions and Hidden forms apply; run the Operation through the caller" }
+            - { pkg: github.com/autobrr/qui/internal/services, desc: "MCP reaches qui only through its API caller, so Permissions and Hidden forms apply; run the Operation through the caller" }
+            - { pkg: github.com/autobrr/qui/internal/database, desc: "MCP reaches qui only through its API caller, so Permissions and Hidden forms apply; run the Operation through the caller" }
+            - { pkg: github.com/autobrr/qui/internal/api/handlers, desc: "MCP reaches qui only through its API caller, so Permissions and Hidden forms apply; run the Operation through the caller" }
         pkg-never-imports-internal:
           files: ["**/pkg/**", "!$test"]
           deny:
@@ -83,6 +91,13 @@ linters:
             - "!**/internal/api/handlers/instances_ssh_test.go"
           deny:
             - { pkg: github.com/pkg/sftp, desc: "only the SSH pool and the file layer use sftp; copy file bytes through the file layer (fsops.Backend OpenRead and OpenWrite)" }
+        run-results-go-through-the-run-history:
+          files:
+            - $all
+            - "!**/internal/services/runhistory/**"
+            - "!**/internal/models/runresultstore/**"
+          deny:
+            - { pkg: github.com/autobrr/qui/internal/models/runresultstore, desc: "only the run history (internal/services/runhistory) reads and writes Run results, so that each run list pages, searches, and prunes them the same way; ask the run history" }
         gatherer-never-parses:
           files: ["**/internal/services/crossseed/search_gather.go"]
           deny:
@@ -209,6 +224,12 @@ linters:
         - pattern: ^(driver\.(Driver\.Open|DriverContext\.OpenConnector|Connector\.Connect)|(sqlite|stdlib)\.Driver\.Open|stdlib\.Driver\.OpenConnector|pq\.(Open|DialOpen|NewConnector|NewConnectorConfig|Driver\.Open|NewListener|NewDialListener))$
           pkg: ^(database/sql/driver|github\.com/jackc/pgx/v5/stdlib|github\.com/lib/pq|modernc\.org/sqlite)$
           msg: open SQLite and Postgres connections through internal/database, which sets the UTC time-zone handling
+        - pattern: ^context\.(WithValue|Context\.Value)$
+          pkg: ^context$
+          msg: the sync manager takes a read option as a parameter of the call, never from the context (ADR 0048, ADR 0105)
+        - pattern: ^time\.Time\.(Format|AppendFormat)$
+          pkg: ^time$
+          msg: a store binds a plain time.Time and never formats a time as text (ADR 0045)
         # One package owns the sync object of go-qbittorrent (ADR 0051). The
         # type rule also catches an interface method or a field whose type names
         # the object, and each method call on an object of that type.
@@ -321,6 +342,18 @@ linters:
       - std-error-handling
 
     rules:
+      - path-except: ^internal/qbittorrent/
+        linters:
+          - forbidigo
+        text: the sync manager takes a read option as a parameter of the call
+      - path-except: ^internal/models/
+        linters:
+          - forbidigo
+        text: a store binds a plain time\.Time
+      - path: _test\.go$
+        linters:
+          - forbidigo
+        text: the sync manager takes a read option as a parameter of the call|a store binds a plain time\.Time
       # JSON leaves the handler packages only through internal/secrets (ADR 0107).
       - path-except: ^internal/api/(handlers|sse)/
         linters:

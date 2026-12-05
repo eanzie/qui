@@ -1,8 +1,6 @@
 {
   "pageTitle": "Cross-Seed",
   "pageDescription": "Finde kompatible Torrents und automatisiere Cross-Seeding über deine Instanzen hinweg.",
-  "automationOnBadge": "Automatisierung an",
-  "automationOffBadge": "Automatisierung aus",
   "indexersMissing": {
     "title": "Torznab-Indexer fehlen",
     "description": "Die RSS-Automatisierung benötigt mindestens einen aktivierten Torznab-Indexer. Die Suche in geseedeten Torrents kann weiterhin OPS/RED-Treffer über Gazelle finden, falls aktiviert.",
@@ -33,7 +31,15 @@
   "nav": {
     "sources": "Quellen",
     "matching": "Abgleich",
-    "injection": "Injektion"
+    "injection": "Injektion",
+    "status": {
+      "running": "Läuft",
+      "failed": "Fehlgeschlagen",
+      "on": "An",
+      "off": "Aus"
+    },
+    "blocked_one": "{{count}} blockiert",
+    "blocked_other": "{{count}} blockiert"
   },
   "automation": {
     "title": "RSS-Automatisierung",
@@ -89,8 +95,10 @@
     "items": "{{count}} Einträge",
     "failedCount": "{{count}} fehlgeschlagen",
     "runError": "Fehler: {{message}}",
-    "runSummary": "{{runs}} Läufe • +{{added}}",
-    "runSummaryWithFailures": "{{runs}} Läufe • +{{added}} • {{failed}} fehlgeschlagen",
+    "runSummary_one": "{{count}} Lauf • +{{added}}",
+    "runSummary_other": "{{count}} Läufe • +{{added}}",
+    "runSummaryWithFailures_one": "{{count}} Lauf • +{{added}} • {{failed}} fehlgeschlagen",
+    "runSummaryWithFailures_other": "{{count}} Läufe • +{{added}} • {{failed}} fehlgeschlagen",
     "runDisabledCooldown": "Manuelle Läufe sind auf ein Intervall von {{minutes}} Minuten begrenzt. Versuche es in {{remaining}} erneut."
   },
   "webhook": {
@@ -107,7 +115,8 @@
   },
   "completion": {
     "title": "Bei Abschluss",
-    "description": "Tags und Auto-Fortsetzen für Cross-Seeds, die die Suche nach einem abgeschlossenen Download hinzufügt. Die Suche wird unten pro Instanz aktiviert."
+    "description": "Tags und Auto-Fortsetzen für Cross-Seeds, die die Suche nach einem abgeschlossenen Download hinzufügt. Die Suche wird unten pro Instanz aktiviert.",
+    "save": "Tags und automatisches Fortsetzen speichern"
   },
   "sourceCard": {
     "crossSeedTags": "Cross-Seed-Tags",
@@ -154,8 +163,10 @@
     "startRun": "Lauf starten",
     "runningUpper": "LÄUFT",
     "idleUpper": "INAKTIV",
-    "runSummary": "{{runs}} Läufe • +{{added}} Cross-Seeds",
-    "runSummaryWithFailures": "{{runs}} Läufe • +{{added}} Cross-Seeds • {{failed}} fehlgeschlagen",
+    "runSummary_one": "{{count}} Lauf • +{{added}} Cross-Seeds",
+    "runSummary_other": "{{count}} Läufe • +{{added}} Cross-Seeds",
+    "runSummaryWithFailures_one": "{{count}} Lauf • +{{added}} Cross-Seeds • {{failed}} fehlgeschlagen",
+    "runSummaryWithFailures_other": "{{count}} Läufe • +{{added}} Cross-Seeds • {{failed}} fehlgeschlagen",
     "searchNeedsTorznabUnlessGazelle": "Die Suche in geseedeten Torrents benötigt Torznab-Indexer (es sei denn, du scannst nur OPS/RED über Gazelle).",
     "torrentsCount": "{{count}} Kandidaten",
     "failedCount": "{{count}} fehlgeschlagen",
@@ -163,7 +174,6 @@
     "indexers": {
       "placeholderAllEnabled": "Alle aktivierten Indexer (für alle leer lassen)",
       "placeholderNoTorznabConfigured": "Keine Torznab-Indexer konfiguriert",
-      "helpNoTorznabConfigured": "Keine Torznab-Indexer konfiguriert.",
       "helpAllEnabledNonOpsRedQueried": "Alle aktivierten Nicht-OPS/RED Torznab-Indexer werden abgefragt. Gazelle überprüft auch RED/OPS.",
       "helpAllEnabledTorznabQueried": "Alle aktivierten Torznab-Indexer werden nach Treffern abgefragt.",
       "helpSelectedQueried_one": "Nur {{count}} ausgewählter Indexer wird abgefragt.",
@@ -209,7 +219,9 @@
       "nextRun": "Nächster geplanter Lauf: {{time}}",
       "dueNow": "Geplanter Lauf jetzt fällig",
       "dueAfterCurrentRun": "Geplanter Lauf startet nach dem aktuellen Lauf",
-      "scheduledRunActive": "Ein geplanter Lauf ist aktiv."
+      "scheduledRunActive": "Ein geplanter Lauf ist aktiv.",
+      "runNowHelp": "Startet jetzt einen Scan mit den gespeicherten Zeitplaneinstellungen.",
+      "runNowBusy": "Ein Scan läuft. Warte, bis er endet, oder brich ihn ab."
     },
     "runKind": {
       "scheduled": "Geplant",
@@ -222,7 +234,11 @@
       "exclude": "Ausschließen: {{filters}}",
       "categories": "Kategorien {{list}}",
       "tags": "Tags {{list}}"
-    }
+    },
+    "advanced": "Erweitert",
+    "advancedSummary": "{{interval}} s zwischen Torrents warten, Abkühlzeit {{cooldown}} min",
+    "advancedSummaryNoInterval": "Abkühlzeit {{cooldown}} min",
+    "startRunHelp": "Startet jetzt einen Scan mit den Einstellungen in diesem Formular."
   },
   "rules": {
     "hardlinkReflink": "Hardlink-/Reflink-Modus",
@@ -269,7 +285,6 @@
       "ignoreYearDescription": "Matches zulassen, wenn ein Release ein Jahr enthält und das andere nicht.",
       "tvdbApiKey": "TVDB API Key",
       "pasteTvdbApiKey": "TVDB API Key einfügen",
-      "enableToConfigure": "Zum Konfigurieren aktivieren",
       "tvdbPin": "TVDB Subscriber PIN",
       "pasteTvdbPin": "TVDB PIN einfügen",
       "tvdbDescription": "Optional. Verbessert die Genauigkeit des Schwellenwerts, wenn der Prüf-Endpunkt ohne Torrent-Daten aufgerufen wird. TVMaze wird automatisch als kostenloser Fallback verwendet.",
@@ -291,7 +306,11 @@
           "remux": "Remux",
           "hdtv": "HDTV"
         }
-      }
+      },
+      "offHint": "Schalte oben einen Schalter ein, um den Season-Pack-Abgleich einzurichten.",
+      "tolerancesNone": "Jedes Detail muss übereinstimmen",
+      "tolerancesRelaxed_one": "{{count}} Vergleich gelockert",
+      "tolerancesRelaxed_other": "{{count}} Vergleiche gelockert"
     },
     "matching": {
       "title": "Episoden",
@@ -316,7 +335,11 @@
       "pieceBoundaryDisabled": "Piece-Grenzen-Sicherheitsprüfung derzeit deaktiviert",
       "pieceBoundaryEnabled": "Piece-Grenzen-Sicherheitsprüfung aktiviert",
       "pieceBoundaryDisabledDescription": "Matches auch dann zulassen, wenn zusätzliche Dateien Pieces mit Inhalten teilen. Kann vorhandene geseedete Dateien beschädigen, falls sich Inhalte unterscheiden. Ziehe stattdessen den Reflink-Modus in Betracht.",
-      "pieceBoundaryEnabledDescription": "Matches werden blockiert, wenn zusätzliche Dateien Pieces mit Inhalten teilen, um deine vorhandenen geseedeten Dateien zu schützen."
+      "pieceBoundaryEnabledDescription": "Matches werden blockiert, wenn zusätzliche Dateien Pieces mit Inhalten teilen, um deine vorhandenen geseedeten Dateien zu schützen.",
+      "advanced": "Erweiterte Sicherheit",
+      "advancedSafe": "Neuprüfung und Stückgrenzen-Prüfung sind an",
+      "advancedRisky": "Eine Sicherheitsprüfung ist aus",
+      "rescueNeedsRecheck": "Schalte „Neuprüfung überspringen“ aus, um dies zu nutzen."
     },
     "categories": {
       "title": "Kategorien",
@@ -389,10 +412,15 @@
     "tabDescriptions": {
       "matching": "Regeln, die für alle Quellen entscheiden, welche Kandidaten qui hinzufügt.",
       "categories": "Die Kategorie und die Tags, die qui jedem neuen Cross-Seed gibt."
-    }
+    },
+    "saveInstance": "{{instance}} speichern"
   },
   "run": {
-    "starting": "Der Lauf wird gestartet."
+    "starting": "Der Lauf wird gestartet.",
+    "rssSince": "Läuft seit {{time}}",
+    "rssProgress": "Läuft seit {{time}} · {{items}} Feed-Einträge · {{added}} hinzugefügt",
+    "progressWithEta": "{{progress}} · fertig etwa {{eta}}",
+    "noteWithProgress": "{{note}} · {{progress}}"
   },
   "seasonPackRuns": {
     "title": "Letzte Season-Pack-Durchläufe",
@@ -400,7 +428,6 @@
     "filterByName": "Nach Name filtern …",
     "refresh": "Aktualisieren",
     "loadError": "Season-Pack-Durchläufe konnten nicht geladen werden.",
-    "loading": "Season-Pack-Durchläufe werden geladen …",
     "noActivity": "Noch keine Season-Pack-Webhook-Aktivität.",
     "noMatches": "Keine Durchläufe entsprechen deinen Filtern.",
     "statusFilter": "Statusfilter",
@@ -420,7 +447,9 @@
       "check": "Prüfen",
       "apply": "Anwenden",
       "resume": "Fortsetzen"
-    }
+    },
+    "summary_one": "{{count}} Durchlauf · {{applied}} angewendet · {{failed}} fehlgeschlagen",
+    "summary_other": "{{count}} Durchläufe · {{applied}} angewendet · {{failed}} fehlgeschlagen"
   },
   "cancelDialog": {
     "title": "RSS-Automatisierungslauf abbrechen?",
@@ -429,7 +458,6 @@
     "cancelRun": "Lauf abbrechen"
   },
   "toast": {
-    "settingsUpdated": "Einstellungen aktualisiert",
     "settingsSavedKeyUnchecked": "Einstellungen gespeichert, aber qui konnte den neuen API-Schlüssel nicht prüfen",
     "searchRunStarted": "Suchlauf gestartet",
     "searchRunCanceled": "Suchlauf abgebrochen",
@@ -444,7 +472,6 @@
     "unknownError": "Unbekannter Fehler",
     "noIndexersConfigured": "Keine Torznab-Indexer konfiguriert",
     "pickInstanceBeforeRunning": "Wähle mindestens eine zu durchsuchende Instanz aus, bevor du die RSS-Automatisierung startest.",
-    "enableAutomationAfterIndexers": "Aktiviere die RSS-Automatisierung erst, nachdem du Torznab-Indexer konfiguriert hast.",
     "saveSettingsFirst": "Speichere die RSS-Automatisierungseinstellungen, um die aktualisierten zu durchsuchenden Instanzen vor dem Lauf anzuwenden.",
     "selectInstanceToRun": "Wähle eine Instanz aus, gegen die ausgeführt werden soll",
     "seededSearchNeedsGazelle": "Die gewählten RED/OPS-Seiten haben keinen API-Schlüssel",
@@ -528,11 +555,11 @@
       "save": "Speichern"
     },
     "toast": {
-      "addedToBlocklist": "Zur Blocklist hinzugefügt",
-      "removedFromBlocklist": "Aus der Blocklist entfernt",
       "invalidInfohash": "Infohash muss 40 oder 64 Hex-Zeichen lang sein",
-      "noteSaved": "Notiz gespeichert",
-      "hashCopied": "Hash kopiert"
+      "hashCopied": "Hash kopiert",
+      "addFailed": "Hash konnte nicht gesperrt werden",
+      "noteSaveFailed": "Notiz konnte nicht gespeichert werden",
+      "removeFailed": "Hash konnte nicht von der Sperrliste entfernt werden"
     }
   },
   "routeConfirm": {
@@ -547,13 +574,11 @@
     "routesUnknown": "qui konnte die Cross-Seed-Routen nicht lesen und kann daher nicht angeben, welche Quellinstanzen nach dem Löschen ihren Schutz verlieren.",
     "routeReadFailed": "qui konnte die Cross-Seed-Route von {{source}} nicht lesen und hat die Änderung daher nicht gespeichert.",
     "routeChanged": "Die Cross-Seed-Route von {{source}} wurde in einem anderen Tab geändert, daher hat qui das Formular nicht gespeichert. Prüfe die Route und speichere erneut.",
-    "confirm": "Fortfahren",
     "cancel": "Abbrechen"
   },
   "dirScan": {
     "title": "Verzeichnis-Scanner",
     "description": "Durchsuche lokale Verzeichnisse nach abgeschlossenen Downloads und führe automatisch Cross-Seed für sie durch.",
-    "settings": "Einstellungen",
     "enabled": "Aktiviert",
     "disabled": "Deaktiviert",
     "noLocalAccessWarning": "Keine qBittorrent-Instanz hat Dateisystemzugriff. Um den Verzeichnis-Scanner zu nutzen, aktiviere in den Instanzeinstellungen „Lokaler Dateisystemzugriff“ oder richte dort SSH-Zugriff ein.",
@@ -574,7 +599,6 @@
     "added": "{{count}} hinzugefügt",
     "noTorrentsAddedOrFailed": "In diesem Durchlauf wurden keine Torrents hinzugefügt oder sind fehlgeschlagen.",
     "addedOrFailed": "Hinzugefügt / Fehlgeschlagen",
-    "recentScanRuns": "Letzte Scan-Durchläufe",
     "recentScanRunsDescription": "Für dieses Verzeichnis werden die letzten 10 Durchläufe aufbewahrt.",
     "noScanRunsYet": "Noch keine Scan-Durchläufe.",
     "showError": "Fehler anzeigen",
@@ -591,8 +615,6 @@
     "requeueNoMatchSuccess_one": "Der nächste Scan versucht {{count}} Datei ohne Treffer erneut.",
     "requeueNoMatchSuccess_other": "Der nächste Scan versucht {{count}} Dateien ohne Treffer erneut.",
     "toast": {
-      "scannerEnabled": "Verzeichnis-Scanner aktiviert",
-      "scannerDisabled": "Verzeichnis-Scanner deaktiviert",
       "failedToUpdateSettings": "Einstellungen konnten nicht aktualisiert werden: {{error}}",
       "scanStarted": "Scan gestartet",
       "scanStartFailed": "Scan konnte nicht gestartet werden: {{error}}",
@@ -602,7 +624,6 @@
       "directoryCreateFailed": "Verzeichnis konnte nicht hinzugefügt werden: {{error}}",
       "directoryUpdated": "Verzeichnis aktualisiert",
       "directoryUpdateFailed": "Verzeichnis konnte nicht aktualisiert werden: {{error}}",
-      "directoryDeleted": "Verzeichnis gelöscht",
       "directoryDeleteFailed": "Verzeichnis konnte nicht gelöscht werden: {{error}}",
       "settingsSaved": "Einstellungen gespeichert",
       "settingsSaveFailed": "Einstellungen konnten nicht gespeichert werden: {{error}}",
@@ -675,7 +696,9 @@
       "typeToAddTags": "Tippen, um Tags hinzuzufügen",
       "noTags": "Keine Tags",
       "cancel": "Abbrechen",
-      "save": "Speichern"
+      "save": "Speichern",
+      "advanced": "Erweitert",
+      "advancedSummary": "Größentoleranz und Suchen pro Durchlauf"
     },
     "directoryDialog": {
       "addTitle": "Scan-Verzeichnis hinzufügen",
@@ -712,14 +735,35 @@
       "saveButton": "Änderungen speichern",
       "allowedDownloadClientsLabel": "Erlaubte Download-Clients",
       "allowedDownloadClientsPlaceholder": "Alle Clients (leer lassen für alle)",
-      "allowedDownloadClientsHelp": "Webhook-Scans nur auslösen, wenn der Name des Download-Clients von Sonarr/Radarr übereinstimmt. Die exakten Namen werden aus Sonarr/Radarr übernommen; der Abgleich ist nicht case-sensitiv."
+      "allowedDownloadClientsHelp": "Webhook-Scans nur auslösen, wenn der Name des Download-Clients von Sonarr/Radarr übereinstimmt. Die exakten Namen werden aus Sonarr/Radarr übernommen; der Abgleich ist nicht case-sensitiv.",
+      "advanced": "Erweitert",
+      "advancedSummary": "qBittorrent-Pfadpräfix und erlaubte Download-Clients"
     },
     "deleteDialog": {
-      "title": "Verzeichnis löschen?",
       "description": "Dadurch werden das Scan-Verzeichnis und sein Durchlauf-Verlauf entfernt. Bereits hinzugefügte Torrents sind nicht betroffen.",
       "cancel": "Abbrechen",
-      "delete": "Löschen"
-    }
+      "titleFor": "{{path}} löschen?",
+      "deleteDirectory": "Verzeichnis löschen"
+    },
+    "runBlocked": {
+      "disabled": "Dieses Verzeichnis ist aus. Bearbeite es und schalte es ein, um es zu scannen."
+    },
+    "scannerSettings": "Scanner-Einstellungen…",
+    "actions": {
+      "scanNow": "Jetzt scannen",
+      "cancelScan": "Scan abbrechen",
+      "edit": "Verzeichnis bearbeiten",
+      "delete": "Verzeichnis löschen…",
+      "showRuns": "Durchläufe anzeigen",
+      "hideRuns": "Durchläufe ausblenden"
+    },
+    "cancelDialog": {
+      "title": "Scan abbrechen?",
+      "description": "qui stoppt den Scan von {{path}}. Bereits hinzugefügte Torrents bleiben."
+    },
+    "showInjections": "Hinzugefügte und fehlgeschlagene Torrents anzeigen",
+    "hideInjections": "Hinzugefügte und fehlgeschlagene Torrents ausblenden",
+    "recentScanRunsFor": "Letzte Scans von {{path}}"
   },
   "arrScan": {
     "title": "Arr Scan",
@@ -883,6 +927,57 @@
     "unavailable": "Cross-Seed-Instanz nicht verfügbar",
     "cannotSeeData": "Cross-Seed-Instanz sieht die Daten nicht"
   },
+  "runResult": {
+    "classes": {
+      "failed": "Fehlgeschlagen",
+      "stranded": "Hängen geblieben",
+      "added": "Hinzugefügt",
+      "exists": "Schon vorhanden",
+      "skipped": "Übersprungen"
+    },
+    "reasons": {
+      "added": "Hinzugefügt",
+      "addedHardlink": "Mit Hardlinks hinzugefügt",
+      "addedReflink": "Mit Reflinks hinzugefügt",
+      "exists": "Schon in qBittorrent",
+      "noMatch": "Kein Treffer",
+      "rejected": "Dateigrößen weichen ab",
+      "blocked": "Auf der Blockliste",
+      "requiresLinkMode": "Braucht Hardlink- oder Reflink-Modus",
+      "belowThreshold": "Zu wenige passende Dateien",
+      "skippedRecheck": "Braucht eine Neuprüfung",
+      "unsafePieces": "Zusätzliche Dateien teilen Pieces",
+      "contentMismatch": "Inhalt weicht ab",
+      "seasonPackCooldown": "Wartet auf Staffelpaket-Abklingzeit",
+      "wouldAdd": "Würde hinzufügen",
+      "noInstance": "Keine Instanz kann ihn aufnehmen",
+      "alignmentFailed": "Umbenennen fehlgeschlagen",
+      "pauseFailed": "Pausieren fehlgeschlagen",
+      "partialPoolFailed": "Teil-Pool fehlgeschlagen",
+      "error": "Hinzufügen fehlgeschlagen",
+      "noSavePath": "Kein Speicherpfad",
+      "invalidContentPath": "Ungültiger Inhaltspfad",
+      "hardlinkError": "Hardlink fehlgeschlagen",
+      "reflinkError": "Reflink fehlgeschlagen",
+      "sizeMismatch": "Größe weicht ab",
+      "crossSeedUnavailable": "Cross-Seed-Instanz nicht verfügbar",
+      "crossSeedCannotSee": "Cross-Seed-Instanz sieht die Daten nicht",
+      "lookupFailed": "Treffersuche fehlgeschlagen",
+      "downloadFailed": "Download fehlgeschlagen",
+      "requestFailed": "Anfrage zum Hinzufügen fehlgeschlagen",
+      "canceled": "Abgebrochen"
+    },
+    "indexerLabel": "Indexer",
+    "instanceLabel": "Instanz",
+    "matches": "passt zu {{name}}",
+    "loading": "Ergebnisse werden geladen",
+    "loadFailed": "Ergebnisse konnten nicht geladen werden",
+    "retry": "Erneut versuchen",
+    "showMore": "Mehr anzeigen",
+    "showing": "Zeige {{shown}} von {{total}}",
+    "notKept": "Ergebnisse von vor dem Update wurden nicht behalten",
+    "skippedNotKept": "Übersprungene Ergebnisse werden für die 10 neuesten Läufe behalten"
+  },
   "routeForm": {
     "crossSeedInstance": "Cross-Seed-Instanz",
     "crossSeedInstanceDescription": "Cross-Seeds, die qui auf dieser Instanz findet, gehen nur an die Cross-Seed-Instanz. Diese Instanz erhält sie nie. qui legt die Dateien als Hardlinks oder Reflinks in den Basisverzeichnissen dieser Instanz an.",
@@ -909,6 +1004,23 @@
       "cannotSeeFolder": "die Cross-Seed-Instanz sieht den Ordner nicht",
       "cannotWrite": "qui kann nicht in den Ordner auf dieser Instanz schreiben"
     },
-    "markerHint": "Ein Netzwerk-Mount (NFS) kann bis zu 60 Sekunden lang eine alte Ordnerliste zeigen. Warte eine Minute und teste dann erneut."
+    "markerHint": "Ein Netzwerk-Mount (NFS) kann bis zu 60 Sekunden lang eine alte Ordnerliste zeigen. Warte eine Minute und teste dann erneut.",
+    "routesTo": "Leitet an {{name}} weiter",
+    "pickCrossSeedInstance": "Wähle eine Cross-Seed-Instanz, um die Route zu testen oder zu speichern.",
+    "receivesFrom": "Empfängt von {{names}}"
+  },
+  "form": {
+    "unsaved": "Ungespeicherte Änderungen",
+    "unsavedShort": "Nicht gespeichert",
+    "discardTitle": "Ungespeicherte Änderungen verwerfen?",
+    "discardDescription": "Dieser Bereich enthält ungespeicherte Änderungen. Sie gehen verloren, wenn du ihn verlässt.",
+    "discard": "Änderungen verwerfen",
+    "keepEditing": "Weiter bearbeiten"
+  },
+  "sourceFilters": {
+    "title": "Quellfilter",
+    "noneSet": "Alle Kategorien und Tags, nichts ausgeschlossen",
+    "someSet_one": "{{count}} Filter gesetzt",
+    "someSet_other": "{{count}} Filter gesetzt"
   }
 }

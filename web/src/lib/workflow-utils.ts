@@ -5,7 +5,7 @@
 
 import { api } from "@/lib/api"
 import { BYTES_PER_UNIT } from "@/lib/unit-format"
-import { ACTION_RUN_ORDER as GENERATED_ACTION_RUN_ORDER, type Automation, type AutomationInput, type ActionConditions, type FreeSpaceSource, type RuleCondition, type SortingConfig } from "@/types"
+import { ACTION_RUN_ORDER as GENERATED_ACTION_RUN_ORDER, type Automation, type AutomationInput, type AutomationRule, type ActionConditions, type FreeSpaceSource, type RuleCondition, type SortingConfig } from "@/types"
 import type { QueryClient } from "@tanstack/react-query"
 
 // i18n-namespace: instances
@@ -41,7 +41,7 @@ export function getRuleTagActions(rule: Pick<Automation, "conditions">) {
   return []
 }
 
-export function getRuleActions(rule: Automation): ActionType[] {
+export function getRuleActions(rule: AutomationRule): ActionType[] {
   return (Object.keys(ACTION_LABEL_KEYS) as ActionType[]).filter(action => {
     if (action === "tag") {
       return getRuleTagActions(rule).some(tag => tag.enabled)
@@ -55,7 +55,7 @@ export function getRuleActions(rule: Automation): ActionType[] {
 
 export type SwitchedOffActions = Omit<ActionConditions, "schemaVersion" | "grouping" | "tag" | "autoManagement">
 
-export function getSwitchedOffActions(rule: Automation): SwitchedOffActions {
+export function getSwitchedOffActions(rule: AutomationRule): SwitchedOffActions {
   const running = getRuleActions(rule)
   const actions = (Object.keys(ACTION_LABEL_KEYS) as ActionType[])
     .filter(action => action !== "tag" && !running.includes(action) && rule.conditions?.[action] != null)
@@ -68,18 +68,25 @@ export function getSwitchedOffActions(rule: Automation): SwitchedOffActions {
   return switchedOff
 }
 
-function runningActionConditions(rule: Automation): (RuleCondition | null)[] {
+function runningActionConditions(rule: AutomationRule): (RuleCondition | null)[] {
   return getRuleActions(rule).flatMap(action => {
     const entries = action === "tag" ? getRuleTagActions(rule).filter(tag => tag.enabled) : [rule.conditions[action]]
     return entries.map(entry => entry?.condition ?? null)
   })
 }
 
-export function firstActionCondition(rule: Automation): RuleCondition | null {
-  return runningActionConditions(rule).find(condition => condition != null) ?? null
+export function firstActionCondition(rule: AutomationRule): RuleCondition | null {
+  const running = runningActionConditions(rule)
+  const conditions = running.length > 0 ? running : switchedOffActionConditions(rule)
+  return conditions.find(condition => condition != null) ?? null
 }
 
-export function hasMixedActionConditions(rule: Automation): boolean {
+function switchedOffActionConditions(rule: AutomationRule): (RuleCondition | null)[] {
+  const { tags = [], ...actions } = getSwitchedOffActions(rule)
+  return [...Object.values(actions), ...tags].map(action => action?.condition ?? null)
+}
+
+export function hasMixedActionConditions(rule: AutomationRule): boolean {
   const shown = JSON.stringify(firstActionCondition(rule))
   return runningActionConditions(rule).some(condition => JSON.stringify(condition) !== shown)
 }
@@ -101,7 +108,11 @@ export const ACTION_RUN_ORDER = GENERATED_ACTION_RUN_ORDER satisfies readonly Ac
 
 const DEFAULT_INTERVAL_SECONDS = 900
 
-export function toExportFormat(workflow: Automation): WorkflowExport {
+export function inCardOrder<T extends AutomationRule>(rules: T[]): T[] {
+  return [...rules].sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id)
+}
+
+export function toExportFormat(workflow: AutomationRule): WorkflowExport {
   const exported: WorkflowExport = {
     name: workflow.name,
     trackerPattern: workflow.trackerPattern,
@@ -180,7 +191,36 @@ export function fromImportFormat(
   }
 }
 
-export function toEditInput(rule: Automation, data: WorkflowImport): AutomationInput {
+export function toRuleInput(rule: AutomationRule): AutomationInput {
+  return {
+    name: rule.name,
+    trackerPattern: rule.trackerPattern,
+    conditions: rule.conditions,
+    freeSpaceSource: rule.freeSpaceSource,
+    sortingConfig: rule.sortingConfig,
+    enabled: rule.enabled,
+    dryRun: rule.dryRun,
+    notify: rule.notify,
+    sortOrder: rule.sortOrder,
+    intervalSeconds: rule.intervalSeconds ?? null,
+  }
+}
+
+export function toDryRunInput(rule: AutomationRule): AutomationInput {
+  return {
+    name: rule.name,
+    trackerPattern: rule.trackerPattern,
+    conditions: rule.conditions,
+    freeSpaceSource: rule.freeSpaceSource,
+    sortingConfig: rule.sortingConfig,
+    enabled: true,
+    dryRun: true,
+    sortOrder: rule.sortOrder,
+    intervalSeconds: rule.intervalSeconds ?? null,
+  }
+}
+
+export function toEditInput(rule: AutomationRule, data: WorkflowImport): AutomationInput {
   return {
     ...data,
     enabled: rule.enabled,
@@ -189,7 +229,7 @@ export function toEditInput(rule: Automation, data: WorkflowImport): AutomationI
 }
 
 export function toDuplicateInput(
-  workflow: Automation,
+  workflow: AutomationRule,
   existingNames: string[]
 ): AutomationInput {
   return {

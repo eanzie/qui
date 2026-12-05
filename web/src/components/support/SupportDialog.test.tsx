@@ -11,7 +11,7 @@ const licenses = vi.hoisted(() => ({
   data: [] as Array<{ licenseKey: string; status: string; productName: string }> | undefined,
 }))
 const activation = vi.hoisted(() => ({ mutate: vi.fn(), isPending: false, isError: false, error: null }))
-const deletion = vi.hoisted(() => ({ mutate: vi.fn(), isPending: false }))
+const deletion = vi.hoisted(() => ({ mutate: vi.fn(), mutateAsync: vi.fn(() => Promise.resolve()), isPending: false }))
 
 vi.mock("@/hooks/useLicense", () => ({
   useActivateLicense: () => activation,
@@ -40,7 +40,7 @@ vi.mock("react-i18next", () => ({
 }))
 
 import { SupportDialog } from "@/components/support/SupportDialog"
-import { DODO_CUSTOMER_PORTAL_URL, DODO_SUPPORTER_PLANS } from "@/lib/dodo-constants"
+import { DODO_CUSTOMER_PORTAL_URL, DODO_LIFETIME_PLANS, DODO_SUPPORTER_PLANS } from "@/lib/dodo-constants"
 
 const checkoutHref = () => screen.getByText("support.checkout").closest("a")?.getAttribute("href")
 
@@ -62,6 +62,11 @@ describe("SupportDialog", () => {
 
     fireEvent.click(screen.getByText(`support.plans.yearly ${DODO_SUPPORTER_PLANS[1].price}`))
     expect(checkoutHref()).toBe(DODO_SUPPORTER_PLANS[1].url)
+
+    for (const plan of DODO_LIFETIME_PLANS) {
+      fireEvent.click(screen.getByText(`support.plans.once ${plan.price}`))
+      expect(checkoutHref()).toBe(plan.url)
+    }
 
     fireEvent.click(screen.getByText("support.plans.license $9.99"))
     expect(checkoutHref()).toContain("redirect_url=")
@@ -131,7 +136,9 @@ describe("SupportDialog", () => {
     expect(screen.queryByText("support.checkout")).toBeNull()
 
     fireEvent.click(screen.getByText("support.removeKey"))
-    expect(deletion.mutate).toHaveBeenCalledWith("KEY-1")
+    expect(deletion.mutateAsync).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole("button", { name: "support.removeKeyConfirm.confirm" }))
+    expect(deletion.mutateAsync).toHaveBeenCalledWith("KEY-1")
   })
 
   it("lets a supporter with a key that is not valid fix the payment or remove the key", () => {
@@ -141,7 +148,9 @@ describe("SupportDialog", () => {
     expect(screen.getByText("support.checkout")).not.toBeNull()
     expect(screen.getByText("support.supporter.manage").closest("a")?.getAttribute("href")).toBe(DODO_CUSTOMER_PORTAL_URL)
     fireEvent.click(screen.getByText("support.removeKey"))
-    expect(deletion.mutate).toHaveBeenCalledWith("KEY-1")
+    expect(deletion.mutateAsync).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole("button", { name: "support.removeKeyConfirm.confirm" }))
+    expect(deletion.mutateAsync).toHaveBeenCalledWith("KEY-1")
   })
 
   it("lets the user remove a supporter key that is offline", () => {
@@ -149,7 +158,9 @@ describe("SupportDialog", () => {
     render(<SupportDialog open onOpenChange={() => {}} />)
 
     fireEvent.click(screen.getByText("support.removeKey"))
-    expect(deletion.mutate).toHaveBeenCalledWith("KEY-1")
+    expect(deletion.mutateAsync).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole("button", { name: "support.removeKeyConfirm.confirm" }))
+    expect(deletion.mutateAsync).toHaveBeenCalledWith("KEY-1")
   })
 
   it("answers a due reminder on open, and keeps the day count for that open", () => {

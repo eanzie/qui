@@ -231,7 +231,6 @@ function ArrSeedTagsCard({ settings }: { settings: CrossSeedAutomationSettings }
     <Card>
       <CardContent>
         <SourceTagsField
-          id="arr-seed-tags"
           suggestions={[{ label: t("rules.tagging.tagArrSeed"), value: "arr-seed" }]}
           selected={arrSeedTags}
           onChange={setArrSeedTags}

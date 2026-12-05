@@ -49,7 +49,10 @@ func ValidateRule(rule *models.Automation, instance *models.Instance) error {
 	}
 	conditions.Normalize()
 
-	if err := validateInstanceTargets(conditions, rule.InstanceID); err != nil {
+	if err := validateGlobalRule(rule); err != nil {
+		return err
+	}
+	if err := validateInstanceTargets(conditions, rule.Owner); err != nil {
 		return err
 	}
 	if err := validateDeleteAction(conditions); err != nil {
@@ -59,22 +62,14 @@ func ValidateRule(rule *models.Automation, instance *models.Instance) error {
 		return err
 	}
 
-	var capabilities models.FilesystemCapabilities
-	if instance != nil {
-		capabilities = models.FilesystemCapabilitiesOf(instance)
-	}
-	isRemote := instance != nil && models.FilesystemAccessMode(instance) == models.FilesystemModeRemote
-
-	if err := validateFileConditionAccess(conditions, capabilities, isRemote); err != nil {
-		return err
-	}
 	if err := validateDeleteMode(conditions); err != nil {
 		return err
 	}
-	if err := validateIncludeHardlinks(conditions.Delete, capabilities, isRemote); err != nil {
-		return err
-	}
-	if err := validateRuleFreeSpaceSource(rule, instance); err != nil {
+	if rule.Owner.Global() {
+		if err := validateGlobalRuleShape(rule); err != nil {
+			return err
+		}
+	} else if err := validateInstanceAccess(rule, instance); err != nil {
 		return err
 	}
 
@@ -85,12 +80,76 @@ func ValidateRule(rule *models.Automation, instance *models.Instance) error {
 	return nil
 }
 
-func validateInstanceTargets(conditions *models.ActionConditions, instanceID int) error {
+func validateGlobalRule(rule *models.Automation) error {
+	if !rule.Owner.Global() {
+		return nil
+	}
+	conditions := rule.Conditions
+	if export := conditions.ExportToInstance; export != nil && export.Enabled {
+		return ruleError("A Global rule cannot use Export to instance, because that action names one instance")
+	}
+	if transfer := conditions.TransferToInstance; transfer != nil && transfer.Enabled {
+		return ruleError("A Global rule cannot use Transfer to instance, because that action names one instance")
+	}
+	if ruleUsesHardlinkSignatureGrouping(rule) {
+		return ruleError("A Global rule cannot group by hardlink signature yet, because it needs local filesystem access on every instance")
+	}
+	return nil
+}
+
+func GlobalRuleError(rule *models.Automation) error {
+	return validateGlobalRule(rule)
+}
+
+func validateInstanceAccess(rule *models.Automation, instance *models.Instance) error {
+	var capabilities models.FilesystemCapabilities
+	if instance != nil {
+		capabilities = models.FilesystemCapabilitiesOf(instance)
+	}
+	isRemote := instance != nil && models.FilesystemAccessMode(instance) == models.FilesystemModeRemote
+
+	if err := validateFileConditionAccess(rule.Conditions, capabilities, isRemote); err != nil {
+		return err
+	}
+	if err := validateIncludeHardlinks(rule.Conditions.Delete, capabilities, isRemote); err != nil {
+		return err
+	}
+	return validateRuleFreeSpaceSource(rule, instance)
+}
+
+func validateGlobalRuleShape(rule *models.Automation) error {
+	if del := rule.Conditions.Delete; del != nil && del.IncludeHardlinks && del.Mode != models.DeleteModeWithFilesIncludeCrossSeeds {
+		return ruleError("includeHardlinks is only valid when delete mode is 'Remove with files (include cross-seeds)'")
+	}
+	source := rule.FreeSpaceSource
+	if source == nil || !ruleUsesCondition(rule, FieldFreeSpace) {
+		return nil
+	}
+	var msg string
+	var err error
+	switch source.Type {
+	case models.FreeSpaceSourceAllowance:
+		if source.AllowanceBytes <= 0 {
+			return ruleError("Free space allowance must be above 0")
+		}
+		msg, err = validateFreeSpaceSourcePath(source.Path)
+	case models.FreeSpaceSourcePath:
+		msg, err = validateFreeSpaceSourcePath(source.Path)
+	default:
+		msg, err = validateFreeSpaceSource(source, nil, true)
+	}
+	if err != nil {
+		return ruleError(msg)
+	}
+	return nil
+}
+
+func validateInstanceTargets(conditions *models.ActionConditions, owner models.RuleOwner) error {
 	if export := conditions.ExportToInstance; export != nil && export.Enabled {
 		if export.TargetInstanceID <= 0 {
 			return ruleError("Export to instance requires a target instance")
 		}
-		if export.TargetInstanceID == instanceID {
+		if models.InstanceRuleOwner(export.TargetInstanceID) == owner {
 			return ruleError("Export target cannot be the same as the source instance")
 		}
 	}
@@ -99,7 +158,7 @@ func validateInstanceTargets(conditions *models.ActionConditions, instanceID int
 		if transfer.Enabled && transfer.TargetInstanceID <= 0 {
 			return ruleError("Transfer to instance requires a target instance")
 		}
-		if transfer.Enabled && transfer.TargetInstanceID == instanceID {
+		if transfer.Enabled && models.InstanceRuleOwner(transfer.TargetInstanceID) == owner {
 			return ruleError("Transfer target cannot be the same as the source instance")
 		}
 	}

@@ -22,7 +22,7 @@ var walkPathValues = map[string]string{
 }
 
 type walkRequest struct {
-	query, body, streamEvent string
+	query, body, streamEvent, accept string
 }
 
 var walkRequests = map[routeKey]walkRequest{
@@ -34,9 +34,11 @@ var walkRequests = map[routeKey]walkRequest{
 	{http.MethodGet, "/api/instances/{instanceID}/rss/items"}:                             {query: "?withData=true"},
 	{http.MethodGet, "/api/instances/{instanceID}/rss/events"}:                            {streamEvent: "connected"},
 	{http.MethodPost, "/api/torznab/search"}:                                              {body: `{"query":"Show"}`},
+	{http.MethodPost, "/api/torznab/search/stream"}:                                       {body: `{"query":"Show"}`},
 	{http.MethodPost, "/api/torznab/cross-seed/search"}:                                   {body: `{"query":"Show"}`},
 	{http.MethodPost, "/api/arr/resolve"}:                                                 {body: `{"title":"Show.S01.1080p.WEB-DL-GRP","content_type":"tv"}`},
 	{http.MethodPost, "/api/instances/{instanceID}/automations/preview"}:                  {body: `{"name":"rule","trackerPattern":"*","conditions":{"schemaVersion":"1","tag":{"enabled":true,"tags":["seen"],"mode":"add"}}}`},
+	{http.MethodPost, "/api/automations/global/preview"}:                                  {query: "?instanceId=1", body: `{"name":"rule","trackerPattern":"*","conditions":{"schemaVersion":"1","tag":{"enabled":true,"tags":["seen"],"mode":"add"}}}`},
 	{http.MethodPost, "/api/cross-seed/webhook/preview"}:                                  {body: `{"torrentName":"Copper.Lantern.2025.1080p.WEB-DL.H.264-LUMA"}`},
 	{http.MethodPost, "/api/cross-seed/manual/proposals"}:                                 {body: `{"instance_id":1,"torrent_data":"` + walkTorrent + `"}`},
 	{http.MethodPost, "/api/cross-seed/manual/assemble/check"}:                            {body: `{"instance_id":1,"torrent_data":"` + walkTorrent + `"}`},
@@ -44,6 +46,7 @@ var walkRequests = map[routeKey]walkRequest{
 	{http.MethodPost, "/api/instances/{instanceID}/torrents/delete-cross-seeds"}:          {body: `{"hashes":["` + stubHashA + `"],"action":"delete","deleteFiles":true}`},
 	{http.MethodPost, "/api/instances/{instanceID}/torrents/unregistered-warning"}:        {body: `{"hashes":["` + stubHashA + `"]}`},
 	{http.MethodPost, "/api/instances/{instanceID}/backups/runs/{runID}/restore/preview"}: {body: `{"mode":"overwrite"}`},
+	{http.MethodPost, "/api/mcp"}:                                                         {body: `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, accept: "application/json, text/event-stream"},
 }
 
 const walkTorrent = "ZDQ6aW5mb2Q2Omxlbmd0aGkxMDBlNDpuYW1lODpTaG93LlMwMTEyOnBpZWNlIGxlbmd0aGkxNjM4NGU2OnBpZWNlczIwOmFhYWFhYWFhYWFhYWFhYWFhYWFhZWU="

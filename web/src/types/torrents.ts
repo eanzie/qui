@@ -125,6 +125,8 @@ export interface Torrent {
   infohash_v2: TorrentHash
   popularity?: number
   private?: boolean
+  comment?: TorrentComment
+  created_by?: TorrentCreatedBy
   last_activity: number
   max_ratio: number
   max_seeding_time: number
@@ -271,6 +273,7 @@ export interface TorrentResponse {
   webAPIVersions?: Record<number, string>
   windowPageCount?: number
   copyGroupsReady?: boolean
+  exprError?: string
 }
 
 export interface AddTorrentFailedURL {

@@ -15,9 +15,16 @@
     "generalSettings": "일반 설정",
     "manageInstances": "인스턴스 관리",
     "appearance": "테마",
-    "instanceBackups": "인스턴스 백업",
     "backToSite": "getqui.com으로 돌아가기",
-    "docs": "문서"
+    "docs": "문서",
+    "searchIndexersFailing_one": "인덱서 {{count}}개가 마지막 테스트에 실패했습니다",
+    "searchIndexersFailing_other": "인덱서 {{count}}개가 마지막 테스트에 실패했습니다",
+    "backupsFailing_one": "백업에 실패한 인스턴스 {{count}}개",
+    "backupsFailing_other": "백업에 실패한 인스턴스 {{count}}개",
+    "automationsFailing_one": "최근 24시간 동안 실패한 작업 {{count}}개",
+    "automationsFailing_other": "최근 24시간 동안 실패한 작업 {{count}}개",
+    "rssFeedsFailing_one": "피드 {{count}}개를 업데이트하지 못했습니다",
+    "rssFeedsFailing_other": "피드 {{count}}개를 업데이트하지 못했습니다"
   },
   "sidebar": {
     "instances": "인스턴스",
@@ -35,7 +42,9 @@
     "hideSidebar": "사이드바 숨기기",
     "showSidebar": "사이드바 표시",
     "keepOpen": "사이드바 고정",
-    "menu": "메뉴"
+    "menu": "메뉴",
+    "addInstance": "인스턴스 추가…",
+    "enableInstance": "인스턴스 활성화"
   },
   "problemReports": {
     "reportProblem": "문제 신고",
@@ -54,7 +63,8 @@
         "unsupported": "PNG, JPEG 또는 WebP 이미지를 선택하세요.",
         "unreadable": "qui가 이 이미지를 읽지 못했습니다.",
         "tooLarge": "이미지가 10MB보다 큽니다."
-      }
+      },
+      "signInFirst": "이미지를 첨부하려면 로그인하세요"
     },
     "subject": {
       "notice": "시스템 알림",
@@ -78,7 +88,6 @@
     "view": "보기",
     "whatGetsSent": "전송되는 내용",
     "whatGetsSentNote": "qui가 이 항목을 채웁니다. 신고를 보내기 전에는 아무것도 qui 밖으로 나가지 않습니다.",
-    "loadingFacts": "세부 정보를 불러오는 중...",
     "factsFailed": "세부 정보를 불러오지 못했습니다: {{message}}",
     "facts": {
       "version": "버전",
@@ -185,11 +194,13 @@
       "tokenRejected": "로그인이 끝났습니다. 다시 로그인한 뒤 보내세요.",
       "unavailable": "brrbin이 지금은 신고를 받을 수 없습니다. 나중에 다시 시도하세요.",
       "secretFound": "qui가 키를 제거한 뒤에도 비밀 값이 남아 있어 이 신고를 보내지 않았습니다. qui의 버그입니다.",
+      "reportsOff": "문제 신고가 꺼져 있습니다. <settings>설정 → 애플리케이션</settings>에서 켜세요.",
       "sendFailed": "신고를 보내지 못했습니다: {{message}}"
     },
     "sentReports": {
       "title": "보낸 신고",
       "subtitle": "이 목록을 열 때마다 qui가 신고 상태를 확인합니다.",
+      "subtitleOff": "문제 신고가 꺼져 있어 qui가 마지막으로 저장한 상태를 보여 줍니다.",
       "changed_other": "상태 {{count}}건 변경됨",
       "status": {
         "received": "접수됨",
@@ -207,7 +218,9 @@
       "deleteFailed": "신고를 삭제하지 못했습니다: {{message}}",
       "empty": "보낸 신고가 없습니다.",
       "back": "신고로 돌아가기"
-    }
+    },
+    "sendingWithImage": "qui가 신고 내용을 전달하는 중…",
+    "sendingPercent": "이미지 보내는 중… {{percent}}%"
   },
   "header": {
     "currentInstance": "현재 인스턴스: {{name}}. 클릭하여 인스턴스를 전환합니다.",
@@ -224,7 +237,7 @@
     "tasksForInstance": "인스턴스 작업",
     "settingsForInstance": "인스턴스 설정",
     "clearSearch": "검색 지우기",
-    "searchTorrents": "토렌트 검색...",
+    "searchTorrents": "이름, 카테고리, 태그 검색…",
     "globPattern": "Glob 패턴...",
     "smartSearchTitle": "스마트 검색 기능:",
     "smartSearchGlob": "Glob 패턴:",
@@ -236,7 +249,7 @@
     "smartSearchDots": "점, 밑줄, 대괄호를 처리합니다",
     "smartSearchFields": "이름, 카테고리, 태그를 검색합니다",
     "smartSearchEnter": "Enter를 눌러 즉시 검색",
-    "smartSearchAuto": "500ms 일시정지 후 자동 검색",
+    "smartSearchAuto": "250ms 일시정지 후 자동 검색",
     "smartSearchShortcut": "{{shortcutKey}}를 눌러 검색창으로 이동",
     "smartSearchPalette": "{{shortcutKey}}를 눌러 명령 팔레트 열기",
     "torrentCreationTasksTitle": "토렌트 생성 작업",
@@ -286,7 +299,6 @@
     "qbittorrentClients": "qBittorrent 클라이언트",
     "instances": "인스턴스",
     "loading": "불러오는 중...",
-    "noActiveClients": "활성 클라이언트 없음",
     "updateAvailable": "업데이트 사용 가능",
     "updateVersion": "버전 {{version}}",
     "rssRunning": "Cross-seed RSS 실행 중",
@@ -294,7 +306,15 @@
     "scanRunning": "스캔 실행 중",
     "logout": "로그아웃",
     "version": "버전 {{version}}",
-    "viewOnGitHub": "GitHub에서 보기"
+    "viewOnGitHub": "GitHub에서 보기",
+    "addInstance": "인스턴스 추가",
+    "enableInstance": "인스턴스 활성화",
+    "more": "더보기",
+    "find": "찾기",
+    "groupPages": "페이지",
+    "groupApp": "앱",
+    "disconnectedCount_one": "{{count}}개 인스턴스 연결 끊김",
+    "disconnectedCount_other": "{{count}}개 인스턴스 연결 끊김"
   },
   "footer": {
     "copyright": "© {{years}} autobrr • GPL-2.0-or-later"
@@ -306,7 +326,9 @@
     "scrollToTop": "맨 위로 스크롤",
     "search": "검색",
     "select": "선택",
-    "copyValue": "{{label}} 복사"
+    "copyValue": "{{label}} 복사",
+    "clearSearch": "검색 지우기",
+    "removeItem": "{{item}} 제거"
   },
   "featureNotice": {
     "gotIt": "확인",
@@ -367,7 +389,8 @@
     "switchedToMode": "{{mode}} 모드로 전환했습니다",
     "switchedToTheme": "{{theme}} 테마로 전환했습니다",
     "switchedToThemeVariation": "{{theme}} 테마({{variation}})로 전환했습니다",
-    "premiumThemeError": "이 테마에는 라이선스가 필요합니다. 설정 → 테마에서 라이선스를 활성화하세요."
+    "premiumThemeError": "이 테마에는 라이선스가 필요합니다. 설정 → 테마에서 라이선스를 활성화하세요.",
+    "unlockThemes": "테마 잠금 해제"
   },
   "updateBanner": {
     "updateAvailable": "업데이트 사용 가능",
@@ -532,12 +555,15 @@
       "effect": "qui가 사용자의 조치가 필요한 오류를 발견했습니다.",
       "fix": "자세한 내용은 qui 로그를 확인하세요.",
       "menuFix": "qui 로그 확인"
-    }
+    },
+    "dismissFailed": "알림을 닫지 못했습니다"
   },
   "databaseShrink": {
     "done": "데이터베이스 파일을 {{before}}에서 {{after}}(으)로 축소했습니다",
     "nextStart": "축소는 qui가 다음에 시작할 때 실행됩니다",
-    "failed": "축소를 요청하지 못했습니다"
+    "failed": "축소를 요청하지 못했습니다",
+    "overlayTitle": "데이터베이스 축소 중…",
+    "overlayDetail": "데이터베이스가 크면 몇 분 걸릴 수 있습니다. qui가 다시 응답하면 페이지가 새로 고쳐집니다."
   },
   "pageVersion": {
     "updated": "qui가 이제 {{version}}입니다",
@@ -554,7 +580,9 @@
     "reportTo": "편하게 다음 위치에 보고해 주세요:",
     "githubRepository": "GitHub 저장소",
     "getBackOnTrack": "그렇지 않다면, 다시 제자리로 돌아가도록 도와드리겠습니다!",
-    "returnToDashboard": "대시보드로 돌아가기"
+    "returnToDashboard": "대시보드로 돌아가기",
+    "path": "페이지 없음:",
+    "openPalette": "페이지 검색…"
   },
   "magnetHandler": {
     "registerPrompt": "qui를 마그넷 링크 핸들러로 등록",
@@ -623,14 +651,17 @@
       "yearly": "연 {{price}}",
       "yearlyNote": "월 {{price}}, 연간 결제",
       "yearlyNoteWithLicense": "월 {{price}}, 연간 결제. 테마 라이선스 포함.",
+      "once": "1회 {{price}}",
+      "lifetimeNote": "평생 후원자",
+      "lifetimeNoteWithLicense": "평생 후원자. 테마 라이선스 포함.",
       "license": "테마 라이선스, {{price}}부터",
-      "licenseNote": "현재 및 향후 모든 프리미엄 테마, 평생 사용",
-      "onePayment": "1회 결제"
+      "licenseNote": "현재 및 향후 모든 프리미엄 테마, 평생 사용"
     },
     "checkout": "결제 계속하기",
     "fromPrice": "{{price}}부터",
     "terms": {
       "yearly": "오늘 {{price}}, 이후 취소할 때까지 매년 {{price}}씩 결제됩니다.",
+      "once": "오늘 {{price}} 1회만 결제됩니다. 갱신되지 않습니다. 더 후원하려면 <amount>금액을 직접 정하세요</amount>.",
       "license": "{{price}} 이상 1회 결제이며, 금액은 결제할 때 정합니다. 구독이 아닙니다."
     },
     "perks": {
@@ -643,7 +674,8 @@
       "help": "후원자 키는 결제 페이지와 영수증 이메일에 있습니다.",
       "label": "후원자 키",
       "submit": "키 추가",
-      "back": "뒤로"
+      "back": "뒤로",
+      "activating": "활성화 중…"
     },
     "ended": "이 서버의 후원자 키가 더 이상 유효하지 않습니다. qui는 매일 키를 다시 확인합니다. 후원이 끝났다면 테마 라이선스는 그대로 남아 있습니다. <portal>라이선스 포털</portal>에서 라이선스 키를 찾아 설정의 테마에서 추가하세요.",
     "removeKey": "이 서버에서 후원자 키 제거",
@@ -669,6 +701,11 @@
       "hiddenToastDescription": "qui가 더 이상 묻지 않습니다. 설정의 애플리케이션에서 바로가기를 다시 표시할 수 있습니다.",
       "notForYou": "관심 없으신가요? <reminder>연간 알림 끄기</reminder> 또는 <heart>하트 숨기기</heart>. 설정에서 둘 다 되돌릴 수 있습니다.",
       "notForYouHeart": "관심 없으신가요? <heart>하트 숨기기</heart>. 설정에서 되돌릴 수 있습니다."
+    },
+    "removeKeyConfirm": {
+      "title": "후원자 키를 제거하시겠습니까?",
+      "description": "키를 다시 추가할 때까지 이 서버는 후원자 권한을 잃습니다.",
+      "confirm": "후원자 키 제거"
     }
   },
   "labels": {
@@ -681,7 +718,10 @@
     "edit": "편집",
     "moreActions": "추가 작업",
     "enabled": "사용",
-    "clearSelection": "선택 해제"
+    "clearSelection": "선택 해제",
+    "undo": "실행 취소",
+    "unsaved": "저장하지 않은 변경 사항",
+    "refreshFailed": "새로 고치지 못했습니다. 표시된 값이 최신이 아닐 수 있습니다."
   },
   "listFilter": {
     "all": "전체"
@@ -689,5 +729,39 @@
   "indexerWait": {
     "unavailableInProwlarr": "{{time}}까지 Prowlarr에서 사용할 수 없음",
     "prowlarrQueryLimit": "Prowlarr 쿼리 한도에 도달함"
+  },
+  "codeBlock": {
+    "json": "JSON",
+    "shell": "Shell",
+    "toml": "TOML"
+  },
+  "konami": {
+    "title": "토끼 달리기",
+    "hint": "스페이스 키를 누르거나 화면을 탭하면 점프합니다.",
+    "score": "점수: {{score}}",
+    "best": "최고 점수: {{score}}",
+    "gameOver": "게임 오버"
+  },
+  "clientSettings": {
+    "syncFailed": "설정이 서버에 전달되지 않았습니다. 다른 브라우저에는 아직 이전 설정이 표시됩니다.",
+    "tryAgain": "다시 시도"
+  },
+  "auth": {
+    "unreachableTitle": "qui에 연결할 수 없습니다",
+    "unreachableDescription": "qui가 응답하지 않습니다. 업데이트 후 다시 시작 중이거나 네트워크가 끊겼을 수 있습니다.",
+    "retry": "다시 시도",
+    "retrying": "다시 시도하는 중…"
+  },
+  "routeError": {
+    "title": "이 페이지에서 오류가 발생했습니다",
+    "description": "페이지를 새로고침하세요. 오류가 다시 나타나면 관리자가 고칠 수 있도록 신고해 주세요.",
+    "reload": "페이지 새로고침",
+    "report": "문제 신고…"
+  },
+  "incognito": {
+    "turnOn": "시크릿 모드 켜기",
+    "turnOff": "시크릿 모드 끄기",
+    "off": "꺼짐",
+    "on": "켜짐"
   }
 }

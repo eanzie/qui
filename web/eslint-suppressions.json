@@ -1,5 +1,8 @@
 {
   "src/components/Footer.tsx": {
+    "qui/button-icon-size": {
+      "count": 1
+    },
     "shadcn/no-restyle": {
       "count": 2
     }
@@ -32,6 +35,11 @@
       "count": 1
     }
   },
+  "src/components/command-palette/useTorrentResults.test.ts": {
+    "qui/no-partial-media-query-mock": {
+      "count": 1
+    }
+  },
   "src/components/command-palette/useTorrentResults.ts": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
@@ -45,6 +53,11 @@
   "src/components/cross-seed/CategoriesTab.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
+    }
+  },
+  "src/components/cross-seed/CategoryMappingRulesEditor.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
     }
   },
   "src/components/cross-seed/CompletionTab.tsx": {
@@ -65,7 +78,7 @@
       "count": 3
     },
     "qui/no-direct-effect": {
-      "count": 3
+      "count": 2
     },
     "shadcn/no-restyle": {
       "count": 20
@@ -83,6 +96,9 @@
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
     },
+    "qui/button-icon-size": {
+      "count": 1
+    },
     "shadcn/no-arbitrary-values": {
       "count": 5
     }
@@ -97,18 +113,21 @@
       "count": 2
     }
   },
-  "src/components/cross-seed/RssRunItem.tsx": {
-    "shadcn/require-static-classes": {
-      "count": 2
+  "src/components/cross-seed/RunFooter.tsx": {
+    "qui/button-icon-size": {
+      "count": 1
     }
   },
-  "src/components/cross-seed/RssTab.tsx": {
-    "@typescript-eslint/consistent-type-assertions": {
-      "count": 3
+  "src/components/cross-seed/SeasonPackCategoryRulesEditor.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
     }
   },
   "src/components/cross-seed/SeasonPackRunsPanel.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    },
+    "qui/button-icon-size": {
       "count": 1
     },
     "shadcn/no-restyle": {
@@ -150,11 +169,6 @@
     },
     "shadcn/no-arbitrary-values": {
       "count": 1
-    }
-  },
-  "src/components/database/ShrinkFailedActions.tsx": {
-    "shadcn/no-restyle": {
-      "count": 2
     }
   },
   "src/components/display-profiles/DisplayProfileChip.tsx": {
@@ -215,16 +229,6 @@
       "count": 1
     }
   },
-  "src/components/instances/InstanceForm.tsx": {
-    "@typescript-eslint/consistent-type-assertions": {
-      "count": 1
-    }
-  },
-  "src/components/instances/InstanceSettingsButton.tsx": {
-    "@typescript-eslint/consistent-type-assertions": {
-      "count": 2
-    }
-  },
   "src/components/instances/marks/InstanceMarkEditor.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 2
@@ -239,19 +243,19 @@
     }
   },
   "src/components/instances/preferences/AutomationActivityRunDialog.tsx": {
-    "qui/no-direct-effect": {
-      "count": 2
-    },
     "shadcn/no-restyle": {
       "count": 10
     }
   },
-  "src/components/instances/preferences/CompletionOverview.tsx": {
-    "shadcn/no-restyle": {
-      "count": 4
+  "src/components/instances/preferences/GlobalWorkflowsItem.tsx": {
+    "qui/button-icon-size": {
+      "count": 1
     }
   },
   "src/components/instances/preferences/InstancePreferencesDialog.tsx": {
+    "qui/button-icon-size": {
+      "count": 1
+    },
     "shadcn/no-restyle": {
       "count": 1
     }
@@ -261,23 +265,12 @@
       "count": 2
     }
   },
-  "src/components/instances/preferences/InstanceSettingsPanel.tsx": {
-    "@typescript-eslint/consistent-type-assertions": {
-      "count": 1
-    },
-    "qui/no-direct-effect": {
-      "count": 2
-    },
-    "shadcn/no-restyle": {
-      "count": 8
-    }
-  },
   "src/components/instances/preferences/OrphanScanOverview.tsx": {
+    "qui/button-icon-size": {
+      "count": 3
+    },
     "shadcn/no-restyle": {
       "count": 1
-    },
-    "shadcn/require-static-classes": {
-      "count": 2
     }
   },
   "src/components/instances/preferences/OrphanScanPreviewDialog.tsx": {
@@ -313,14 +306,14 @@
     }
   },
   "src/components/instances/preferences/PreferencesFormShell.tsx": {
-    "qui/no-direct-effect": {
-      "count": 1
-    },
     "shadcn/no-arbitrary-values": {
       "count": 1
     }
   },
   "src/components/instances/preferences/ReannounceOverview.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
+    },
     "qui/incognito-screen": {
       "count": 4
     },
@@ -332,17 +325,17 @@
     }
   },
   "src/components/instances/preferences/TrackerReannounceForm.tsx": {
+    "qui/button-icon-size": {
+      "count": 1
+    },
     "qui/incognito-screen": {
       "count": 5
     },
     "qui/no-direct-effect": {
       "count": 3
     },
-    "shadcn/no-arbitrary-values": {
-      "count": 1
-    },
     "shadcn/no-restyle": {
-      "count": 12
+      "count": 9
     },
     "shadcn/require-static-classes": {
       "count": 1
@@ -355,6 +348,9 @@
     "@typescript-eslint/no-non-null-assertion": {
       "count": 7
     },
+    "qui/button-icon-size": {
+      "count": 25
+    },
     "qui/no-direct-effect": {
       "count": 9
     },
@@ -362,26 +358,52 @@
       "count": 1
     },
     "shadcn/no-restyle": {
-      "count": 87
+      "count": 82
+    }
+  },
+  "src/components/instances/preferences/WorkflowExportDialog.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
+    }
+  },
+  "src/components/instances/preferences/WorkflowImportDialog.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
+    }
+  },
+  "src/components/instances/preferences/WorkflowJsonEditDialog.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
     }
   },
   "src/components/instances/preferences/WorkflowPreviewDialog.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
     },
+    "qui/button-icon-size": {
+      "count": 1
+    },
     "shadcn/no-restyle": {
       "count": 2
     }
   },
-  "src/components/instances/preferences/WorkflowsOverview.tsx": {
-    "@typescript-eslint/consistent-type-assertions": {
-      "count": 6
-    },
-    "qui/no-direct-effect": {
-      "count": 1
+  "src/components/instances/preferences/WorkflowRuleRow.tsx": {
+    "qui/button-icon-size": {
+      "count": 3
     },
     "shadcn/no-restyle": {
-      "count": 94
+      "count": 51
+    }
+  },
+  "src/components/instances/preferences/WorkflowsOverview.tsx": {
+    "@typescript-eslint/consistent-type-assertions": {
+      "count": 4
+    },
+    "qui/button-icon-size": {
+      "count": 8
+    },
+    "shadcn/no-restyle": {
+      "count": 43
     },
     "shadcn/require-static-classes": {
       "count": 2
@@ -424,6 +446,9 @@
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
     },
+    "qui/button-icon-size": {
+      "count": 6
+    },
     "qui/disable-reason": {
       "count": 1
     },
@@ -437,12 +462,25 @@
       "count": 2
     },
     "shadcn/no-restyle": {
-      "count": 5
+      "count": 1
+    }
+  },
+  "src/components/layout/HeaderBrand.tsx": {
+    "qui/button-icon-size": {
+      "count": 1
+    },
+    "shadcn/no-restyle": {
+      "count": 4
     }
   },
   "src/components/layout/HeaderInstanceTitle.tsx": {
     "qui/entry-files": {
       "count": 1
+    }
+  },
+  "src/components/layout/IncognitoToggle.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
     }
   },
   "src/components/layout/MobileClientsTab.tsx": {
@@ -463,9 +501,6 @@
     "@typescript-eslint/consistent-type-assertions": {
       "count": 2
     },
-    "qui/no-direct-effect": {
-      "count": 2
-    },
     "shadcn/no-raw-colors": {
       "count": 1
     },
@@ -484,6 +519,9 @@
   "src/components/layout/Sidebar.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
+    },
+    "qui/button-icon-size": {
+      "count": 4
     },
     "qui/entry-files": {
       "count": 2
@@ -518,6 +556,9 @@
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
     },
+    "qui/button-icon-size": {
+      "count": 2
+    },
     "qui/no-direct-effect": {
       "count": 1
     },
@@ -534,6 +575,9 @@
     }
   },
   "src/components/problem-reports/SenderMenu.tsx": {
+    "qui/button-icon-size": {
+      "count": 4
+    },
     "shadcn/no-restyle": {
       "count": 5
     }
@@ -549,8 +593,18 @@
       "count": 9
     }
   },
+  "src/components/problem-reports/SidebarProblemReportButton.tsx": {
+    "qui/button-icon-size": {
+      "count": 1
+    }
+  },
   "src/components/problem-reports/draft.ts": {
     "@typescript-eslint/consistent-type-assertions": {
+      "count": 1
+    }
+  },
+  "src/components/problem-reports/entry-points.test.tsx": {
+    "qui/no-partial-media-query-mock": {
       "count": 1
     }
   },
@@ -602,12 +656,22 @@
       "count": 1
     }
   },
+  "src/components/search/SearchForm.test.tsx": {
+    "qui/no-partial-media-query-mock": {
+      "count": 1
+    }
+  },
   "src/components/search/SearchForm.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
     },
     "shadcn/no-restyle": {
       "count": 5
+    }
+  },
+  "src/components/search/SearchResults.test.tsx": {
+    "qui/no-partial-media-query-mock": {
+      "count": 1
     }
   },
   "src/components/search/SearchResults.tsx": {
@@ -627,24 +691,11 @@
       "count": 11
     }
   },
-  "src/components/settings/ApiKeysManager.tsx": {
-    "shadcn/no-arbitrary-values": {
-      "count": 1
-    },
-    "shadcn/no-restyle": {
-      "count": 3
-    }
-  },
   "src/components/settings/ApplicationSettings.tsx": {
     "qui/no-direct-effect": {
       "count": 2
     },
     "shadcn/require-static-classes": {
-      "count": 1
-    }
-  },
-  "src/components/settings/ArrInstancesManager.tsx": {
-    "@typescript-eslint/consistent-type-assertions": {
       "count": 1
     }
   },
@@ -654,9 +705,6 @@
     }
   },
   "src/components/settings/ExternalProgramsManager.tsx": {
-    "@typescript-eslint/consistent-type-assertions": {
-      "count": 1
-    },
     "shadcn/no-restyle": {
       "count": 2
     }
@@ -680,6 +728,11 @@
       "count": 8
     }
   },
+  "src/components/settings/RestartButton.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
+    }
+  },
   "src/components/settings/SecuritySettings.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
@@ -700,7 +753,7 @@
   },
   "src/components/settings/TimeLanguageSettings.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
-      "count": 2
+      "count": 1
     }
   },
   "src/components/settings/TrackerCustomizationsManager.tsx": {
@@ -716,10 +769,18 @@
   "src/components/shares/ShareDialog.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
+    },
+    "qui/button-icon-size": {
+      "count": 2
     }
   },
   "src/components/shares/ShareSettingsForm.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
+      "count": 1
+    }
+  },
+  "src/components/shares/SharesTab.test.tsx": {
+    "qui/no-partial-media-query-mock": {
       "count": 1
     }
   },
@@ -812,6 +873,11 @@
       "count": 1
     }
   },
+  "src/components/support/SupportButton.test.tsx": {
+    "qui/no-partial-media-query-mock": {
+      "count": 1
+    }
+  },
   "src/components/support/SupportButton.tsx": {
     "shadcn/no-raw-colors": {
       "count": 5
@@ -820,12 +886,20 @@
       "count": 5
     }
   },
+  "src/components/support/SupportDialog.test.tsx": {
+    "qui/no-partial-media-query-mock": {
+      "count": 1
+    }
+  },
   "src/components/support/SupportDialog.tsx": {
+    "qui/button-icon-size": {
+      "count": 1
+    },
     "qui/no-direct-effect": {
       "count": 1
     },
     "shadcn/no-arbitrary-values": {
-      "count": 4
+      "count": 3
     },
     "shadcn/no-raw-colors": {
       "count": 1
@@ -852,7 +926,15 @@
       "count": 1
     }
   },
+  "src/components/themes/CustomThemeEditor.test.tsx": {
+    "qui/no-partial-media-query-mock": {
+      "count": 1
+    }
+  },
   "src/components/themes/CustomThemeEditor.tsx": {
+    "qui/button-icon-size": {
+      "count": 1
+    },
     "qui/no-direct-effect": {
       "count": 2
     },
@@ -860,7 +942,15 @@
       "count": 1
     }
   },
+  "src/components/themes/CustomThemeEditor.visit.test.tsx": {
+    "qui/no-partial-media-query-mock": {
+      "count": 1
+    }
+  },
   "src/components/themes/LicenseManager.tsx": {
+    "qui/button-icon-size": {
+      "count": 9
+    },
     "qui/no-direct-effect": {
       "count": 1
     },
@@ -874,6 +964,11 @@
       "count": 6
     }
   },
+  "src/components/themes/ThemeLayoutSettings.test.tsx": {
+    "qui/no-partial-media-query-mock": {
+      "count": 1
+    }
+  },
   "src/components/themes/ThemeMenuDialog.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
@@ -882,7 +977,15 @@
       "count": 1
     }
   },
+  "src/components/themes/ThemeSelector.test.tsx": {
+    "qui/no-partial-media-query-mock": {
+      "count": 1
+    }
+  },
   "src/components/themes/ThemeSelector.tsx": {
+    "qui/button-icon-size": {
+      "count": 3
+    },
     "qui/no-direct-effect": {
       "count": 1
     }
@@ -890,6 +993,9 @@
   "src/components/torrents/AddTorrentDialog.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 9
+    },
+    "qui/button-icon-size": {
+      "count": 2
     },
     "qui/no-direct-effect": {
       "count": 5
@@ -902,6 +1008,9 @@
     }
   },
   "src/components/torrents/AddTorrentPickers.tsx": {
+    "qui/button-icon-size": {
+      "count": 3
+    },
     "shadcn/no-arbitrary-values": {
       "count": 1
     },
@@ -918,6 +1027,9 @@
     "@typescript-eslint/consistent-type-assertions": {
       "count": 14
     },
+    "qui/button-icon-size": {
+      "count": 2
+    },
     "qui/no-direct-effect": {
       "count": 1
     },
@@ -928,6 +1040,9 @@
   "src/components/torrents/CrossSeedDialog.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 2
+    },
+    "qui/button-icon-size": {
+      "count": 7
     },
     "qui/no-direct-effect": {
       "count": 1
@@ -940,16 +1055,17 @@
     }
   },
   "src/components/torrents/CrossSeedWarning.tsx": {
+    "qui/button-icon-size": {
+      "count": 1
+    },
     "shadcn/no-restyle": {
       "count": 10
     }
   },
   "src/components/torrents/DeleteFilesPreference.tsx": {
-    "shadcn/no-restyle": {
-      "count": 3
-    }
-  },
-  "src/components/torrents/DeleteTorrentDialog.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
+    },
     "shadcn/no-restyle": {
       "count": 3
     }
@@ -983,9 +1099,6 @@
   "src/components/torrents/ManualCrossSeedDialog.tsx": {
     "qui/no-direct-effect": {
       "count": 1
-    },
-    "shadcn/no-restyle": {
-      "count": 4
     }
   },
   "src/components/torrents/SelectAllHotkey.tsx": {
@@ -1000,7 +1113,10 @@
   },
   "src/components/torrents/TorrentCardsMobile.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
-      "count": 5
+      "count": 4
+    },
+    "qui/button-icon-size": {
+      "count": 3
     },
     "qui/disable-reason": {
       "count": 1
@@ -1019,6 +1135,9 @@
     }
   },
   "src/components/torrents/TorrentCreationTasks.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
+    },
     "shadcn/require-static-classes": {
       "count": 2
     }
@@ -1026,6 +1145,9 @@
   "src/components/torrents/TorrentCreatorDialog.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 2
+    },
+    "qui/button-icon-size": {
+      "count": 1
     },
     "qui/no-direct-effect": {
       "count": 2
@@ -1036,10 +1158,13 @@
   },
   "src/components/torrents/TorrentDetailsPanel.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
-      "count": 3
+      "count": 2
     },
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 9
+      "count": 1
+    },
+    "qui/button-icon-size": {
+      "count": 2
     },
     "qui/no-direct-effect": {
       "count": 6
@@ -1048,7 +1173,7 @@
       "count": 1
     },
     "shadcn/no-restyle": {
-      "count": 15
+      "count": 14
     },
     "shadcn/require-static-classes": {
       "count": 1
@@ -1058,19 +1183,25 @@
     "@typescript-eslint/consistent-type-assertions": {
       "count": 2
     },
+    "qui/button-icon-size": {
+      "count": 1
+    },
     "qui/disable-reason": {
-      "count": 2
+      "count": 1
     },
     "qui/no-direct-effect": {
-      "count": 11
+      "count": 10
     },
     "shadcn/no-restyle": {
-      "count": 24
+      "count": 2
     }
   },
   "src/components/torrents/TorrentDiscReportDialog.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
+    },
+    "qui/button-icon-size": {
+      "count": 4
     }
   },
   "src/components/torrents/TorrentDropZone.tsx": {
@@ -1084,6 +1215,9 @@
     },
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
+    },
+    "qui/button-icon-size": {
+      "count": 2
     }
   },
   "src/components/torrents/TorrentFileTree.tsx": {
@@ -1092,6 +1226,9 @@
     }
   },
   "src/components/torrents/TorrentManagementBar.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
+    },
     "shadcn/no-restyle": {
       "count": 2
     }
@@ -1120,6 +1257,9 @@
     "@typescript-eslint/consistent-type-assertions": {
       "count": 6
     },
+    "qui/button-icon-size": {
+      "count": 16
+    },
     "qui/disable-reason": {
       "count": 1
     },
@@ -1127,7 +1267,7 @@
       "count": 1
     },
     "qui/no-direct-effect": {
-      "count": 7
+      "count": 6
     },
     "shadcn/no-arbitrary-values": {
       "count": 3
@@ -1157,7 +1297,7 @@
       "count": 1
     },
     "shadcn/no-restyle": {
-      "count": 12
+      "count": 8
     },
     "shadcn/require-static-classes": {
       "count": 1
@@ -1182,15 +1322,9 @@
     },
     "qui/no-direct-effect": {
       "count": 1
-    },
-    "shadcn/no-raw-colors": {
-      "count": 1
     }
   },
   "src/components/torrents/details/TorrentFileTable.tsx": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
-    },
     "qui/no-direct-effect": {
       "count": 1
     }
@@ -1198,6 +1332,11 @@
   "src/components/torrents/details/TrackersTable.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
+    }
+  },
+  "src/components/torrents/mobile-actions/MobileTorrentActionsSheet.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
     }
   },
   "src/components/torrents/table/CompactRow.tsx": {
@@ -1211,6 +1350,9 @@
     }
   },
   "src/components/torrents/table/GroupCopiesToolbar.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
+    },
     "shadcn/no-restyle": {
       "count": 5
     }
@@ -1239,6 +1381,11 @@
     },
     "shadcn/no-restyle": {
       "count": 8
+    }
+  },
+  "src/components/transfers/RowActions.test.tsx": {
+    "qui/no-partial-media-query-mock": {
+      "count": 1
     }
   },
   "src/components/transfers/RowActions.tsx": {
@@ -1284,6 +1431,11 @@
       "count": 4
     }
   },
+  "src/components/transfers/TransfersTab.test.tsx": {
+    "qui/no-partial-media-query-mock": {
+      "count": 1
+    }
+  },
   "src/components/transfers/TransfersTab.tsx": {
     "shadcn/no-restyle": {
       "count": 4
@@ -1298,8 +1450,8 @@
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
     },
-    "qui/no-direct-effect": {
-      "count": 2
+    "qui/button-icon-size": {
+      "count": 1
     }
   },
   "src/components/ui/badge.tsx": {
@@ -1333,6 +1485,9 @@
     }
   },
   "src/components/ui/multi-select.tsx": {
+    "qui/button-icon-size": {
+      "count": 2
+    },
     "react-refresh/only-export-components": {
       "count": 1
     }
@@ -1345,7 +1500,15 @@
       "count": 1
     }
   },
+  "src/components/ui/scroll-to-top-button.test.tsx": {
+    "qui/no-partial-media-query-mock": {
+      "count": 1
+    }
+  },
   "src/components/ui/scroll-to-top-button.tsx": {
+    "qui/button-icon-size": {
+      "count": 1
+    },
     "qui/no-direct-effect": {
       "count": 1
     }
@@ -1517,11 +1680,6 @@
       "count": 1
     }
   },
-  "src/hooks/useAuth.ts": {
-    "@typescript-eslint/consistent-type-assertions": {
-      "count": 1
-    }
-  },
   "src/hooks/useClientSettingsSync.ts": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 2
@@ -1598,14 +1756,6 @@
   "src/hooks/useInstancePreferences.ts": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 2
-    },
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
-  "src/hooks/useInstances.ts": {
-    "@typescript-eslint/consistent-type-assertions": {
-      "count": 1
     }
   },
   "src/hooks/useKeyboardNavigation.ts": {
@@ -1633,7 +1783,7 @@
   },
   "src/hooks/useOrphanScan.ts": {
     "@typescript-eslint/consistent-type-assertions": {
-      "count": 3
+      "count": 1
     }
   },
   "src/hooks/usePathAutocomplete.ts": {
@@ -1711,11 +1861,6 @@
       "count": 1
     }
   },
-  "src/hooks/useStatisticsPeriod.ts": {
-    "@typescript-eslint/consistent-type-assertions": {
-      "count": 1
-    }
-  },
   "src/hooks/useSwipeActions.ts": {
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
@@ -1743,6 +1888,11 @@
     },
     "qui/no-direct-effect": {
       "count": 3
+    }
+  },
+  "src/hooks/useThemeSettingsSync.visit.test.tsx": {
+    "qui/no-partial-media-query-mock": {
+      "count": 1
     }
   },
   "src/hooks/useTitleBarSpeeds.ts": {
@@ -2035,34 +2185,37 @@
     "@typescript-eslint/consistent-type-assertions": {
       "count": 1
     },
+    "qui/button-icon-size": {
+      "count": 1
+    },
     "qui/disable-reason": {
       "count": 1
     },
     "qui/no-direct-effect": {
       "count": 4
-    },
-    "shadcn/no-restyle": {
-      "count": 2
     }
   },
   "src/pages/InstanceBackups.tsx": {
     "@typescript-eslint/consistent-type-assertions": {
-      "count": 5
+      "count": 2
     },
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 7
+    "qui/button-icon-size": {
+      "count": 22
     },
     "qui/incognito-screen": {
-      "count": 17
+      "count": 14
     },
     "qui/no-direct-effect": {
       "count": 6
     },
     "shadcn/no-restyle": {
-      "count": 25
+      "count": 24
     }
   },
   "src/pages/Login.tsx": {
+    "qui/button-icon-size": {
+      "count": 1
+    },
     "qui/no-direct-effect": {
       "count": 2
     },
@@ -2070,26 +2223,9 @@
       "count": 4
     }
   },
-  "src/pages/NotFound.tsx": {
-    "shadcn/no-restyle": {
-      "count": 3
-    }
-  },
   "src/pages/RSSPage.tsx": {
-    "@typescript-eslint/consistent-type-assertions": {
-      "count": 9
-    },
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 3
-    },
-    "qui/no-direct-effect": {
-      "count": 4
-    },
-    "shadcn/no-arbitrary-values": {
-      "count": 1
-    },
     "shadcn/no-restyle": {
-      "count": 32
+      "count": 2
     }
   },
   "src/pages/Search.tsx": {
@@ -2115,7 +2251,7 @@
       "count": 2
     },
     "shadcn/no-restyle": {
-      "count": 3
+      "count": 1
     }
   },
   "src/pages/Torrents.tsx": {
@@ -2127,11 +2263,6 @@
     },
     "shadcn/no-arbitrary-values": {
       "count": 2
-    }
-  },
-  "src/router.tsx": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
     }
   },
   "src/routes/_authenticated.tsx": {
@@ -2159,7 +2290,7 @@
       "count": 1
     },
     "react-refresh/only-export-components": {
-      "count": 2
+      "count": 1
     }
   },
   "src/routes/_authenticated/instances.index.tsx": {

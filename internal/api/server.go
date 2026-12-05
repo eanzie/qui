@@ -30,6 +30,7 @@ import (
 	"github.com/autobrr/qui/internal/config"
 	"github.com/autobrr/qui/internal/experimental"
 	"github.com/autobrr/qui/internal/fsops"
+	"github.com/autobrr/qui/internal/mcp"
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/proxy"
 	"github.com/autobrr/qui/internal/qbittorrent"
@@ -71,6 +72,7 @@ type Server struct {
 	experimental *experimental.Features
 	version      string
 	started      time.Time
+	mcpCalls     *mcp.CallCeiling
 
 	authService                      *auth.Service
 	sessionManager                   *scs.SessionManager
@@ -102,6 +104,7 @@ type Server struct {
 	trackerCustomizationStore        *models.TrackerCustomizationStore
 	dashboardSettingsStore           *models.DashboardSettingsStore
 	updateSettingsStore              *models.UpdateSettingsStore
+	mcpSettingsStore                 *models.MCPSettingsStore
 	whatsNewPromptStore              *models.WhatsNewPromptStore
 	clientSettingsStore              *models.ClientSettingsStore
 	themeSettingsStore               *models.ThemeSettingsStore
@@ -168,6 +171,7 @@ type Dependencies struct {
 	TrackerCustomizationStore        *models.TrackerCustomizationStore
 	DashboardSettingsStore           *models.DashboardSettingsStore
 	UpdateSettingsStore              *models.UpdateSettingsStore
+	MCPSettingsStore                 *models.MCPSettingsStore
 	WhatsNewPromptStore              *models.WhatsNewPromptStore
 	ClientSettingsStore              *models.ClientSettingsStore
 	ThemeSettingsStore               *models.ThemeSettingsStore
@@ -223,6 +227,7 @@ func NewServer(deps *Dependencies) *Server {
 		experimental:                     deps.Experimental,
 		version:                          deps.Version,
 		started:                          cmp.Or(deps.StartedAt, time.Now()).UTC(),
+		mcpCalls:                         mcp.NewCallCeiling(time.Now),
 		authService:                      deps.AuthService,
 		sessionManager:                   deps.SessionManager,
 		instanceStore:                    deps.InstanceStore,
@@ -253,6 +258,7 @@ func NewServer(deps *Dependencies) *Server {
 		trackerCustomizationStore:        deps.TrackerCustomizationStore,
 		dashboardSettingsStore:           deps.DashboardSettingsStore,
 		updateSettingsStore:              deps.UpdateSettingsStore,
+		mcpSettingsStore:                 deps.MCPSettingsStore,
 		whatsNewPromptStore:              deps.WhatsNewPromptStore,
 		clientSettingsStore:              deps.ClientSettingsStore,
 		themeSettingsStore:               deps.ThemeSettingsStore,
@@ -294,10 +300,37 @@ func (s *Server) transferRoutes(r chi.Router) {
 	r.Route("/shares", handlers.NewSharesHandler(s.shareService).Routes)
 }
 
+func (s *Server) searchStreamRoute(r chi.Router, jackettHandler *handlers.JackettHandler) {
+	if jackettHandler == nil {
+		return
+	}
+	r.With(s.experimental.Require(experimental.SearchStream), middleware.Permissions(models.AreaIndexers).Read).Post("/torznab/search/stream", jackettHandler.SearchStream)
+}
+
 func (s *Server) newTorrentsHandler() *handlers.TorrentsHandler {
 	torrentsHandler := handlers.NewTorrentsHandler(s.syncManager, s.jackettService, s.instanceStore, s.crossSeedService)
 	torrentsHandler.SetInstallPaths(s.config)
 	return torrentsHandler
+}
+
+func (s *Server) requireMCPSetting(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		settings, err := s.mcpSettingsStore.Get(r.Context())
+		if err != nil {
+			log.Error().Err(err).Msg("could not read the MCP settings, so the MCP endpoint answers 500")
+			http.Error(w, "Failed to read the MCP settings", http.StatusInternalServerError)
+			return
+		}
+		if !settings.Enabled {
+			http.NotFound(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) mcpHandler(api http.Handler) http.Handler {
+	return mcp.NewHandler(api, s.version, s.mcpCalls, s.mcpSettingsStore)
 }
 
 func (s *Server) newProxyHandler() *proxy.Handler {
@@ -443,7 +476,7 @@ func (s *Server) Handler() (*chi.Mux, error) {
 	arrHandler := handlers.NewArrHandler(s.arrInstanceStore, s.arrService)
 	versionHandler := handlers.NewVersionHandler(s.updateService, s.whatsNewPromptStore, s.version, s.updateAvailability)
 	systemHandler := handlers.NewSystemHandler(s.updateAvailability, s.restarter, s.selfUpdater)
-	applicationHandler := handlers.NewApplicationHandler(s.config, s.experimental, s.started)
+	applicationHandler := handlers.NewApplicationHandler(s.config, s.experimental, s.problemReports, s.started)
 	qbittorrentInfoHandler := handlers.NewQBittorrentInfoHandler(s.clientPool)
 	backupsHandler := handlers.NewBackupsHandler(s.backupService)
 	trackerIconHandler := handlers.NewTrackerIconHandler(s.trackerIconService)
@@ -482,6 +515,8 @@ func (s *Server) Handler() (*chi.Mux, error) {
 	rssHandler := handlers.NewRSSHandler(s.syncManager)
 	rssSSEHandler := handlers.NewRSSSSEHandler(s.syncManager, s.shuttingDown)
 	dashboardSettingsHandler := handlers.NewDashboardSettingsHandler(s.dashboardSettingsStore)
+	mcpSettingsHandler := handlers.NewMCPSettingsHandler(s.mcpSettingsStore)
+	navStatusHandler := handlers.NewNavStatusHandler(s.backupService, s.automationActivityStore)
 	updateChannelHandler := handlers.NewUpdateChannelHandler(s.updateSettingsStore, s.updateService, version.ChannelOf(s.version))
 	clientSettingsHandler := handlers.NewClientSettingsHandler(s.clientSettingsStore, s.activityHub)
 	filterViewHandler := handlers.NewFilterViewHandler(s.filterViewStore)
@@ -524,6 +559,7 @@ func (s *Server) Handler() (*chi.Mux, error) {
 			r.Get("/stream", s.streamManager.Serve)
 			r.With(logs.Read).Get("/logs/stream", logsHandler.StreamLogs)
 			r.With(requireInstance, rss.Read).Get("/instances/{instanceID}/rss/events", rssSSEHandler.HandleSSE)
+			s.searchStreamRoute(r, jackettHandler)
 		})
 
 		r = r.With(compression...)
@@ -553,6 +589,9 @@ func (s *Server) Handler() (*chi.Mux, error) {
 				r.With(apiKeyQueryMiddleware, authMiddleware, allInstances, dirScan.Run).Post("/scan", dirScanHandler.WebhookTriggerScan)
 			})
 		}
+
+		r.With(s.requireMCPSetting, authMiddleware, middleware.APIKeyOnly(s.config.Config)).
+			Post("/mcp", s.mcpHandler(apiRouter).ServeHTTP)
 
 		r.Group(func(r chi.Router) {
 			r.Use(authMiddleware)
@@ -653,11 +692,29 @@ func (s *Server) Handler() (*chi.Mux, error) {
 			r.With(settings.Write).Delete("/version/whats-new/prompt", versionHandler.DismissWhatsNewPrompt)
 			r.With(settings.Read).Get("/update-channel", updateChannelHandler.Get)
 			r.With(settings.Write).Put("/update-channel", updateChannelHandler.Update)
+			r.With(settings.Read).Get("/mcp-settings", mcpSettingsHandler.Get)
+			r.With(browserOnly).Put("/mcp-settings", mcpSettingsHandler.Update)
 			r.With(system.Read).Get("/system-notices", systemNoticeHandler.List)
 			r.With(settings.Write).Delete("/system-notices/{kind}", systemNoticeHandler.Dismiss)
 			r.With(system.Read).Get("/application/info", applicationHandler.GetInfo)
+			r.With(browserOnly).Get("/nav-status", navStatusHandler.Get)
 			r.With(browserOnly).Post("/system/restart", systemHandler.Restart)
+			r.With(system.Read).Get("/system/update", systemHandler.UpdateStatus)
 			r.With(browserOnly).Post("/system/update", systemHandler.Update)
+
+			r.Route("/automations/global", func(r chi.Router) {
+				r.Use(allInstances)
+				r.With(automations.Read).Get("/", automationsHandler.ListGlobal)
+				r.With(automations.Write).Post("/", automationsHandler.CreateGlobal)
+				r.With(automations.Write).Put("/order", automationsHandler.ReorderGlobal)
+				r.With(automations.Run).Post("/dry-run", automationsHandler.DryRunGlobal)
+				r.With(automations.Read).Post("/preview", automationsHandler.PreviewGlobal)
+				r.With(automations.Read).Post("/check", automationsHandler.CheckGlobal)
+				r.With(automations.Write).Post("/move", automationsHandler.MoveToGlobal)
+				r.With(automations.Write).Put("/{ruleID}", automationsHandler.UpdateGlobal)
+				r.With(automations.Write).Delete("/{ruleID}", automationsHandler.DeleteGlobal)
+				r.With(automations.Run).Post("/{ruleID}/apply", automationsHandler.ApplyGlobalRuleNow)
+			})
 
 			r.Route("/instances", func(r chi.Router) {
 				r.With(instances.Read).Get("/", instancesHandler.ListInstances)
@@ -876,18 +933,20 @@ func (s *Server) Handler() (*chi.Mux, error) {
 			s.transferRoutes(r.With(browserOnly))
 
 			r.Route("/problem-reports", func(r chi.Router) {
-				r.Use(s.experimental.Require(experimental.ProblemReports), browserOnly, handlers.RequireProblemReports(func() bool {
-					return s.config.Config.ProblemReports
-				}))
+				r.Use(s.experimental.Require(experimental.ProblemReports), browserOnly)
 				problemReportHandler := handlers.NewProblemReportHandler(s.problemReports)
-				r.Get("/facts", problemReportHandler.Facts)
-				r.Post("/", problemReportHandler.Send)
 				r.Get("/", problemReportHandler.SentReports)
 				r.Delete("/{id}", problemReportHandler.Delete)
 				r.Get("/sender", problemReportHandler.Sender)
-				r.Post("/sign-in", problemReportHandler.StartSignIn)
-				r.Get("/sign-in", problemReportHandler.SignInState)
 				r.Delete("/sign-in", problemReportHandler.SignOut)
+				r.Put("/enabled", problemReportHandler.SetEnabled)
+				r.Group(func(r chi.Router) {
+					r.Use(problemReportHandler.RequireReportsOn)
+					r.Get("/facts", problemReportHandler.Facts)
+					r.Post("/", problemReportHandler.Send)
+					r.Post("/sign-in", problemReportHandler.StartSignIn)
+					r.Get("/sign-in", problemReportHandler.SignInState)
+				})
 			})
 		})
 	})

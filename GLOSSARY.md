@@ -174,7 +174,7 @@ qui manages torrent-client state and workflows for a self-hosted installation.
 - **Content files**: A torrent's non-ignored media files (excluding sidecars like `.nfo` or `.srt` and ignored patterns) compared when checking whether two torrents hold the same data. _Avoid_: payload files, video files.
 - **Generic HDR tag**: An `HDR` tag in a release name that does not say `HDR10`, `HDR10+`, or `HLG`. Cross-seed matching reads it as `HDR10`, so `DV HDR` matches `DV HDR10`. It stays distinct from `HDR10+` and `HLG`. Release fields and Season pack status keep the tag as written. _Avoid_: plain HDR.
 - **UHD source prefix**: A `UHD.` before a release source, as in `UHD.WEB` or `UHD.BluRay`. Cross-seed matching ignores it, so `UHD.WEB-DL` matches `WEB-DL`. Release fields and Season pack status keep it as written. _Avoid_: UHD source (it names no source of its own).
-- **Season pack run**: One record of a season pack check or apply. A check run is Ready, Ready (no threshold), or Skipped. A check that answers from Held titles alone, because nothing is held, writes no run. A Webhook check preview writes no run. An apply run is Applied, Failed, or Skipped. A pack that waits out its Season pack cooldown writes no run. _Avoid_: season pack activity, attempt.
+- **Season pack run**: One record of a season pack check or apply. A check run is Ready, Ready (no threshold), or Skipped. A check that answers from Held titles alone, because nothing is held, writes no run. A Webhook check preview writes no run. An apply run is Applied, Failed, or Skipped. A hardlink apply whose resume finds a changed linked file writes a Failed resume run. A pack that waits out its Season pack cooldown writes no run. _Avoid_: season pack activity, attempt.
 - **Webhook check preview**: A webhook check that saves nothing, such as the page check of the qui extension. It answers like any webhook check, and it needs only `Cross-seed: read`. _Avoid_: dry run, lookup, check preview.
 - **Season pack cooldown**: The wait after a failed season pack add, before RSS, Library Scan, or completion try the same pack again. A failure from the held episodes holds the release as qui reads it on every instance for 12 hours, or until its Usable episodes grow. A failure from the torrent's own files holds only that torrent: a layout mismatch or a torrent already in qBittorrent for 12 hours, a torrent with no playable episode files for good. autobrr's check and apply and an interactive apply do not wait. A skip writes no Season pack run. _Avoid_: packfail, failure cooldown, Cooldown (alone), attempt.
 - **Usable episodes**: The episodes of a season pack that one instance holds in a torrent that the season pack episode match accepts: the webhook source filters pass it, the Match verdict under the season pack Match policy matches it, the episode is in the season, and its source is settled. The gate, the apply, and the Season pack cooldown count them the same way, with one exception: while no file sizes are known, a WEB-DL episode counts for a WEBRip pack of the same group, and a WEBRip episode for a WEB-DL pack. The apply compares the sizes. _Avoid_: matched episodes, coverage (coverage is Usable episodes divided by the season total).
@@ -194,6 +194,11 @@ qui manages torrent-client state and workflows for a self-hosted installation.
 - **Dir Scan**: The cross-seed search that reads content from folders on disk and searches indexers for releases that match it. It needs no torrent in qBittorrent. _Avoid_: Directory scan (outside UI copy), dirscan.
 - **Library Scan**: The cross-seed search that goes through the torrents an instance already seeds and searches indexers for each one. _Avoid_: Seeded search, search run.
 - **Library Scan schedule**: The setting that starts a Library Scan run every few hours with the saved Library settings. It searches only recently added torrents, up to a set number of searches. Torrents that an indexer never searched go first, and each group goes newest first. _Avoid_: auto search, daily search, seeded search.
+- **RSS run**: One pass of RSS over the feeds of the enabled indexers, started by the schedule or by Run now. _Avoid_: automation run, feed run.
+- **Feed item**: One release in the RSS feed of an indexer. _Avoid_: item (alone), announce.
+- **Run result**: One release that an RSS run or a Library Scan run added, found already there, skipped, or failed on, or one Feed item or Search candidate that gave no release to try. It has a Result class and a Result reason. One Feed item or Search candidate can give several. _Avoid_: item, log line, run item.
+- **Result reason**: Why a Run result has its Result class, from a fixed list, for example no match or needs a recheck. Each reason belongs to one Result class. _Avoid_: message, status.
+- **Run history**: The RSS runs and the Library Scan runs that qui keeps, with their Run results. qui keeps a run for 7 days or while it is among the 10 newest, and the skipped Run results of the 10 newest runs. _Avoid_: run log, recent runs (outside UI copy).
 - **Scheduled run**: A Library Scan run that the Library Scan schedule starts, also from "Run schedule now". _Avoid_: automatic run.
 - **Manual run**: A Library Scan run that the user starts with Start, with the values on the card. _Avoid_: on-demand run.
 - **Search candidate**: The unit of work in a Library Scan run: an Existing torrent, or a season group formed by season pack automation. A run counts candidates, not torrents. _Avoid_: Torrent (when the count is meant), item.
@@ -238,7 +243,10 @@ qui manages torrent-client state and workflows for a self-hosted installation.
 
 ## Automations
 
-- **Automation rule**: One saved set of conditions and actions that qui runs against the torrents of one instance on an interval. The UI calls it a workflow. _Avoid_: Workflow (outside UI copy), automation (for one rule).
+- **Automation rule**: One saved set of conditions and actions that qui runs on an interval against the torrents of one instance, or of every instance for a Global rule. The UI calls it a workflow. _Avoid_: Workflow (outside UI copy), automation (for one rule).
+- **Global rule**: An Automation rule that belongs to no instance and runs on every instance, where an instance rule beats it. The UI calls it a Global workflow. _Avoid_: shared rule, template, multi-instance rule.
+- **Instance rule**: An Automation rule that belongs to one instance. _Avoid_: local rule.
+- **Rule file**: A JSON file that Export writes, with the Automation rules of Global and of the instances that the user ticked, one part per row. Import also reads one rule or a list of rules. _Avoid_: workflow backup, backup (a backup holds torrents).
 - **Dry run**: A rule mode that evaluates conditions and logs matches to Recent Activity without changing any torrents. _Avoid_: preview (a preview runs on demand without logging), test run.
 - **Condition**: A test of one torrent field against a value with an operator. Conditions combine with AND and OR into the condition tree of a rule. _Avoid_: Filter, criterion.
 - **Sort value**: What a workflow sorts or scores torrents by for one field, a number or text. It can differ from what a Condition compares. ADDED_ON sorts by date added, while a Condition compares age. _Avoid_: sort key.
@@ -311,11 +319,21 @@ qui manages torrent-client state and workflows for a self-hosted installation.
 
 - **Experimental feature**: A feature that is merged before it is finished. It stays off unless the user puts its name in `experimentalFeatures`. _Avoid_: feature flag, toggle, beta.
 
+## MCP
+
+- **MCP endpoint**: The address where qui serves MCP.
+- **MCP client**: An application that reaches the MCP endpoint with an API key. _Avoid_: assistant, agent.
+- **Operation**: One method on one API route, with the Permission it needs. _Avoid_: action.
+- **Operation catalog**: The generated list of every Operation with its Reach. _Avoid_: map.
+- **Reach**: How an MCP client gets to an Operation: Named tool, General, Destructive, or Off limits.
+- **Named tool**: An MCP tool that does one job, such as `search_torrents`. _Avoid_: dedicated tool.
+- **Operation tool**: One of the six MCP tools that find and run the Operations of the catalog. _Avoid_: generic tool.
+
 ## Problem reports
 
 - **Problem report**: A message that a user sends to the qui maintainers from inside qui: the user's text, plus the facts that qui adds. qui's server sends it to brrbin, and it is never public. _Avoid_: feedback, bug report, ticket.
 - **Sent reports**: The list in the report dialog of the Problem reports that this qui sent, each with its Report status, plus a draft that could not be sent. _Avoid_: history, inbox.
-- **Report status**: Where a Problem report stands: Received, Became issue #N, Issue #N closed, Closed with a reason, or Not sent. qui reads it from brrbin when the user opens the report dialog or Sent reports. _Avoid_: state.
+- **Report status**: Where a Problem report stands: Received, Became issue #N, Issue #N closed, Closed with a reason, or Not sent. qui reads it from brrbin when the user opens the report dialog or Sent reports while Problem reports are on, and shows the stored one while they are off. _Avoid_: state.
 - **Install key**: The secret that tells brrbin which qui install sent a Problem report. qui makes it, stores it encrypted, and never shows it. _Avoid_: install ID, device ID, client token.
 - **Submission id**: The identity of one send of a Problem report. A second send of the same draft, with nothing changed, keeps it, so the maintainers get one report. A change to the text or the logs gives the next send a new one. _Avoid_: report ID, request ID.
 - **Sender**: Who a Problem report comes from: Anonymous, or a GitHub or Discord name after a sign-in. _Avoid_: author, account.

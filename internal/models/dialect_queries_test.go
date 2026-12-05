@@ -4,6 +4,8 @@
 package models_test
 
 import (
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -34,8 +36,12 @@ func runDialectQueryTests(t *testing.T, open func(testing.TB, string) *database.
 		run  func(*testing.T, *database.DB)
 	}{
 		{"automations that run an external program", checkAutomationsOfAnExternalProgram},
+		{"backup runs count per instance", checkBackupRunsCountPerInstance},
 		{"clearing an external program from its automations", checkClearExternalProgramAction},
+		{"a rule with no instance reads as a Global rule", checkGlobalRuleReadsAsGlobal},
+		{"an instance rule moves to Global", checkMoveToGlobal},
 		{"automation activity gets the id of its row", checkAutomationActivityIDs},
+		{"activity that names a Global rule reads as Global", checkActivityMarksAGlobalRule},
 		{"activity torrents page in the order they were written", checkActivityTorrentsPageInOrder},
 		{"activity torrents are not saved without their entry", checkActivityTorrentsSaveWithTheirEntry},
 		{"clearing activity history deletes the torrents of its entries", checkClearActivityHistoryDeletesTorrents},
@@ -43,6 +49,8 @@ func runDialectQueryTests(t *testing.T, open func(testing.TB, string) *database.
 		{"instances sort by name without case", checkInstancesSortByNameWithoutCase},
 		{"log exclusions start with one default row", checkLogExclusionsDefault},
 		{"season pack run gets the id of its row", checkSeasonPackRunIDs},
+		{"instances whose newest finished backup failed", checkInstancesWithAFailedBackup},
+		{"failed automation activity since a time", checkFailedActivitySince},
 	}
 
 	for _, tt := range tests {
@@ -65,7 +73,7 @@ func createDialectTestInstance(t *testing.T, db *database.DB, name string) int {
 func createExternalProgramAutomation(t *testing.T, store *models.AutomationStore, instanceID int, name string, programID int) *models.Automation {
 	t.Helper()
 	automation, err := store.Create(t.Context(), &models.Automation{
-		InstanceID:     instanceID,
+		Owner:          models.InstanceRuleOwner(instanceID),
 		Name:           name,
 		TrackerPattern: "*",
 		Enabled:        true,
@@ -87,7 +95,7 @@ func checkAutomationsOfAnExternalProgram(t *testing.T, db *database.DB) {
 
 	refs, err := store.FindByExternalProgramID(t.Context(), 7)
 	require.NoError(t, err)
-	require.Equal(t, []*models.AutomationReference{{ID: runs.ID, InstanceID: instanceID, Name: "Runs the program"}}, refs)
+	require.Equal(t, []*models.AutomationReference{{ID: runs.ID, Owner: models.InstanceRuleOwner(instanceID), Name: "Runs the program"}}, refs)
 }
 
 func checkClearExternalProgramAction(t *testing.T, db *database.DB) {
@@ -101,15 +109,62 @@ func checkClearExternalProgramAction(t *testing.T, db *database.DB) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), cleared)
 
-	got, err := store.Get(ctx, instanceID, runs.ID)
+	got, err := store.Get(ctx, models.InstanceRuleOwner(instanceID), runs.ID)
 	require.NoError(t, err)
 	require.Nil(t, got.Conditions.ExternalProgram)
 	require.NotNil(t, got.Conditions.Pause, "the other actions of the automation stay")
 
-	kept, err := store.Get(ctx, instanceID, other.ID)
+	kept, err := store.Get(ctx, models.InstanceRuleOwner(instanceID), other.ID)
 	require.NoError(t, err)
 	require.NotNil(t, kept.Conditions.ExternalProgram)
 	require.Equal(t, 8, kept.Conditions.ExternalProgram.ProgramID)
+}
+
+func checkGlobalRuleReadsAsGlobal(t *testing.T, db *database.DB) {
+	ctx := t.Context()
+	instanceID := createDialectTestInstance(t, db, "Seedbox")
+	store := models.NewAutomationStore(db)
+	instanceRule := createExternalProgramAutomation(t, store, instanceID, "Instance rule", 7)
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO automations (instance_id, name, tracker_pattern, conditions, enabled, sort_order)
+		VALUES (NULL, 'Global rule', '*', '{"schemaVersion":"1","pause":{"enabled":true},"externalProgram":{"enabled":true,"programId":7}}', 1, 1)
+	`)
+	require.NoError(t, err)
+
+	globalRules, err := store.List(ctx, models.GlobalRuleOwner())
+	require.NoError(t, err)
+	require.Len(t, globalRules, 1)
+	global := globalRules[0]
+	require.Equal(t, "Global rule", global.Name)
+	require.Equal(t, models.GlobalRuleOwner(), global.Owner)
+	data, err := json.Marshal(global)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), `"instanceId"`)
+
+	got, err := store.Get(ctx, models.GlobalRuleOwner(), global.ID)
+	require.NoError(t, err)
+	require.Equal(t, global.ID, got.ID)
+	_, err = store.Get(ctx, models.InstanceRuleOwner(instanceID), global.ID)
+	require.ErrorIs(t, err, sql.ErrNoRows, "an instance does not reach a Global rule")
+
+	instanceRules, err := store.List(ctx, models.InstanceRuleOwner(instanceID))
+	require.NoError(t, err)
+	require.Len(t, instanceRules, 1)
+	require.Equal(t, instanceRule.ID, instanceRules[0].ID)
+
+	refs, err := store.FindByExternalProgramID(ctx, 7)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []*models.AutomationReference{
+		{ID: instanceRule.ID, Owner: models.InstanceRuleOwner(instanceID), Name: "Instance rule"},
+		{ID: global.ID, Owner: models.GlobalRuleOwner(), Name: "Global rule"},
+	}, refs)
+
+	cleared, err := store.ClearExternalProgramAction(ctx, 7)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), cleared)
+	got, err = store.Get(ctx, models.GlobalRuleOwner(), global.ID)
+	require.NoError(t, err)
+	require.Nil(t, got.Conditions.ExternalProgram)
 }
 
 func checkAutomationActivityIDs(t *testing.T, db *database.DB) {
@@ -131,6 +186,38 @@ func checkAutomationActivityIDs(t *testing.T, db *database.DB) {
 	}
 	require.Equal(t, map[string]int{first.Hash: first.ID, second.Hash: secondID}, stored)
 	require.NotEqual(t, first.ID, secondID)
+}
+
+func checkActivityMarksAGlobalRule(t *testing.T, db *database.DB) {
+	ctx := t.Context()
+	instanceID := createDialectTestInstance(t, db, "Seedbox")
+	rules := models.NewAutomationStore(db)
+	instanceRule := createExternalProgramAutomation(t, rules, instanceID, "Instance rule", 7)
+	globalRule, err := rules.Create(ctx, &models.Automation{
+		Owner:          models.GlobalRuleOwner(),
+		Name:           "Global rule",
+		TrackerPattern: "*",
+		Enabled:        true,
+		Conditions:     &models.ActionConditions{SchemaVersion: "1", Pause: &models.PauseAction{Enabled: true}},
+	})
+	require.NoError(t, err)
+
+	store := models.NewAutomationActivityStore(db)
+	for _, activity := range []*models.AutomationActivity{
+		{InstanceID: instanceID, Hash: strings.Repeat("a", 40), RuleID: &instanceRule.ID, Action: models.ActivityActionDeletedRatio, Outcome: models.ActivityOutcomeSuccess},
+		{InstanceID: instanceID, Hash: strings.Repeat("b", 40), RuleID: &globalRule.ID, Action: models.ActivityActionDeletedRatio, Outcome: models.ActivityOutcomeSuccess},
+		{InstanceID: instanceID, Hash: strings.Repeat("c", 40), Action: models.ActivityActionDeletedRatio, Outcome: models.ActivityOutcomeSuccess},
+	} {
+		require.NoError(t, store.Create(ctx, activity, nil))
+	}
+
+	listed, err := store.ListByInstance(ctx, instanceID, 10)
+	require.NoError(t, err)
+	global := make(map[string]bool, len(listed))
+	for _, activity := range listed {
+		global[activity.Hash] = activity.RuleGlobal
+	}
+	require.Equal(t, map[string]bool{strings.Repeat("a", 40): false, strings.Repeat("b", 40): true, strings.Repeat("c", 40): false}, global)
 }
 
 func checkDirScanRunHistoryPrune(t *testing.T, db *database.DB) {
@@ -226,4 +313,18 @@ func checkSeasonPackRunIDs(t *testing.T, db *database.DB) {
 		stored[run.ID] = run.TorrentName
 	}
 	require.Equal(t, map[int64]string{first.ID: first.TorrentName, second.ID: second.TorrentName}, stored)
+}
+
+func checkBackupRunsCountPerInstance(t *testing.T, db *database.DB) {
+	ctx := t.Context()
+	seedbox := createDialectTestInstance(t, db, "Seedbox")
+	other := createDialectTestInstance(t, db, "Other")
+	store := models.NewBackupStore(db)
+	for _, instanceID := range []int{seedbox, seedbox, other} {
+		require.NoError(t, store.CreateRun(ctx, &models.BackupRun{InstanceID: instanceID, Kind: models.BackupRunKindManual, Status: models.BackupRunStatusSuccess, RequestedBy: "tester"}))
+	}
+
+	count, err := store.CountRuns(ctx, seedbox)
+	require.NoError(t, err)
+	require.Equal(t, 2, count)
 }

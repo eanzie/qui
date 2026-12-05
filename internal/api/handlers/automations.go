@@ -70,7 +70,7 @@ type AutomationDryRunResult struct {
 	Activities  []*models.AutomationActivity `json:"activities,omitempty"`
 }
 
-func (p *AutomationPayload) toModel(instanceID int, id int) *models.Automation {
+func (p *AutomationPayload) toModel(owner models.RuleOwner, id int) *models.Automation {
 	trackerPattern := p.TrackerPattern
 	if strings.TrimSpace(trackerPattern) == "" {
 		trackerPattern = strings.Join(models.SanitizeCommaSeparatedStringSlice(p.TrackerDomains), ",")
@@ -78,7 +78,7 @@ func (p *AutomationPayload) toModel(instanceID int, id int) *models.Automation {
 
 	automation := &models.Automation{
 		ID:              id,
-		InstanceID:      instanceID,
+		Owner:           owner,
 		Name:            p.Name,
 		TrackerPattern:  trackerPattern,
 		Conditions:      p.Conditions,
@@ -110,11 +110,15 @@ func (h *AutomationHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	automations, err := h.store.ListByInstance(r.Context(), instanceID)
+	automations, err := h.store.List(r.Context(), models.InstanceRuleOwner(instanceID))
 	if err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("failed to list automations")
 		RespondError(w, http.StatusInternalServerError, "Failed to load automations")
 		return
+	}
+
+	if automations == nil {
+		automations = []*models.Automation{}
 	}
 
 	RespondJSON(w, r, http.StatusOK, automations)
@@ -132,7 +136,7 @@ func (h *AutomationHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	automation, err := h.store.Create(r.Context(), payload.toModel(instanceID, 0))
+	automation, err := h.store.Create(r.Context(), payload.toModel(models.InstanceRuleOwner(instanceID), 0))
 	if err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("failed to create automation")
 		RespondError(w, http.StatusInternalServerError, "Failed to create automation")
@@ -155,7 +159,7 @@ func (h *AutomationHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	existing, err := h.store.Get(r.Context(), instanceID, ruleID)
+	existing, err := h.store.Get(r.Context(), models.InstanceRuleOwner(instanceID), ruleID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			RespondError(w, http.StatusNotFound, "Automation not found")
@@ -172,7 +176,7 @@ func (h *AutomationHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	automation, err := h.store.Update(r.Context(), payload.toModel(instanceID, ruleID))
+	automation, err := h.store.Update(r.Context(), payload.toModel(models.InstanceRuleOwner(instanceID), ruleID))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			log.Error().Err(err).Int("instanceID", instanceID).Int("automationID", ruleID).Msg("automation not found for update")
@@ -200,7 +204,7 @@ func (h *AutomationHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.store.Delete(r.Context(), instanceID, ruleID); err != nil {
+	if err := h.store.Delete(r.Context(), models.InstanceRuleOwner(instanceID), ruleID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			RespondError(w, http.StatusNotFound, "Automation not found")
 			return
@@ -227,7 +231,7 @@ func (h *AutomationHandler) Reorder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.store.Reorder(r.Context(), instanceID, payload.OrderedIDs); err != nil {
+	if err := h.store.Reorder(r.Context(), models.InstanceRuleOwner(instanceID), payload.OrderedIDs); err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("failed to reorder automations")
 		RespondError(w, http.StatusInternalServerError, "Failed to reorder automations")
 		return
@@ -242,7 +246,7 @@ func (h *AutomationHandler) ApplyNow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rules, err := h.store.ListByInstance(r.Context(), instanceID)
+	rules, err := h.store.List(r.Context(), models.InstanceRuleOwner(instanceID))
 	if err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("automations: failed to list rules for manual apply")
 		RespondError(w, http.StatusInternalServerError, "Failed to apply automations")
@@ -284,7 +288,7 @@ func (h *AutomationHandler) ApplyRuleNow(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	rule, err := h.store.Get(r.Context(), instanceID, ruleID)
+	rule, err := h.store.Get(r.Context(), models.InstanceRuleOwner(instanceID), ruleID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			RespondError(w, http.StatusNotFound, "Automation not found")
@@ -336,13 +340,15 @@ func (h *AutomationHandler) DryRunNow(w http.ResponseWriter, r *http.Request) {
 		RespondError(w, status, msg)
 		return
 	}
+	h.dryRun(w, r, payload.toModel(models.InstanceRuleOwner(instanceID), 0), instanceID)
+}
 
+func (h *AutomationHandler) dryRun(w http.ResponseWriter, r *http.Request, automation *models.Automation, instanceID int) {
 	if h.service == nil {
 		RespondError(w, http.StatusServiceUnavailable, "Automations service not available")
 		return
 	}
 
-	automation := payload.toModel(instanceID, 0)
 	automation.Enabled = true
 	automation.DryRun = true
 
@@ -437,7 +443,7 @@ func (h *AutomationHandler) decodeAndCheckPayload(r *http.Request, instanceID in
 		}
 	}
 
-	payload, err := decodeAutomationPayload(r.Body, instanceID, instance, stored, saves)
+	payload, err := decodeAutomationPayload(r.Body, models.InstanceRuleOwner(instanceID), instance, stored, saves)
 	if err != nil {
 		log.Warn().Err(err).Int("instanceID", instanceID).Msg("automations: invalid rule payload")
 		return nil, http.StatusBadRequest, err.Error()
@@ -458,20 +464,28 @@ func (h *AutomationHandler) decodeAndCheckPayload(r *http.Request, instanceID in
 		}
 	}
 
-	if program := payload.Conditions.ExternalProgram; program != nil && program.Enabled && program.ProgramID > 0 {
-		if h.externalProgramStore == nil {
-			log.Warn().Msg("automations: external program store is nil, skipping program existence check")
-			return nil, http.StatusServiceUnavailable, "External program service not available"
-		}
-		if _, err := h.externalProgramStore.GetByID(ctx, program.ProgramID); err != nil {
-			if errors.Is(err, models.ErrExternalProgramNotFound) {
-				return nil, http.StatusBadRequest, "Referenced external program does not exist"
-			}
-			return nil, http.StatusInternalServerError, "Failed to verify external program"
-		}
+	if status, message := h.checkProgram(r, payload.Conditions); status != 0 {
+		return nil, status, message
 	}
-
 	return payload, 0, ""
+}
+
+func (h *AutomationHandler) checkProgram(r *http.Request, conditions *models.ActionConditions) (int, string) {
+	program := conditions.ExternalProgram
+	if program == nil || !program.Enabled || program.ProgramID <= 0 {
+		return 0, ""
+	}
+	if h.externalProgramStore == nil {
+		log.Warn().Msg("automations: external program store is nil, skipping program existence check")
+		return http.StatusServiceUnavailable, "External program service not available"
+	}
+	if _, err := h.externalProgramStore.GetByID(r.Context(), program.ProgramID); err != nil {
+		if errors.Is(err, models.ErrExternalProgramNotFound) {
+			return http.StatusBadRequest, "Referenced external program does not exist"
+		}
+		return http.StatusInternalServerError, "Failed to verify external program"
+	}
+	return 0, ""
 }
 
 func (h *AutomationHandler) ListActivity(w http.ResponseWriter, r *http.Request) {
@@ -626,9 +640,12 @@ func (h *AutomationHandler) PreviewDeleteRule(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		return
 	}
+	h.preview(w, r, models.InstanceRuleOwner(instanceID), instanceID)
+}
 
+func (h *AutomationHandler) preview(w http.ResponseWriter, r *http.Request, owner models.RuleOwner, instanceID int) {
 	var payload AutomationPayload
-	if err = json.NewDecoder(r.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		log.Warn().Err(err).Int("instanceID", instanceID).Msg("automations: failed to decode preview payload")
 		RespondError(w, http.StatusBadRequest, "Invalid request payload")
 		return
@@ -650,7 +667,7 @@ func (h *AutomationHandler) PreviewDeleteRule(w http.ResponseWriter, r *http.Req
 	case previewActionDelete, previewActionCategory, previewActionTag:
 	}
 
-	automation := payload.toModel(instanceID, 0)
+	automation := payload.toModel(owner, 0)
 	previewLimit, previewOffset := payload.previewPagination()
 
 	if action == previewActionCategory {

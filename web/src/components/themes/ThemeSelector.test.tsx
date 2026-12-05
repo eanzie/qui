@@ -126,6 +126,8 @@ vi.mock("sonner", () => ({
   toast: {
     error: vi.fn(),
     success: vi.fn(),
+    loading: vi.fn(() => "loading-toast"),
+    dismiss: vi.fn(),
   },
 }))
 
@@ -511,7 +513,7 @@ describe("ThemeSelector custom theme editor", () => {
     fireEvent.change(cssField(), { target: { value: RED_THEME } })
 
     expect(nameField().value).toBe("Red Alert")
-    expect(themeUtils.paintCustomThemePreview).toHaveBeenLastCalledWith(RED_THEME)
+    expect(themeUtils.paintCustomThemePreview).toHaveBeenLastCalledWith(RED_THEME, undefined)
 
     fireEvent.click(saveButton())
 
@@ -579,7 +581,7 @@ describe("ThemeSelector custom theme editor", () => {
 
     expect(screen.getByRole("status").textContent).toContain("themes.custom.editor.problems.missingDark")
     expect(themeUtils.paintCustomThemePreview).toHaveBeenCalledTimes(1)
-    expect(themeUtils.paintCustomThemePreview).toHaveBeenLastCalledWith(RED_THEME)
+    expect(themeUtils.paintCustomThemePreview).toHaveBeenLastCalledWith(RED_THEME, undefined)
     expect(saveButton().disabled).toBe(true)
   })
 
@@ -595,7 +597,7 @@ describe("ThemeSelector custom theme editor", () => {
 
     expect(screen.getByText("themes.custom.editor.problems.outsideFile")).toBeTruthy()
     expect(themeUtils.paintCustomThemePreview).toHaveBeenCalledTimes(1)
-    expect(themeUtils.paintCustomThemePreview).toHaveBeenLastCalledWith(RED_THEME)
+    expect(themeUtils.paintCustomThemePreview).toHaveBeenLastCalledWith(RED_THEME, undefined)
 
     fireEvent.click(saveButton())
     expect((await screen.findByRole("alert")).textContent).toContain(refusal)
